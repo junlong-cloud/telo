@@ -1,0 +1,14 @@
+node_modules/
+dist/
+build/
+.vite/
+.vite-tmp/
+apps/desktop/release/
+apps/desktop/build-staging/
+.env
+.env.local
+data/
+.tmp/
+*.log
+.DS_Store
+Thumbs.db

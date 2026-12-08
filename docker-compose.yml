@@ -1,0 +1,16 @@
+services:
+  teachcub-web:
+    build: .
+    container_name: teachcub-web
+    restart: unless-stopped
+    ports:
+      - "3100:3100"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3100"
+      TEACHCUB_DATA_DIR: "/app/data"
+      WEKNORA_BASE_URL: "http://host.docker.internal:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data

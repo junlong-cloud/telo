@@ -1,0 +1,139 @@
+<p align="center">
+  <img src="apps/desktop/build/icon.png" alt="Telo Logo" width="84" height="84" />
+</p>
+
+<h1 align="center">Telo</h1>
+
+<p align="center">
+  <strong>认准目标，把事办成。</strong><br/>
+  开源多智能体 AI 工作伙伴平台 — 一源双端（Web 多用户工作台 + Windows 桌面端）
+</p>
+
+<p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
+  <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg" alt="Node.js >= 22" />
+  <img src="https://img.shields.io/badge/Electron-40-47848F.svg" alt="Electron 40" />
+  <a href="https://github.com/junlong-cloud/telo/releases/latest"><img src="https://img.shields.io/badge/Release-v0.12.4-f5c842.svg" alt="Release v0.12.4" /></a>
+</p>
+
+---
+
+**Telo**（源自希腊语 *Telos*，「目标与终局」）是一款面向**高校师生、教研团队与知识工作者**的多助手协同 AI 工作台。它基于 MIT 协议的 `Pi` 执行循环（`@earendil-works/pi-agent-core` / `pi-ai`）从零自研，一套代码同时支撑 **浏览器多用户部署（Docker / 校内服务器）** 与 **开箱即用的 Electron 桌面客户端**。
+
+不同于传统单窗口聊天框，Telo 采用 **「消息 · 会话 · 成员 · 文件 · 知识库 · 定时」** 工作流：一位总管助手 **`Telo Bot`** 统筹拆解任务，自动拉起专职助手或专家团接力完成文档、表格、演示文稿、招投标、合同法务、财务对账、课程设计与代码研发，并把每一步产出沉淀为可溯源的本地文件与长期记忆。
+
+---
+
+## 界面预览
+
+| 消息协同与实时工作状态条 | 成员市场与 8 大专家团 | 独立任务会话与步骤折叠 |
+| :---: | :---: | :---: |
+| ![消息协同](docs/screenshots/01-messages.png) | ![成员市场](docs/screenshots/02-members-market.png) | ![任务会话](docs/screenshots/03-sessions.png) |
+
+---
+
+## 核心特性
+
+### 1. 14 位内置专职助手 + 8 套专家团（支持自定义与一句话新建）
+- **总管调度**：`Telo Bot` 统一接活、动态启用所需专家、串行委派并做交付质检与自动返工；专家执行中遇阻时，结构化**澄清卡片**与**权限确认卡片**自动回传主窗口，点选即续跑。
+- **开箱即用主力助手**：文档助手、表格助手、演示助手（支持 16:9 逐页预览与导出 `.pptx`）、网页助手、调研助手、审核助手、教研专家（课程大纲/讲义/组卷/批改）、科研专家、成长顾问、**产品研发**。
+- **助手市场双口径扩展**（按需一键添加，不挤占左栏）：**标书助手**（拆招标/对位写标/废标终检）、**法务**（高/中/低风险合同审查与替换条款）、**财务**（脚本精准记账对账 + 联动定时任务设报税/经费关账提醒），以及 **8 套专家团**（含「商务合规与招投标团」「教研课程建设团」「产品研发与数字工具团」等）。
+- **轻量模型极致提效脚手架**：35 项中文 SOP 技能按意图自动预注入、开工必查前提（`requiredPremises`）与完工验收标准（`doneMeans`）门禁、助手独立岗位备忘（`规矩 / 教训 / 背景`）与用户纠错自动沉淀。
+
+### 2. 静默脚本沙箱 + 真实办公成品导出
+- 内置 `run_project_script` 静默计算沙箱：直接复用内嵌 Node.js 与离线 `xlsx` 库（零外装开箱即可跑统计、清洗、核对与批量生成带公式 Excel），并自动探测本机 Python，严格剥离环境变量密钥与危险系统调用。
+- 原生导出 **Word（`.docx` 真表格与样式）**、**Excel（`.xlsx`）**、**PPT（`.pptx`）** 与离线单文件 HTML，产出自动同步至右侧项目文件栏。
+
+### 3. 本地混合向量知识库与精准原文溯源
+- 基于 Node.js 原生 `node:sqlite` 内建混合检索（关键词 + Embedding 语义向量 + 可选 Rerank + 扫描件 PDF 视觉模型识别），支持公网 API 与校内免密钥本地算力盒子。
+- 完整支持 `.pdf`（含中文文字与扫描件）、`.docx`/`.doc`、`.xlsx`/`.xls`、`.pptx`、`.csv`/`.txt`/`.md`/`.html` 全格式解析；支持连续章节无重叠精读（`read_knowledge_base_file`），回答底部附可点击「参考来源」芯片，点击直达右侧原文高亮段落，并自动过滤低相关噪声文档。
+
+### 4. MCP 连接器中心、高速联网与 IM 通道
+- **多实例 MCP 连接器中心**：兼容 JSON-RPC 2.0（HTTP / SSE），内置精选预置与 `mcpServers` JSON 一键导入，全员助手默认继承。
+- **免浏览器高速联网**：接入博查 / Tavily 连接器时自动优先直连，未接入时无缝回退免费多引擎路由与 GBK/GB18030 防乱码提取。
+- **无 Cron 可视化定时任务**：支持单次/每天/仅工作日/每周/每月/每年与有效期日历，任务结果自动推送到「消息」窗口。
+- **微信等 IM 扫码接入**：手机端发消息派活、查知识库并接收执行汇报。
+
+### 5. 一源双端：Windows 桌面端专属能力
+- **本机目录直连与双向同步**：把电脑里的任意项目文件夹直接挂载为 Telo 项目（删项目绝不删原文件），一键调用本机 WPS / Office 打开。
+- **三级安全本机终端（仅桌面端）**：只读系统/网络/Git 诊断与项目内构建测试静默执行；装包、杀进程、改配置弹出确认卡批准后执行；高危破坏与窃密命令永久拦截。
+- **应用内静默原地自动更新**：默认连接本仓库 GitHub Releases，也可在「设置 → 应用与更新」切换校内镜像或局域网共享目录，一键下载校验并静默升级重启，保留全部本地数据。
+
+---
+
+## 快速开始
+
+### 方式一：直接安装 Windows 桌面端（推荐）
+
+前往 [**Releases 页面**](https://github.com/junlong-cloud/telo/releases/latest) 下载最新的 `Telo-Setup-x.y.z.exe` 双击安装即可（内嵌 Node.js 24、SQLite 与离线 `xlsx`，无需安装任何运行环境）。
+
+首次打开支持本机个人模式开箱使用，内置默认管理员账号：`admin` / `admin123`（可在设置中修改或注册新账号）。在 **「设置 → 模型」** 中填入任意 OpenAI 兼容 / Anthropic / DeepSeek / 通义千问 / 硅基流动等模型密钥即可开始使用。
+
+### 方式二：源码启动 Web 工作台
+
+环境要求：`Node.js >= 22`、`npm >= 10`（可选 `Python >= 3.10`）。
+
+```bash
+git clone https://github.com/junlong-cloud/telo.git
+cd telo
+npm install
+
+# 开发模式（前端 Vite :5173 + 后端 API :3100）
+npm run dev
+
+# 或生产单端口模式（构建后统一访问 http://127.0.0.1:3100）
+npm run build
+npm start
+```
+
+### 方式三：Docker 一键部署（适合团队 / 校内服务器）
+
+```bash
+docker compose up -d --build
+# 默认监听 http://localhost:3100，数据持久化在挂载卷中
+```
+
+### 打包 Windows 桌面安装包
+
+```bash
+npm run build
+npm --workspace=@teachcub/desktop run dist:win
+```
+
+---
+
+## 仓库目录结构
+
+```text
+telo/
+├── packages/shared/       # 前后端共享类型定义、小猩猩头像体系与 SSE 协议
+├── apps/server/           # Node.js 服务端（SQLite、Pi Agent Harness、混合向量 KB、MCP、沙箱、定时任务）
+├── apps/web/              # React + Vite 前端工作台（浅/深色双主题、消息/会话/成员/文件/知识库/定时）
+├── apps/desktop/          # Electron 桌面壳（本机目录挂载、原生浏览器、应用内自动更新）
+├── assets/
+│   ├── skills/            # 35 项内置中文/开源 SOP 技能包
+│   ├── roles/             # 11 套高校核心领域作业规程与校验脚本
+│   └── prompts/           # 预置全局与编排指令模板
+├── docs/                  # 架构说明、部署手册与界面截图
+├── CHANGELOG.md           # 版本更新日志
+├── THIRD_PARTY_NOTICES.md # 第三方开源组件与技能许可归属
+└── LICENSE                # Apache License 2.0
+```
+
+---
+
+## 测试与质量评测
+
+```bash
+npm run typecheck   # 全仓 TypeScript 严格检查
+npm test            # 16 套服务端与桌面端集成测试
+npm run eval        # 6 项 Agent Harness 基准评测（防死循环、上下文压缩、委派、质检、Office 导出）
+```
+
+---
+
+## 开源协议与致谢
+
+本项目基于 **[Apache License 2.0](./LICENSE)** 协议开源。
+
+核心执行循环基于 MIT 协议的 [`pi-agent-core` / `pi-ai`](https://github.com/badlogic/pi-mono)，内置社区技能的完整许可与原作者归属详见 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)。欢迎通过 Issue 与 Pull Request 一起完善 Telo！

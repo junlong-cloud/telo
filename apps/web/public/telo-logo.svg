@@ -1,0 +1,24 @@
+<svg width="160" height="160" viewBox="0 0 160 160" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="telo_fav_bg" x1="12" y1="8" x2="148" y2="156" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCE068"/>
+      <stop offset="100%" stop-color="#EEBC2F"/>
+    </linearGradient>
+    <clipPath id="telo_fav_clip">
+      <rect width="160" height="160" rx="38"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#telo_fav_clip)">
+    <rect width="160" height="160" fill="url(#telo_fav_bg)"/>
+    <g transform="translate(77, 94) rotate(6.5) translate(-80, -88)">
+      <circle cx="30" cy="69" r="15" fill="#181513"/>
+      <circle cx="130" cy="69" r="15" fill="#181513"/>
+      <path d="M 80 26 C 108 26 125 45 137 76 C 149 106 158 132 158 158 V 178 H 2 V 158 C 2 132 11 106 23 76 C 35 45 52 26 80 26 Z" fill="#181513"/>
+      <g transform="translate(2.5, 0)">
+        <path d="M 58 58 H 102 C 111 58 115.5 64 115.5 72 C 115.5 79.5 111.2 84.8 104.8 86.2 C 109.5 90.8 111.5 97 110.5 105 C 108.8 117.5 98.5 123 80 123 C 61.5 123 51.2 117.5 49.5 105 C 48.5 97 50.5 90.8 55.2 86.2 C 48.8 84.8 44.5 79.5 44.5 72 C 44.5 64 49 58 58 58 Z" fill="#FFFFFF"/>
+        <rect x="63" y="64.7" width="9.2" height="15.4" rx="4.6" fill="#181513"/>
+        <rect x="94" y="64.7" width="9.2" height="15.4" rx="4.6" fill="#181513"/>
+      </g>
+    </g>
+  </g>
+</svg>

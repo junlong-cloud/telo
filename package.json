@@ -1,0 +1,24 @@
+{
+  "name": "teachcub-web",
+  "version": "0.12.4",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n server,web -c blue,green \"npm run dev:server\" \"npm run dev:web\"",
+    "dev:server": "npm --workspace=@teachcub/server run dev",
+    "dev:web": "npm --workspace=@teachcub/web run dev",
+    "start": "npm --workspace=@teachcub/server run start",
+    "build": "npm --workspace=@teachcub/shared run build && npm --workspace=@teachcub/server run build && npm --workspace=@teachcub/web run build",
+    "typecheck": "npm --workspace=@teachcub/shared run typecheck && npm --workspace=@teachcub/server run typecheck && npm --workspace=@teachcub/web run typecheck",
+    "test": "npm --workspace=@teachcub/server run test",
+    "eval": "npm --workspace=@teachcub/server run eval"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2"
+  }
+}

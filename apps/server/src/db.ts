@@ -1,0 +1,910 @@
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { UserSettingsDTO } from '@teachcub/shared';
+import { hashPassword, newId, SecretBox, verifyPassword } from './crypto.js';
+
+export const DEFAULT_TENANT_ID = 'tenant-default';
+
+export const DEFAULT_USER_SETTINGS: UserSettingsDTO = {
+  language: 'zh-CN',
+  themeMode: 'light',
+  fontFamily: '系统默认无衬线',
+  fontSize: '标准 (14px)',
+  sidebarScheduled: true,
+  sidebarExperts: true,
+  sidebarSkills: true,
+  sidebarKb: true,
+  showThinking: true,
+  autoCollapseThinking: true,
+  transcriptDensity: 'comfortable',
+  contextDisplay: 'remaining',
+  defaultMode: 'agent',
+  defaultPermission: 'ask',
+  defaultModel: 'deepseek-flash',
+  thinkingLevel: 'default',
+  globalInstructions: '',
+  memoryEnabled: true,
+  keepAwake: false,
+  preventScreenSleep: false,
+  autoTitleModel: '',
+  predictNextInput: false,
+  enhancePromptModel: ''
+};
+
+export interface AppDatabase {
+  db: DatabaseSync;
+  repoRoot: string;
+  dataDir: string;
+  uploadsDir: string;
+  cacheDir: string;
+  secretBox: SecretBox;
+  defaultAgentPrompt: string;
+  ensureUserDefaults(tenantId: string, userId: string): void;
+  close(): void;
+}
+
+function loadDefaultAgentMd(repoRoot: string): string {
+  const candidates = [
+    path.join(repoRoot, 'assets', 'presets', 'AGENT.md'),
+    path.resolve(process.cwd(), 'assets', 'presets', 'AGENT.md'),
+    path.resolve(process.cwd(), '..', '..', 'assets', 'presets', 'AGENT.md')
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) {
+      return fs.readFileSync(p, 'utf8').trim();
+    }
+  }
+  return '';
+}
+
+export function readConfiguredDataDir(repoRoot: string): string | null {
+  try {
+    const cfgPath = path.join(repoRoot, 'data', 'storage-path.json');
+    if (!fs.existsSync(cfgPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { dataDir?: string };
+    const candidate = (raw.dataDir || '').trim();
+    return candidate ? path.resolve(candidate) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function initDatabase(options?: { dataDir?: string; repoRoot?: string }): AppDatabase {
+  const repoRoot = options?.repoRoot ?? path.resolve(process.cwd(), '..', '..');
+  const configuredDir = !options?.dataDir && !process.env.TEACHCUB_DATA_DIR ? readConfiguredDataDir(repoRoot) : null;
+  const dataDir = options?.dataDir ?? configuredDir ?? path.join(repoRoot, 'data');
+  const uploadsDir = path.join(dataDir, 'uploads');
+  const cacheDir = path.join(dataDir, 'cache');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  fs.mkdirSync(cacheDir, { recursive: true });
+
+  const dbPath = path.join(dataDir, 'teachcub.db');
+  const db = new DatabaseSync(dbPath);
+  const secretBox = new SecretBox(dataDir);
+  const defaultAgentPrompt = loadDefaultAgentMd(repoRoot);
+
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA foreign_keys = ON;');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS tenants (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      sso_enabled INTEGER NOT NULL DEFAULT 0,
+      sso_config_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      username TEXT NOT NULL,
+      display_name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'teacher',
+      auth_source TEXT NOT NULL DEFAULT 'local',
+      created_at TEXT NOT NULL,
+      UNIQUE(tenant_id, username)
+    );
+
+    CREATE TABLE IF NOT EXISTS auth_sessions (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_settings (
+      user_id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      settings_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS model_providers (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      base_url TEXT NOT NULL,
+      api_key_enc TEXT NOT NULL DEFAULT '',
+      models_json TEXT NOT NULL DEFAULT '[]',
+      is_default INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT '待配置',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS project_groups (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      collapsed INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS projects (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      group_id TEXT,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS project_files (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      storage_rel_path TEXT NOT NULL,
+      mime_type TEXT NOT NULL DEFAULT 'text/plain',
+      ext TEXT NOT NULL DEFAULT 'TXT',
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      UNIQUE(project_id, name)
+    );
+
+    CREATE TABLE IF NOT EXISTS chat_attachments (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      ext TEXT NOT NULL DEFAULT 'FILE',
+      mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      storage_rel_path TEXT NOT NULL,
+      extracted_text TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_chat_attachments_owner ON chat_attachments(tenant_id, user_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS chat_sessions (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      project_id TEXT,
+      title TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'agent',
+      permission TEXT NOT NULL DEFAULT 'ask',
+      model TEXT NOT NULL DEFAULT 'deepseek-flash',
+      thinking_level TEXT NOT NULL DEFAULT 'default',
+      selected_kb_ids_json TEXT NOT NULL DEFAULT '[]',
+      selected_expert_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS chat_messages (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      thinking TEXT NOT NULL DEFAULT '',
+      model TEXT NOT NULL DEFAULT '',
+      token_stats_json TEXT NOT NULL DEFAULT '{}',
+      tool_events_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS tool_approvals (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      tool_name TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      args_preview TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at TEXT NOT NULL,
+      resolved_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS user_skills (
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      skill_id TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, user_id, skill_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS knowledge_bases (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      scope TEXT NOT NULL DEFAULT 'personal',
+      external_kb_id TEXT,
+      engine TEXT NOT NULL DEFAULT 'local',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS kb_files (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      kb_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      file_type TEXT NOT NULL,
+      ext TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      uploader_name TEXT NOT NULL DEFAULT '',
+      storage_rel_path TEXT NOT NULL,
+      external_doc_id TEXT,
+      chunk_count INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'ready',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS kb_chunks (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      kb_id TEXT NOT NULL,
+      file_id TEXT NOT NULL,
+      file_name TEXT NOT NULL,
+      chunk_index INTEGER NOT NULL DEFAULT 1,
+      content TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS kb_chunk_embeddings (
+      chunk_id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      kb_id TEXT NOT NULL,
+      file_id TEXT NOT NULL,
+      model TEXT NOT NULL,
+      dims INTEGER NOT NULL,
+      vector_blob BLOB NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_kb_chunk_embeddings_kb
+      ON kb_chunk_embeddings(tenant_id, kb_id);
+
+    CREATE TABLE IF NOT EXISTS kb_engine_configs (
+      tenant_id TEXT PRIMARY KEY,
+      base_url TEXT NOT NULL,
+      api_key_enc TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_memories (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      content TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'explicit',
+      source_session_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS file_annotations (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      file_id TEXT NOT NULL,
+      file_name TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      anchor_json TEXT NOT NULL DEFAULT '{}',
+      comment TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS file_snapshots (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      file_id TEXT NOT NULL,
+      file_name TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      before_content TEXT NOT NULL DEFAULT '',
+      after_content TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS tenant_governance (
+      tenant_id TEXT PRIMARY KEY,
+      config_json TEXT NOT NULL DEFAULT '{}',
+      sso_secret_enc TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS kb_access_grants (
+      kb_id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      access_mode TEXT NOT NULL DEFAULT 'all',
+      allowed_user_ids_json TEXT NOT NULL DEFAULT '[]',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS scheduled_tasks (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      cron_expr TEXT NOT NULL,
+      schedule_config_json TEXT NOT NULL DEFAULT '',
+      schedule_label TEXT NOT NULL DEFAULT '',
+      prompt TEXT NOT NULL,
+      project_id TEXT,
+      expert_id TEXT,
+      selected_kb_ids_json TEXT NOT NULL DEFAULT '[]',
+      model TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      last_run_at TEXT,
+      last_status TEXT NOT NULL DEFAULT 'idle',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS scheduled_task_runs (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      trigger_type TEXT NOT NULL DEFAULT 'manual',
+      status TEXT NOT NULL DEFAULT 'running',
+      output TEXT NOT NULL DEFAULT '',
+      error_message TEXT NOT NULL DEFAULT '',
+      session_id TEXT,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      started_at TEXT NOT NULL,
+      finished_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS im_bots (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      platform TEXT NOT NULL,
+      name TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'connected',
+      credentials_enc TEXT NOT NULL DEFAULT '',
+      webhook_token TEXT NOT NULL,
+      project_id TEXT,
+      expert_id TEXT,
+      selected_kb_ids_json TEXT NOT NULL DEFAULT '[]',
+      model TEXT NOT NULL DEFAULT '',
+      access_mode TEXT NOT NULL DEFAULT 'owner_only',
+      allowlist_json TEXT NOT NULL DEFAULT '[]',
+      enable_chat INTEGER NOT NULL DEFAULT 1,
+      notify_task_done INTEGER NOT NULL DEFAULT 1,
+      notify_scheduled INTEGER NOT NULL DEFAULT 1,
+      last_active_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS im_message_logs (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      bot_id TEXT NOT NULL,
+      direction TEXT NOT NULL DEFAULT 'inbound',
+      sender TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL DEFAULT '',
+      reply TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'ok',
+      session_id TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS installed_plugins (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      plugin_id TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      config_enc TEXT NOT NULL DEFAULT '',
+      installed_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(tenant_id, user_id, plugin_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS bots (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      slug TEXT NOT NULL,
+      name TEXT NOT NULL,
+      short_title TEXT NOT NULL DEFAULT '',
+      avatar_style TEXT NOT NULL DEFAULT 'bot-blue',
+      avatar_text TEXT NOT NULL DEFAULT 'T',
+      avatar_config_json TEXT NOT NULL DEFAULT '',
+      role_type TEXT NOT NULL DEFAULT 'specialist',
+      duty TEXT NOT NULL DEFAULT '',
+      background_notes TEXT NOT NULL DEFAULT '',
+      workflow_hint TEXT NOT NULL DEFAULT '',
+      model TEXT NOT NULL DEFAULT '',
+      thinking_level TEXT NOT NULL DEFAULT 'default',
+      credit_source TEXT NOT NULL DEFAULT 'auto',
+      visibility TEXT NOT NULL DEFAULT 'all',
+      default_project_id TEXT,
+      allowed_delegate_ids_json TEXT NOT NULL DEFAULT '[]',
+      skill_ids_json TEXT NOT NULL DEFAULT '[]',
+      tool_mode TEXT NOT NULL DEFAULT 'all',
+      tool_ids_json TEXT NOT NULL DEFAULT '[]',
+      kb_ids_json TEXT NOT NULL DEFAULT '[]',
+      validator_name TEXT,
+      role_asset_slug TEXT,
+      max_turns INTEGER NOT NULL DEFAULT 12,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      installed INTEGER NOT NULL DEFAULT 0,
+      is_builtin INTEGER NOT NULL DEFAULT 0,
+      created_by TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(tenant_id, slug)
+    );
+
+    CREATE TABLE IF NOT EXISTS chat_channels (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'dm',
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      avatar_style TEXT NOT NULL DEFAULT 'bot-blue',
+      avatar_text TEXT NOT NULL DEFAULT 'T',
+      member_bot_ids_json TEXT NOT NULL DEFAULT '[]',
+      project_id TEXT,
+      kb_ids_json TEXT NOT NULL DEFAULT '[]',
+      group_summary TEXT NOT NULL DEFAULT '',
+      last_message_preview TEXT NOT NULL DEFAULT '',
+      last_message_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS channel_messages (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      channel_id TEXT NOT NULL,
+      parent_message_id TEXT,
+      sender_type TEXT NOT NULL DEFAULT 'user',
+      sender_name TEXT NOT NULL DEFAULT '',
+      sender_bot_id TEXT,
+      sender_avatar_style TEXT NOT NULL DEFAULT 'bot-blue',
+      sender_avatar_text TEXT NOT NULL DEFAULT 'T',
+      content TEXT NOT NULL DEFAULT '',
+      thinking TEXT NOT NULL DEFAULT '',
+      model TEXT NOT NULL DEFAULT '',
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      tool_events_json TEXT NOT NULL DEFAULT '[]',
+      delegate_traces_json TEXT NOT NULL DEFAULT '[]',
+      attachments_json TEXT NOT NULL DEFAULT '[]',
+      token_stats_json TEXT NOT NULL DEFAULT '{}',
+      run_id TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_runs (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      bot_id TEXT,
+      bot_name TEXT NOT NULL DEFAULT 'Telo Bot',
+      avatar_style TEXT NOT NULL DEFAULT 'bot-blue',
+      source_type TEXT NOT NULL DEFAULT 'session',
+      source_id TEXT NOT NULL DEFAULT '',
+      source_title TEXT NOT NULL DEFAULT '',
+      task_preview TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'running',
+      model TEXT NOT NULL DEFAULT '',
+      steps_count INTEGER NOT NULL DEFAULT 0,
+      prompt_tokens INTEGER NOT NULL DEFAULT 0,
+      completion_tokens INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      validator_report TEXT NOT NULL DEFAULT '',
+      harness_events_json TEXT NOT NULL DEFAULT '[]',
+      error_message TEXT NOT NULL DEFAULT '',
+      started_at TEXT NOT NULL,
+      finished_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS wiki_pages (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      slug TEXT NOT NULL,
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL DEFAULT '',
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      origin TEXT NOT NULL DEFAULT 'ai',
+      linked_ids_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS wiki_sources (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      page_id TEXT NOT NULL,
+      source_type TEXT NOT NULL DEFAULT 'messages',
+      source_id TEXT NOT NULL,
+      source_title TEXT NOT NULL DEFAULT '',
+      user_quote TEXT NOT NULL DEFAULT '',
+      assistant_conclusion TEXT NOT NULL DEFAULT '',
+      captured_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS wiki_conflicts (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      page_id TEXT NOT NULL,
+      field_label TEXT NOT NULL DEFAULT '核心口径',
+      old_value TEXT NOT NULL DEFAULT '',
+      suggested_value TEXT NOT NULL DEFAULT '',
+      source_type TEXT NOT NULL DEFAULT 'messages',
+      source_id TEXT NOT NULL DEFAULT '',
+      source_title TEXT NOT NULL DEFAULT '',
+      user_quote TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at TEXT NOT NULL,
+      resolved_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS wiki_revisions (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      page_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS kb_model_configs (
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      slot TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      provider_name TEXT NOT NULL DEFAULT '',
+      base_url TEXT NOT NULL DEFAULT '',
+      model TEXT NOT NULL DEFAULT '',
+      api_key_enc TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, user_id, slot)
+    );
+
+    CREATE TABLE IF NOT EXISTS project_handoffs (
+      project_id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      content TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS clarity_requests (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      source_type TEXT NOT NULL DEFAULT 'messages',
+      source_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      subtitle TEXT NOT NULL DEFAULT '',
+      questions_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'pending',
+      answers_json TEXT NOT NULL DEFAULT '{}',
+      custom_notes_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      resolved_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS mcp_connectors (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      preset_id TEXT NOT NULL DEFAULT '',
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT '通用工具',
+      transport TEXT NOT NULL DEFAULT 'http',
+      endpoint_url TEXT NOT NULL,
+      auth_type TEXT NOT NULL DEFAULT 'none',
+      auth_header_name TEXT NOT NULL DEFAULT 'Authorization',
+      secret_enc TEXT NOT NULL DEFAULT '',
+      custom_headers_enc TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'idle',
+      tools_json TEXT NOT NULL DEFAULT '[]',
+      last_error TEXT NOT NULL DEFAULT '',
+      last_tested_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_mcp_connectors_tenant_user
+      ON mcp_connectors (tenant_id, user_id);
+
+    CREATE TABLE IF NOT EXISTS bot_notes (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      bot_id TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'rule',
+      content TEXT NOT NULL,
+      source_quote TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_bot_notes_lookup
+      ON bot_notes (tenant_id, user_id, bot_id, kind, updated_at DESC);
+  `);
+
+  // Safe additive column migrations for existing v0.1/v0.2 databases
+  const addColumnSafe = (sql: string): boolean => {
+    try {
+      db.exec(sql);
+      return true;
+    } catch {
+      // Column already exists
+      return false;
+    }
+  };
+  addColumnSafe('ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0');
+  addColumnSafe('ALTER TABLE users ADD COLUMN allowed_expert_ids_json TEXT');
+  addColumnSafe("ALTER TABLE model_providers ADD COLUMN auth_type TEXT NOT NULL DEFAULT 'api-key'");
+  addColumnSafe("ALTER TABLE model_providers ADD COLUMN category TEXT NOT NULL DEFAULT 'llm'");
+  addColumnSafe("ALTER TABLE model_providers ADD COLUMN preset_id TEXT NOT NULL DEFAULT ''");
+  addColumnSafe("ALTER TABLE model_providers ADD COLUMN subscription_account TEXT NOT NULL DEFAULT ''");
+  addColumnSafe("ALTER TABLE model_providers ADD COLUMN model_meta_json TEXT NOT NULL DEFAULT '{}'");
+  addColumnSafe("ALTER TABLE project_files ADD COLUMN source_type TEXT NOT NULL DEFAULT 'upload'");
+  addColumnSafe('ALTER TABLE project_files ADD COLUMN source_id TEXT');
+  addColumnSafe("ALTER TABLE project_files ADD COLUMN source_title TEXT NOT NULL DEFAULT ''");
+  addColumnSafe("ALTER TABLE project_files ADD COLUMN updater_name TEXT NOT NULL DEFAULT ''");
+  addColumnSafe("ALTER TABLE channel_messages ADD COLUMN wiki_notices_json TEXT NOT NULL DEFAULT '[]'");
+  addColumnSafe("ALTER TABLE chat_messages ADD COLUMN wiki_notices_json TEXT NOT NULL DEFAULT '[]'");
+  addColumnSafe("ALTER TABLE bots ADD COLUMN avatar_config_json TEXT NOT NULL DEFAULT ''");
+  const addedChannelPinned = addColumnSafe('ALTER TABLE chat_channels ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
+  addColumnSafe('ALTER TABLE chat_channels ADD COLUMN pinned_at TEXT');
+  addColumnSafe('ALTER TABLE chat_channels ADD COLUMN unread_count INTEGER NOT NULL DEFAULT 0');
+  addColumnSafe("ALTER TABLE channel_messages ADD COLUMN reply_to_json TEXT NOT NULL DEFAULT ''");
+  addColumnSafe('ALTER TABLE channel_messages ADD COLUMN task_session_id TEXT');
+  addColumnSafe('ALTER TABLE projects ADD COLUMN is_bot_workspace INTEGER NOT NULL DEFAULT 0');
+  addColumnSafe('ALTER TABLE projects ADD COLUMN owner_bot_id TEXT');
+  addColumnSafe('ALTER TABLE projects ADD COLUMN local_path TEXT');
+  addColumnSafe('ALTER TABLE projects ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
+  addColumnSafe('ALTER TABLE chat_sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
+  addColumnSafe('ALTER TABLE chat_sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0');
+  addColumnSafe('ALTER TABLE wiki_pages ADD COLUMN bot_id TEXT');
+  addColumnSafe("ALTER TABLE wiki_pages ADD COLUMN bot_name TEXT NOT NULL DEFAULT ''");
+  addColumnSafe('ALTER TABLE bots ADD COLUMN deprecated INTEGER NOT NULL DEFAULT 0');
+  addColumnSafe("ALTER TABLE bots ADD COLUMN required_premises TEXT NOT NULL DEFAULT ''");
+  addColumnSafe("ALTER TABLE bots ADD COLUMN done_means TEXT NOT NULL DEFAULT ''");
+  addColumnSafe('ALTER TABLE bots ADD COLUMN prompt_version INTEGER NOT NULL DEFAULT 0');
+  addColumnSafe("ALTER TABLE scheduled_tasks ADD COLUMN schedule_config_json TEXT NOT NULL DEFAULT ''");
+  if (addedChannelPinned) {
+    try {
+      db.exec("UPDATE chat_channels SET pinned = 1, pinned_at = created_at WHERE kind = 'dm' AND name = 'Telo Bot'");
+    } catch {
+      // Ignore if table empty
+    }
+  }
+
+  // One-time v0.7.5 defaults migration for upgraded databases:
+  // move legacy hardcoded autoTitleModel/thinkingLevel defaults to provider-default / follow-default-model
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_flags (
+      flag TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL
+    );
+  `);
+  const migratedV075 = db.prepare("SELECT flag FROM schema_flags WHERE flag = 'v075_defaults'").get();
+  if (!migratedV075) {
+    try {
+      const rows = db.prepare('SELECT user_id, settings_json FROM user_settings').all() as Array<{
+        user_id: string;
+        settings_json: string;
+      }>;
+      const nowIso = new Date().toISOString();
+      for (const r of rows) {
+        try {
+          const parsed = JSON.parse(r.settings_json) as Record<string, unknown>;
+          let changed = false;
+          if (parsed.autoTitleModel === 'deepseek-flash') {
+            parsed.autoTitleModel = '';
+            changed = true;
+          }
+          if (parsed.enhancePromptModel === 'deepseek-flash') {
+            parsed.enhancePromptModel = '';
+            changed = true;
+          }
+          if (parsed.thinkingLevel === 'medium') {
+            parsed.thinkingLevel = 'default';
+            changed = true;
+          }
+          if (changed) {
+            db.prepare('UPDATE user_settings SET settings_json = ?, updated_at = ? WHERE user_id = ?').run(
+              JSON.stringify(parsed),
+              nowIso,
+              r.user_id
+            );
+          }
+        } catch {
+          // ignore malformed row
+        }
+      }
+      db.prepare("INSERT OR IGNORE INTO schema_flags (flag, applied_at) VALUES ('v075_defaults', ?)").run(nowIso);
+    } catch {
+      // ignore migration failure
+    }
+  }
+  const migratedBrandPrompt = db.prepare("SELECT flag FROM schema_flags WHERE flag = 'v080_telo_prompt_brand'").get();
+  if (!migratedBrandPrompt) {
+    try {
+      const rows = db.prepare('SELECT user_id, settings_json FROM user_settings').all() as Array<{
+        user_id: string;
+        settings_json: string;
+      }>;
+      const nowIso = new Date().toISOString();
+      for (const r of rows) {
+        try {
+          const parsed = JSON.parse(r.settings_json) as Record<string, unknown>;
+          if (
+            typeof parsed.globalInstructions === 'string' &&
+            parsed.globalInstructions.includes('# TeachCub 教育伙伴 · 默认工作指令')
+          ) {
+            parsed.globalInstructions = parsed.globalInstructions.replace(
+              '# TeachCub 教育伙伴 · 默认工作指令',
+              '# Telo 高校 AI 工作伙伴 · 默认工作指令'
+            );
+            db.prepare('UPDATE user_settings SET settings_json = ?, updated_at = ? WHERE user_id = ?').run(
+              JSON.stringify(parsed),
+              nowIso,
+              r.user_id
+            );
+          }
+        } catch {
+          // ignore
+        }
+      }
+      db.prepare("INSERT OR IGNORE INTO schema_flags (flag, applied_at) VALUES ('v080_telo_prompt_brand', ?)").run(
+        nowIso
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  const now = new Date().toISOString();
+
+  // Seed default tenant
+  const tenantExists = db.prepare('SELECT id FROM tenants WHERE id = ?').get(DEFAULT_TENANT_ID);
+  if (!tenantExists) {
+    db.prepare('INSERT INTO tenants (id, name, sso_enabled, created_at) VALUES (?, ?, 0, ?)').run(
+      DEFAULT_TENANT_ID,
+      '默认独立工作空间',
+      now
+    );
+  }
+
+  function ensureUserDefaults(tenantId: string, userId: string): void {
+    const ts = new Date().toISOString();
+    const existingSet = db.prepare('SELECT user_id FROM user_settings WHERE user_id = ?').get(userId);
+    if (!existingSet) {
+      const initSettings: UserSettingsDTO = {
+        ...DEFAULT_USER_SETTINGS,
+        globalInstructions: defaultAgentPrompt
+      };
+      db.prepare('INSERT INTO user_settings (user_id, tenant_id, settings_json, updated_at) VALUES (?, ?, ?, ?)').run(
+        userId,
+        tenantId,
+        JSON.stringify(initSettings),
+        ts
+      );
+    }
+
+    const existingProv = db.prepare('SELECT id FROM model_providers WHERE tenant_id = ? AND user_id = ? LIMIT 1').get(tenantId, userId);
+    if (!existingProv) {
+      const envDeepSeekKey = process.env.DEEPSEEK_API_KEY || '';
+      db.prepare(
+        `INSERT INTO model_providers (id, tenant_id, user_id, name, base_url, api_key_enc, models_json, is_default, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        newId('prov'),
+        tenantId,
+        userId,
+        'DeepSeek',
+        'https://api.deepseek.com/v1',
+        secretBox.encrypt(envDeepSeekKey),
+        JSON.stringify(['deepseek-flash', 'deepseek-chat', 'deepseek-reasoner']),
+        1,
+        envDeepSeekKey ? '已配置' : '待填密钥',
+        ts
+      );
+
+      db.prepare(
+        `INSERT INTO model_providers (id, tenant_id, user_id, name, base_url, api_key_enc, models_json, is_default, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        newId('prov'),
+        tenantId,
+        userId,
+        '本地算力盒子 (OpenAI 兼容)',
+        'http://127.0.0.1:8000/v1',
+        '',
+        JSON.stringify(['qwen-3.8-27b']),
+        0,
+        '就绪',
+        ts
+      );
+    }
+  }
+
+  // Seed default admin on fresh install (admin / admin123), and smoothly migrate untouched legacy default password
+  const anyUser = db.prepare('SELECT id FROM users LIMIT 1').get();
+  if (!anyUser) {
+    const adminId = newId('usr');
+    db.prepare(
+      `INSERT INTO users (id, tenant_id, username, display_name, password_hash, role, auth_source, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(adminId, DEFAULT_TENANT_ID, 'admin', '系统管理员', hashPassword('admin123'), 'admin', 'local', now);
+    ensureUserDefaults(DEFAULT_TENANT_ID, adminId);
+  } else {
+    const existingAdmin = db
+      .prepare('SELECT id, password_hash FROM users WHERE tenant_id = ? AND username = ?')
+      .get(DEFAULT_TENANT_ID, 'admin') as { id: string; password_hash: string } | undefined;
+    if (existingAdmin && verifyPassword('TeachCub2026!', existingAdmin.password_hash)) {
+      db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
+        hashPassword('admin123'),
+        existingAdmin.id
+      );
+    }
+  }
+
+  return {
+    db,
+    repoRoot,
+    dataDir,
+    uploadsDir,
+    cacheDir,
+    secretBox,
+    defaultAgentPrompt,
+    ensureUserDefaults,
+    close() {
+      db.close();
+    }
+  };
+}

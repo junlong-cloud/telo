@@ -1,0 +1,84 @@
+{
+  "name": "@telo/desktop",
+  "version": "0.12.4",
+  "private": true,
+  "type": "module",
+  "main": "main.mjs",
+  "description": "Telo 桌面端（一源双端：内置服务引擎 + 本机文件夹直连 + 混合向量知识库）",
+  "author": "TeachCub / Telo",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron .",
+    "prepare:build": "node scripts/prepare-build.mjs",
+    "dist:win:dir": "node scripts/prepare-build.mjs && electron-builder --win dir --x64",
+    "dist:win": "node scripts/prepare-build.mjs && electron-builder --win nsis --x64"
+  },
+  "devDependencies": {
+    "electron": "40.10.2",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "cn.teachcub.telo",
+    "productName": "Telo",
+    "electronVersion": "40.10.2",
+    "electronDist": "../../node_modules/electron/dist",
+    "npmRebuild": false,
+    "copyright": "Copyright © 2026 Telo",
+    "directories": {
+      "app": "build-staging/app",
+      "output": "release",
+      "buildResources": "build"
+    },
+    "afterPack": "scripts/after-pack.cjs",
+    "files": [
+      "main.mjs",
+      "updater.mjs",
+      "preload.cjs",
+      "package.json",
+      "build/icon.png",
+      "build/icon.ico"
+    ],
+    "extraResources": [
+      {
+        "from": "build-staging/telo-runtime",
+        "to": "telo-runtime"
+      },
+      {
+        "from": "build/icon.png",
+        "to": "icon.png"
+      },
+      {
+        "from": "build/icon.ico",
+        "to": "icon.ico"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "artifactName": "Telo-Setup-${version}.${ext}",
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "differentialPackage": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "shortcutName": "Telo",
+      "uninstallDisplayName": "Telo",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico",
+      "include": "scripts/installer.nsh",
+      "deleteAppDataOnUninstall": false
+    }
+  }
+}
