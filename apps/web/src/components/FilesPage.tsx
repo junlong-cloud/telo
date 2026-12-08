@@ -584,9 +584,9 @@ export const FilesPage: React.FC<FilesPageProps> = ({
                             <div className="telo-art-sub">
                               {art.projectName} ·{' '}
                               {art.sourceType === 'messages'
-                                ? `消息：${art.sourceTitle || '对话交付'}`
+                                ? `消息：${(art.sourceTitle || '对话交付').replace(/^(?:消息|会话)\s*[·:：]\s*/, '')}`
                                 : art.sourceType === 'chat'
-                                  ? `会话：${art.sourceTitle || '项目会话'}`
+                                  ? `会话：${(art.sourceTitle || '项目会话').replace(/^(?:会话|消息)\s*[·:：]\s*/, '')}`
                                   : '项目上传'}
                             </div>
                           </div>

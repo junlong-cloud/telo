@@ -67,16 +67,16 @@ const HARD_BLOCK_RULES: Array<{ re: RegExp; reason: string }> = [
   { re: /\b(?:diskpart|bcdedit)\b/i, reason: '永久拦截：禁止修改磁盘分区或系统启动配置。' },
   { re: /\bcipher\s+\/w\b|\bvssadmin\s+delete\b|\bwbadmin\s+delete\b|\bdd\s+if=/i, reason: '永久拦截：禁止执行擦除磁盘、删除卷影副本或底层块写命令。' },
   {
-    re: /\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:\/(?:\s|$|\*)|~(?:\s|$|\/)|[a-z]:[\\/]?['"]?(?:\s|$))/i,
-    reason: '永久拦截：禁止对根目录、主目录或整盘执行递归强删。'
+    re: /\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+['"]?(?:\/(?:\s|$|\*|etc\b|usr\b|bin\b|boot\b|lib\b|var\b|System\b)|~(?:\s|$|\/)|[a-z]:[\\/](?:$|['"]?(?:\s|$)|(?:windows|program files(?: \(x86\))?|users|boot|recovery|perflogs)(?:[\\/]|['"]?(?:\s|$))))/i,
+    reason: '永久拦截：禁止对根目录、主目录或系统关键目录（含子路径）执行递归强删。'
   },
   {
-    re: /\b(?:rd|rmdir)\s+\/s(?:\s+\/q)?\s+['"]?[a-z]:\\(?:windows|program files(?: \(x86\))?|users)?\\?['"]?(?:\s|$)/i,
-    reason: '永久拦截：禁止递归删除系统或用户根目录。'
+    re: /\b(?:rd|rmdir)\s+\/s(?:\s+\/q)?\s+['"]?[a-z]:\\(?:(?:windows|program files(?: \(x86\))?|users|boot|recovery)(?:\\[^\s'"]*)?\\?['"]?(?:\s|$)|['"]?(?:\s|$))/i,
+    reason: '永久拦截：禁止递归删除系统关键目录或用户根目录。'
   },
   {
-    re: /\bRemove-Item\b[^\n]*-Recurse[^\n]*(?:['"]?[a-z]:\\(?:windows|program files(?: \(x86\))?|users)?\\?['"]?(?:\s|$)|['"]\/['"])/i,
-    reason: '永久拦截：禁止对系统关键目录执行递归删除。'
+    re: /\bRemove-Item\b[^\n]*-Recurse[^\n]*(?:['"]?[a-z]:[\\/](?:(?:windows|program files(?: \(x86\))?|users|boot|recovery)(?:[\\/][^\s'"]*)?|[\\/]?(?:['"]?(?:\s|$)))|['"]\/['"])/i,
+    reason: '永久拦截：禁止对系统关键目录（含子路径）执行递归删除。'
   },
   {
     re: /\bSet-MpPreference\b[^\n]*-Disable|\bnetsh\s+advfirewall\b[^\n]*state\s+off/i,
@@ -385,9 +385,9 @@ function explainApprovalReason(command: string, inProjectDir: boolean): string {
     return '涉及修改 Git 提交或分支状态，需经你批准后执行';
   }
   if (!inProjectDir) {
-    return '该命令包含写入或修改操作，且目标目录在当前项目之外，需经你批准后执行';
+    return '该命令包含复合表达式或非只读操作，且目标目录在当前项目之外，需经你批准后执行';
   }
-  return '该命令包含非只读修改操作，需经你批准后执行';
+  return '该命令包含复合表达式或非静默白名单操作，需经你批准后执行';
 }
 
 export function classifyLocalCommand(

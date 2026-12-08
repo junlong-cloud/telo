@@ -70,7 +70,7 @@ export function createServer(options?: CreateServerOptions): ServerBundle {
     const body: HealthResponse = {
       ok: true,
       brand: 'Telo',
-      version: '0.12.4',
+      version: '0.12.5',
       piEngine: '@earendil-works/pi-agent-core@1.8.0',
       runtimeTarget: capabilities.target,
       capabilities,

@@ -269,7 +269,7 @@ const ROLE_CATALOG: ExpertMeta[] = [
   {
     id: 'teachcub-butler',
     slug: 'teachcub-teachcub-butler',
-    name: 'TeachCub 管家',
+    name: 'Telo 管家',
     short: '管家',
     kind: 'butler',
     domain: '平台服务',

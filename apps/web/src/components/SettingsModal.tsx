@@ -2460,7 +2460,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ? `v${desktopInfo.version.replace(/^v/i, '')}`
                     : health?.version
                       ? `v${health.version.replace(/^v/i, '')}`
-                      : 'v0.12.4'}
+                      : 'v0.12.5'}
                 </span>
               </div>
 
@@ -2471,7 +2471,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="settings-row">
                     <div className="settings-row-info">
                       <div className="settings-row-label">
-                        当前桌面端版本：v{desktopInfo?.version || '0.12.4'}
+                        当前桌面端版本：v{desktopInfo?.version || '0.12.5'}
                       </div>
                       <div className="storage-path-sub">
                         {updateState?.message ||
@@ -2671,72 +2671,74 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {/* 存储 */}
               <div className="settings-card">
                 <div className="settings-card-title">存储</div>
-                <div className="settings-row">
-                  <div className="settings-row-info">
-                    <div className="settings-row-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                      <span>数据保存路径</span>
-                      <span
-                        className="help-tip"
-                        title="Telo 会话数据库、项目文件与知识库索引的本地存储目录"
-                      >
-                        <HelpCircle size={13} />
-                      </span>
+                {desktopMode && (
+                  <>
+                    <div className="settings-row">
+                      <div className="settings-row-info">
+                        <div className="settings-row-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          <span>数据保存路径</span>
+                          <span
+                            className="help-tip"
+                            title="Telo 会话数据库、项目文件与知识库索引的本地存储目录"
+                          >
+                            <HelpCircle size={13} />
+                          </span>
+                        </div>
+                        <div className="storage-path-sub">
+                          {storageInfo?.configuredDataDir || '加载中...'}
+                          {storageInfo?.pendingRestart && (
+                            <span className="badge brand" style={{ marginLeft: 6 }}>
+                              重启生效
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => void openDesktopDataDir()}
+                        >
+                          打开目录
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => {
+                            setStoragePathDraft(storageInfo?.configuredDataDir || '');
+                            setEditingStoragePath((v) => !v);
+                          }}
+                        >
+                          更改路径...
+                        </button>
+                      </div>
                     </div>
-                    <div className="storage-path-sub">
-                      {storageInfo?.configuredDataDir || '加载中...'}
-                      {storageInfo?.pendingRestart && (
-                        <span className="badge brand" style={{ marginLeft: 6 }}>
-                          重启生效
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                    {desktopMode && (
-                      <button
-                        type="button"
-                        className="btn sm"
-                        onClick={() => void openDesktopDataDir()}
-                      >
-                        打开目录
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn sm"
-                      onClick={() => {
-                        setStoragePathDraft(storageInfo?.configuredDataDir || '');
-                        setEditingStoragePath((v) => !v);
-                      }}
-                    >
-                      更改路径...
-                    </button>
-                  </div>
-                </div>
 
-                {editingStoragePath && (
-                  <form className="storage-edit-bar" onSubmit={handleSaveStoragePath}>
-                    <input
-                      className="field-input"
-                      value={storagePathDraft}
-                      onChange={(e) => setStoragePathDraft(e.target.value)}
-                      placeholder="输入新的绝对目录路径，例如 D:\\TeloData"
-                      disabled={savingStoragePath}
-                      autoFocus
-                    />
-                    <button
-                      type="button"
-                      className="btn sm"
-                      onClick={() => setEditingStoragePath(false)}
-                      disabled={savingStoragePath}
-                    >
-                      取消
-                    </button>
-                    <button type="submit" className="btn primary sm" disabled={savingStoragePath}>
-                      {savingStoragePath && <Loader2 size={12} className="spin" />}
-                      保存
-                    </button>
-                  </form>
+                    {editingStoragePath && (
+                      <form className="storage-edit-bar" onSubmit={handleSaveStoragePath}>
+                        <input
+                          className="field-input"
+                          value={storagePathDraft}
+                          onChange={(e) => setStoragePathDraft(e.target.value)}
+                          placeholder="输入新的绝对目录路径，例如 D:\\TeloData"
+                          disabled={savingStoragePath}
+                          autoFocus
+                        />
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => setEditingStoragePath(false)}
+                          disabled={savingStoragePath}
+                        >
+                          取消
+                        </button>
+                        <button type="submit" className="btn primary sm" disabled={savingStoragePath}>
+                          {savingStoragePath && <Loader2 size={12} className="spin" />}
+                          保存
+                        </button>
+                      </form>
+                    )}
+                  </>
                 )}
 
                 <div className="settings-row">
@@ -2769,27 +2771,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {/* 电源 */}
               <div className="settings-card">
                 <div className="settings-card-title">电源</div>
-                <div className="settings-row">
-                  <div className="settings-row-info">
-                    <div className="settings-row-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                      <span>保持电脑唤醒</span>
-                      <span
-                        className="help-tip"
-                        title="长任务或定时执行期间尽量保持系统活跃，防止中途休眠中断"
-                      >
-                        <HelpCircle size={13} />
-                      </span>
+                {desktopMode && (
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <span>保持电脑唤醒</span>
+                        <span
+                          className="help-tip"
+                          title="长任务或定时执行期间尽量保持系统活跃，防止中途休眠中断"
+                        >
+                          <HelpCircle size={13} />
+                        </span>
+                      </div>
                     </div>
+                    <button
+                      type="button"
+                      className={`switch ${settings.keepAwake ? 'on' : ''}`}
+                      role="switch"
+                      aria-checked={Boolean(settings.keepAwake)}
+                      aria-label="保持电脑唤醒"
+                      onClick={() => void onUpdateSettings({ keepAwake: !settings.keepAwake })}
+                    />
                   </div>
-                  <button
-                    type="button"
-                    className={`switch ${settings.keepAwake ? 'on' : ''}`}
-                    role="switch"
-                    aria-checked={Boolean(settings.keepAwake)}
-                    aria-label="保持电脑唤醒"
-                    onClick={() => void onUpdateSettings({ keepAwake: !settings.keepAwake })}
-                  />
-                </div>
+                )}
 
                 <div className="settings-row">
                   <div className="settings-row-info">

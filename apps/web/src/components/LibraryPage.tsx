@@ -247,6 +247,11 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const consumeInitialTargetRef = useRef(onConsumeInitialTarget);
   consumeInitialTargetRef.current = onConsumeInitialTarget;
 
+  // Reset search filter when switching KB folder so stale query never hides files in another KB
+  useEffect(() => {
+    setSearch('');
+  }, [activeKbId]);
+
   // Reset local fresh snapshot whenever parent knowledgeBases prop refreshes
   useEffect(() => {
     setActiveKbFresh(null);

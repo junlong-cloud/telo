@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import type {
+  BotDTO,
   ExpertDTO,
   KnowledgeBaseDTO,
   ModelProviderDTO,
@@ -29,6 +30,7 @@ import { formatRelativeTime } from '../utils/format';
 import { ScheduleConfigPicker } from './ScheduleConfigPicker';
 
 interface ScheduledTasksPageProps {
+  bots: BotDTO[];
   experts: ExpertDTO[];
   projects: ProjectDTO[];
   knowledgeBases: KnowledgeBaseDTO[];
@@ -49,6 +51,7 @@ const DEFAULT_SCHEDULE_CONFIG: ScheduleConfigDTO = {
 };
 
 export const ScheduledTasksPage: React.FC<ScheduledTasksPageProps> = ({
+  bots,
   experts,
   projects,
   knowledgeBases,
@@ -220,7 +223,12 @@ export const ScheduledTasksPage: React.FC<ScheduledTasksPageProps> = ({
     }
   };
 
-  const expertMap = new Map(experts.map((e) => [e.id, e.name]));
+  const enabledBots = bots.filter((b) => b.enabled !== false);
+  const expertMap = new Map<string, string>([
+    ...experts.map((e) => [e.id, e.name] as const),
+    ...bots.map((b) => [b.id, b.name] as const),
+    ...bots.map((b) => [b.slug, b.name] as const)
+  ]);
 
   return (
     <main className="main-pane">
@@ -499,7 +507,7 @@ export const ScheduledTasksPage: React.FC<ScheduledTasksPageProps> = ({
               <div className="form-grid-2">
                 <div>
                   <label className="field-label" htmlFor="st-expert">
-                    绑定高校专家（选填）
+                    绑定执行助手（选填）
                   </label>
                   <select
                     id="st-expert"
@@ -507,10 +515,11 @@ export const ScheduledTasksPage: React.FC<ScheduledTasksPageProps> = ({
                     value={expertId}
                     onChange={(e) => setExpertId(e.target.value)}
                   >
-                    <option value="">通用助手</option>
-                    {experts.map((e) => (
-                      <option key={e.id} value={e.id}>
-                        {e.name}
+                    <option value="">默认（Telo Bot 总管）</option>
+                    {enabledBots.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                        {b.shortTitle ? ` · ${b.shortTitle}` : ''}
                       </option>
                     ))}
                   </select>

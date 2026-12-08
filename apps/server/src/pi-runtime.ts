@@ -207,6 +207,52 @@ function mapThinkingLevel(level: ThinkingLevel): PiThinkingLevel {
   return 'medium';
 }
 
+export type ResolvedThinkingFormat = 'openai' | 'openrouter' | 'deepseek' | 'zai' | 'qwen';
+
+export function resolveThinkingFormat(baseUrl: string, modelId: string): ResolvedThinkingFormat {
+  const sig = `${baseUrl} ${modelId}`.toLowerCase();
+  if (/openrouter\.ai/.test(sig)) return 'openrouter';
+  if (/deepseek/.test(sig)) return 'deepseek';
+  if (/zhipu|bigmodel\.cn|glm|zcode|volces\.com|doubao/.test(sig)) return 'zai';
+  if (/dashscope|qwen|siliconflow/.test(sig)) return 'qwen';
+  return 'openai';
+}
+
+export function applyThinkingOffToPayload(
+  payload: unknown,
+  format: ResolvedThinkingFormat,
+  isAnthropic: boolean
+): unknown {
+  if (!payload || typeof payload !== 'object') return payload;
+  const p = payload as Record<string, unknown>;
+  if (isAnthropic) {
+    p.thinking = { type: 'disabled' };
+    return p;
+  }
+  if (format === 'qwen') {
+    p.enable_thinking = false;
+    delete p.reasoning_effort;
+  } else if (format === 'deepseek' || format === 'zai') {
+    p.thinking = { type: 'disabled' };
+    delete p.reasoning_effort;
+  } else if (format === 'openrouter') {
+    p.reasoning = { effort: 'none' };
+    delete p.reasoning_effort;
+  } else {
+    p.reasoning_effort = 'none';
+  }
+  return p;
+}
+
+function formatCurrentSystemDate(): string {
+  const now = new Date();
+  const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  const yyyy = now.getFullYear();
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}（${weekdays[now.getDay()] || ''}）`;
+}
+
 function cleanAssistantTailForPrediction(raw: string, maxChars = 220): string {
   const cleaned = raw
     .replace(/```[\s\S]*?```/g, ' ')
@@ -261,6 +307,7 @@ function buildSystemPrompt(opts: {
   hasLocalShell?: boolean;
 }): string {
   const parts: string[] = [];
+  parts.push(`当前系统日期：${formatCurrentSystemDate()}。涉及文件命名、日程推算或时效判断时以此日期为准，严禁编造过往年份。`);
 
   if (opts.bot) {
     parts.push(
@@ -1715,7 +1762,7 @@ export class PiRuntimeManager {
       }
     };
     const artifactSourceMeta = {
-      sourceType: (sourceType === 'channel' ? 'messages' : 'chat') as 'messages' | 'chat',
+      sourceType: (sourceType === 'channel' || rootSourceType === 'channel' ? 'messages' : 'chat') as 'messages' | 'chat',
       sourceId: sessionId.replace(/^chn:/, ''),
       sourceTitle,
       updaterName: bot?.name || user.displayName || user.username
@@ -2188,15 +2235,17 @@ export class PiRuntimeManager {
             };
           }
 
+          const resolvePickedLabels = (q: (typeof normQuestions)[number]) =>
+            (result.answers?.[q.id] || []).map((val) => q.options.find((o) => o.value === val)?.label || val);
           const lines = normQuestions.map((q) => {
-            const picked = (result.answers?.[q.id] || []).join('、');
+            const picked = resolvePickedLabels(q).join('、');
             const note = (result.customNotes?.[q.id] || '').trim();
             const merged = [picked, note ? `补充：${note}` : ''].filter(Boolean).join('；');
             return `- ${q.question} → ${merged || '采用推荐项'}`;
           });
           const compactSummary = normQuestions
             .map((q) => {
-              const picked = (result.answers?.[q.id] || []).join('、');
+              const picked = resolvePickedLabels(q).join('、');
               const note = (result.customNotes?.[q.id] || '').trim().replace(/\s+/g, ' ');
               return [picked, note].filter(Boolean).join('；') || '采用推荐项';
             })
@@ -4368,15 +4417,23 @@ export class PiRuntimeManager {
     const isAnthropicEndpoint = /anthropic\.com|\/anthropic/i.test(provider.baseUrl);
     const scannedMeta = provider.modelMeta?.[resolvedModelId];
     const useProviderDefault = effectiveThinking === 'default';
+    const isThinkingOff = effectiveThinking === 'off';
+    const thinkingFormat = resolveThinkingFormat(provider.baseUrl, resolvedModelId);
     const piModel: Model<'openai-completions' | 'anthropic-messages'> = {
       id: resolvedModelId,
       name: resolvedModelId,
       api: isAnthropicEndpoint ? 'anthropic-messages' : 'openai-completions',
       provider: provider.name,
       baseUrl: provider.baseUrl,
-      reasoning:
-        !useProviderDefault &&
-        /reasoner|r1|qwen|think|claude-opus|claude-sonnet|glm-z1|seed|o1|o3|o4|kimi-k2/i.test(resolvedModelId),
+      reasoning: !useProviderDefault,
+      ...(!isAnthropicEndpoint && !useProviderDefault
+        ? {
+            compat: {
+              supportsReasoningEffort: true,
+              thinkingFormat
+            }
+          }
+        : {}),
       input: ['text'],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: scannedMeta?.contextWindow || 128000,
@@ -4694,24 +4751,44 @@ export class PiRuntimeManager {
       ? createMockPiStreamFn(new Set(tools.map((t) => t.name)))
       : isAnthropicEndpoint
         ? (model, context, options) => {
+            const rawOpts = (options || {}) as Record<string, unknown>;
+            const prevOnPayload = typeof rawOpts.onPayload === 'function' ? rawOpts.onPayload : undefined;
             const opts = useProviderDefault
               ? (() => {
-                  const { reasoning: _r, ...rest } = (options || {}) as Record<string, unknown>;
+                  const { reasoning: _r, ...rest } = rawOpts;
                   return rest;
                 })()
-              : options;
+              : isThinkingOff
+                ? {
+                    ...rawOpts,
+                    onPayload: (payload: unknown, m: unknown) => {
+                      const next = prevOnPayload ? prevOnPayload(payload, m) : payload;
+                      return applyThinkingOffToPayload(next ?? payload, thinkingFormat, true);
+                    }
+                  }
+                : rawOpts;
             return streamAnthropicMessages(model as Model<'anthropic-messages'>, context, {
               ...(opts || {}),
               apiKey: provider.apiKey || 'local-no-key'
             });
           }
         : (model, context, options) => {
+            const rawOpts = (options || {}) as Record<string, unknown>;
+            const prevOnPayload = typeof rawOpts.onPayload === 'function' ? rawOpts.onPayload : undefined;
             const opts = useProviderDefault
               ? (() => {
-                  const { reasoning: _r, maxTokens: _mt, ...rest } = (options || {}) as Record<string, unknown>;
+                  const { reasoning: _r, maxTokens: _mt, ...rest } = rawOpts;
                   return rest;
                 })()
-              : options;
+              : isThinkingOff
+                ? {
+                    ...rawOpts,
+                    onPayload: (payload: unknown, m: unknown) => {
+                      const next = prevOnPayload ? prevOnPayload(payload, m) : payload;
+                      return applyThinkingOffToPayload(next ?? payload, thinkingFormat, false);
+                    }
+                  }
+                : rawOpts;
             return streamOpenAICompletions(model as Model<'openai-completions'>, context, {
               ...(opts || {}),
               apiKey: provider.apiKey || 'local-no-key'
@@ -5569,7 +5646,8 @@ export class PiRuntimeManager {
       '1. 用户在问 AI 能做什么、支持事项、功能清单、产品怎么用、怎么绑定/配置；',
       '2. 通用知识科普、概念解释、泛化清单、或通篇标注【待补充】尚未落定事实的草稿；',
       '3. 纯粹的一次性写作/格式指令（如“按六类列出”“用中文清单呈现”“不要编造”）；',
-      '4. 普通寒暄、感谢、泛泛追问，没有透露用户自身事实、偏好或已确定的项目决策。',
+      '4. 普通寒暄、感谢、泛泛追问，没有透露用户自身事实、偏好或已确定的项目决策；',
+      '5. 一次性文档/PPT/Excel/网页生成任务（例如“帮我做个4页PPT”“整理这份会议纪要”）或带有「[测试]」「测试用」标记的演练请求，除非用户明确声明了自己的长期事实/偏好/已拍板规则。',
       '',
       '【应当返回 shouldSave: true 的情况】：',
       '1. 用户明确说出自己的学校类型、学院/部门、岗位、主讲课程、工作对象或长期格式/协作偏好；',

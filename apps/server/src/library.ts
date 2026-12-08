@@ -513,8 +513,9 @@ function isNonMemoryMetaPrompt(cleanUser: string): boolean {
   if (/记住|记一下|以后按这个|我负责|我主讲|我的偏好是|我习惯|我是[^，。]{1,12}(?:老师|教授|辅导员|主任|院长)|我在[^，。]{1,12}(?:学院|大学|学校|处|系|办)/.test(cleanUser)) {
     return false;
   }
-  // Capability inquiries, product onboarding, how-to questions, and generic assistant capability prompts
+  // Skip capability queries, onboarding, test drills, and how-to meta-questions
   if (
+    /^\[测试[^\]]*\]/.test(cleanUser) ||
     /(?:说明|介绍|列举|告诉我).{0,20}(?:你能|你可以|你可提供|可提供的支持|支持事项|功能清单|能力边界|可以做什么)/.test(cleanUser) ||
     /(?:你能|你会|你可以)(?:做|干|帮我做|提供)(?:什么|哪些)/.test(cleanUser) ||
     /^(?:怎么|如何|怎样)(?:绑定|使用|配置|登录|接入|设置|开启|关闭)/.test(cleanUser) ||

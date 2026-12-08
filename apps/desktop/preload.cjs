@@ -5,7 +5,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('teloDesktop', {
   isDesktop: true,
   platform: process.platform,
-  version: '0.12.4',
+  version: '0.12.5',
   openPath: (targetPath) => ipcRenderer.invoke('telo:open-native-path', targetPath),
   showItemInFolder: (targetPath) => ipcRenderer.invoke('telo:show-item-in-folder', targetPath),
   pickFolder: (defaultPath) => ipcRenderer.invoke('telo:pick-folder', defaultPath),

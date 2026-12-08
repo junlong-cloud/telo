@@ -1020,6 +1020,7 @@ export const App: React.FC = () => {
         await handleUpdateSessionConfig({ selectedKbIds: nextIds });
         notify(`已新建并勾选知识库「${created.name}」`);
       } else {
+        setFocusKbId(created.id);
         notify(`已新建知识库「${created.name}」`);
       }
       await refreshKnowledgeBases();
@@ -2549,6 +2550,7 @@ export const App: React.FC = () => {
         <Suspense fallback={<RouteFallback />}>
           <ScheduledTasksPage
             key={scheduledRefreshTick}
+            bots={bots}
             experts={experts}
             projects={projects}
             knowledgeBases={knowledgeBases}

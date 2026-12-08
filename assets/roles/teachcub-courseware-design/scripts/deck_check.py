@@ -30,10 +30,13 @@ def read(p):
 
 
 def pages(text):
-    """按 ### P<n>｜标题 切页，返回 [(页号, 标题, 正文)]。"""
+    """按常见页标题格式切页（如 ### P1｜标题、## 第 1 页：标题、## Slide 1: 标题），返回 [(页号, 标题, 正文)]。"""
     out, cur = [], None
+    page_re = re.compile(
+        r"^#{2,4}\s*(?:P|p|Slide\s*|SLIDE\s*|第\s*)(\d+)(?:\s*页)?\s*[｜|:：\-—·\s]\s*(.+)$"
+    )
     for ln in text.split("\n"):
-        m = re.match(r"^###\s*P(\d+)\s*[｜|]\s*(.+)$", ln.strip())
+        m = page_re.match(ln.strip())
         if m:
             if cur:
                 out.append(cur)
