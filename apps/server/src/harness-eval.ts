@@ -201,7 +201,7 @@ async function runHarnessBenchmark() {
     await runCase('Harness 6: 一源双端能力声明与 Pi 原生 6 文件工具清单', async () => {
       const health = await (await fetch(`${base}/api/health`)).json();
       assert.equal(health.brand, 'Telo');
-      assert.equal(health.version, '0.12.5');
+      assert.equal(health.version, '0.12.6');
       assert.equal(health.capabilities.piNativeFileTools.length, 6);
       return `brand=${health.brand}, target=${health.runtimeTarget}, nativeFileTools=${health.capabilities.piNativeFileTools.length}`;
     });

@@ -159,12 +159,13 @@ export const Composer: React.FC<ComposerProps> = ({
   const shellRef = useRef<HTMLDivElement | null>(null);
   const attachInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Auto-resize textarea
+  // Auto-resize textarea upward up to half viewport height (48vh max)
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 164)}px`;
+    const maxHeight = Math.max(180, Math.floor((typeof window !== 'undefined' ? window.innerHeight : 800) * 0.48));
+    el.style.height = `${Math.min(el.scrollHeight, maxHeight)}px`;
   }, [value]);
 
   // Programmatic focus trigger (e.g., when packing webpage annotations into composer)

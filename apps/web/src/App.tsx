@@ -1020,10 +1020,12 @@ export const App: React.FC = () => {
         await handleUpdateSessionConfig({ selectedKbIds: nextIds });
         notify(`已新建并勾选知识库「${created.name}」`);
       } else {
-        setFocusKbId(created.id);
         notify(`已新建知识库「${created.name}」`);
       }
       await refreshKnowledgeBases();
+      if (!pendingDepositFile && createKbSource !== 'composer') {
+        setFocusKbId(created.id);
+      }
     } catch (err) {
       handleApiFailure(err, '新建知识库失败');
       throw err;
@@ -2249,6 +2251,12 @@ export const App: React.FC = () => {
           route={route}
           sessions={sessions}
           activeSessionId={activeSessionId}
+          runningSessionId={isStreaming ? activeSessionId : null}
+          attentionSessionId={
+            approvals.some((a) => a.status === 'pending') || clarities.some((c) => c.status === 'pending')
+              ? activeSessionId
+              : null
+          }
           groups={groups}
           projects={projects}
           activeProjectId={activeProject?.id ?? null}

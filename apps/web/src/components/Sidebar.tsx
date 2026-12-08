@@ -36,6 +36,8 @@ interface SidebarProps {
   route: NavRoute;
   sessions: SessionDTO[];
   activeSessionId: string | null;
+  runningSessionId?: string | null;
+  attentionSessionId?: string | null;
   groups: ProjectGroupDTO[];
   projects: ProjectDTO[];
   activeProjectId: string | null;
@@ -74,6 +76,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   route,
   sessions,
   activeSessionId,
+  runningSessionId = null,
+  attentionSessionId = null,
   groups,
   projects,
   activeProjectId,
@@ -103,6 +107,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [editingGroupName, setEditingGroupName] = useState('');
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [menu, setMenu] = useState<ContextMenuState>(null);
   const [moveSubmenuOpen, setMoveSubmenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -210,7 +215,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const manualProjects = projects.filter((p) => !p.isBotWorkspace || p.id === activeProjectId);
   const ungroupedProjects = manualProjects.filter((p) => !p.groupId || !groupIds.has(p.groupId));
 
-  const renderSessionRow = (s: SessionDTO) => {
+  const renderSessionRow = (s: SessionDTO, opts?: { inProject?: boolean }) => {
+    const inProject = Boolean(opts?.inProject);
     const isActive = route === 'chat' && activeSessionId === s.id;
     const isEditing = editingSessionId === s.id;
 
@@ -236,10 +242,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
       );
     }
 
+    const isRunning = runningSessionId === s.id;
+    const needsAttention = !isRunning && attentionSessionId === s.id;
+
     return (
       <div
-        key={s.id}
-        className={`thread-item-wrap ${isActive ? 'active' : ''} ${s.pinned ? 'is-pinned' : ''}`}
+        key={inProject ? `proj-${s.projectId}-${s.id}` : s.id}
+        className={`thread-item-wrap ${isActive ? 'active' : ''} ${s.pinned ? 'is-pinned' : ''} ${inProject ? 'in-project' : ''}`}
         onContextMenu={(e) => {
           e.preventDefault();
           openMenuAt({ kind: 'session', session: s, x: e.clientX, y: e.clientY });
@@ -252,11 +261,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
           title={s.projectName ? `${s.projectName} · ${s.title}` : s.title}
         >
           <span className="thread-item-title-row">
+            {isRunning ? (
+              <span className="session-status-dot running" title="执行中" aria-label="执行中" />
+            ) : needsAttention ? (
+              <span className="session-status-dot attention" title="待你处理" aria-label="待你处理" />
+            ) : null}
             {s.pinned && <Pin size={11} className="sidebar-pin-mark" aria-label="已置顶" />}
             <span className="thread-item-title">{s.title || '未命名会话'}</span>
           </span>
           <span className="thread-item-tag">
-            {s.projectName && s.title !== s.projectName && !s.title.startsWith(s.projectName)
+            {!inProject && s.projectName && s.title !== s.projectName && !s.title.startsWith(s.projectName)
               ? s.projectName
               : formatRelativeTime(s.updatedAt)}
           </span>
@@ -282,55 +296,85 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const renderProjectRow = (p: ProjectDTO) => {
     const isActive = route === 'chat' && activeProjectId === p.id;
+    const projectSessions = activeSessions.filter((s) => s.projectId === p.id);
+    const isExpanded = !collapsedProjects[p.id];
+    const hasRunningChild = projectSessions.some((s) => s.id === runningSessionId);
+    const hasAttentionChild = !hasRunningChild && projectSessions.some((s) => s.id === attentionSessionId);
     return (
-      <div
-        key={p.id}
-        className={`project-row-wrap ${isActive ? 'active' : ''} ${p.pinned ? 'is-pinned' : ''}`}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          openMenuAt({ kind: 'project', project: p, x: e.clientX, y: e.clientY });
-        }}
-      >
-        <button
-          type="button"
-          className="project-row"
-          onClick={() => onSelectProject(p)}
-          title={p.localPath ? `${p.name}\n本机目录：${p.localPath}` : p.description || p.name}
+      <div key={p.id} className="project-tree-node">
+        <div
+          className={`project-row-wrap ${isActive ? 'active' : ''} ${p.pinned ? 'is-pinned' : ''}`}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            openMenuAt({ kind: 'project', project: p, x: e.clientX, y: e.clientY });
+          }}
         >
-          <span className="project-row-left">
-            {isActive ? <FolderOpen size={14} /> : <Folder size={14} />}
-            <span className="project-row-name">{p.name}</span>
-            {p.pinned && <Pin size={10} className="sidebar-pin-mark" aria-label="已置顶" />}
-          </span>
-          <span className="project-file-count">{p.fileCount}</span>
-        </button>
-        <div className="project-row-actions">
           <button
             type="button"
-            className="thread-mini-btn"
-            title="在此项目新建对话"
-            aria-label={`在 ${p.name} 新建对话`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onNewSessionInProject(p);
+            className="project-row"
+            onClick={() => {
+              if (projectSessions.length > 0 && isActive) {
+                setCollapsedProjects((prev) => ({ ...prev, [p.id]: !prev[p.id] }));
+              } else {
+                if (collapsedProjects[p.id]) {
+                  setCollapsedProjects((prev) => ({ ...prev, [p.id]: false }));
+                }
+                onSelectProject(p);
+              }
             }}
+            title={p.localPath ? `${p.name}\n本机目录：${p.localPath}` : p.description || p.name}
           >
-            <MessageSquarePlus size={13} />
+            <span className="project-row-left">
+              {isActive || (projectSessions.length > 0 && isExpanded) ? (
+                <FolderOpen size={14} />
+              ) : (
+                <Folder size={14} />
+              )}
+              <span className="project-row-name">{p.name}</span>
+              {p.pinned && <Pin size={10} className="sidebar-pin-mark" aria-label="已置顶" />}
+              {!isExpanded && hasRunningChild && (
+                <span className="session-status-dot running" title="项目内有运行中会话" />
+              )}
+              {!isExpanded && hasAttentionChild && (
+                <span className="session-status-dot attention" title="项目内有待处理会话" />
+              )}
+            </span>
+            <span className="project-file-count">{p.fileCount}</span>
           </button>
-          <button
-            type="button"
-            className="thread-mini-btn"
-            title="更多操作（置顶 / 打开文件夹 / 编辑 / 删除）"
-            aria-label={`项目更多操作 ${p.name}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              const rect = e.currentTarget.getBoundingClientRect();
-              openMenuAt({ kind: 'project', project: p, x: rect.right + 4, y: rect.top });
-            }}
-          >
-            <MoreHorizontal size={14} />
-          </button>
+          <div className="project-row-actions">
+            <button
+              type="button"
+              className="thread-mini-btn"
+              title="在此项目新建对话"
+              aria-label={`在 ${p.name} 新建对话`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setCollapsedProjects((prev) => ({ ...prev, [p.id]: false }));
+                onNewSessionInProject(p);
+              }}
+            >
+              <MessageSquarePlus size={13} />
+            </button>
+            <button
+              type="button"
+              className="thread-mini-btn"
+              title="更多操作（置顶 / 打开文件夹 / 编辑 / 删除）"
+              aria-label={`项目更多操作 ${p.name}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                const rect = e.currentTarget.getBoundingClientRect();
+                openMenuAt({ kind: 'project', project: p, x: rect.right + 4, y: rect.top });
+              }}
+            >
+              <MoreHorizontal size={14} />
+            </button>
+          </div>
         </div>
+        {projectSessions.length > 0 && isExpanded && (
+          <div className="project-sessions-list" aria-label={`${p.name} 下的对话`}>
+            {projectSessions.map((s) => renderSessionRow(s, { inProject: true }))}
+          </div>
+        )}
       </div>
     );
   };
@@ -386,7 +430,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {activeSessions.length === 0 ? (
             <div className="sidebar-empty-hint">暂无会话，点击上方「新建任务」开始</div>
           ) : (
-            activeSessions.map(renderSessionRow)
+            activeSessions.map((s) => renderSessionRow(s))
           )}
 
           {archivedSessions.length > 0 && (
@@ -402,7 +446,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </button>
               {archivedOpen && (
                 <div className="sidebar-archived-list">
-                  {archivedSessions.map(renderSessionRow)}
+                  {archivedSessions.map((s) => renderSessionRow(s))}
                 </div>
               )}
             </div>

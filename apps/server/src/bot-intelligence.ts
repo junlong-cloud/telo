@@ -520,17 +520,19 @@ export function assessDelegationQuality(opts: {
     issues.push(`离线质检未通过（${validatorReport.slice(0, 180)}），必须按报错逐项修平后重新校验`);
   }
 
-  // 2. Deliverable file requested explicitly, yet zero files were written/exported
-  const expectsFile =
-    DELIVERABLE_INTENT_RE.test(combinedSpec) &&
-    !/仅(?:分析|回答|建议|讨论|梳理大纲|先给思路|不要生成文件|先不写文件)/i.test(combinedSpec);
+  // 2. Deliverable file requested explicitly in user/task prompt, yet zero files were written/exported
+  // (avoid triggering full rework when user only asked for text review/advice and reply is already substantive)
+  const taskExplicitlyRequestsFile =
+    /(?:导出|生成|输出|制作|写一份|落盘).{0,24}(?:\.docx|\.xlsx|\.pptx|Word|Excel|PPT|文档|表格|课件|报告|台账|对账表|方案)/i.test(
+      taskText
+    ) && !/仅(?:分析|回答|建议|讨论|梳理大纲|先给思路|不要生成文件|先不写文件|直接输出|直接回复)/i.test(taskText);
   if (
-    expectsFile &&
+    taskExplicitlyRequestsFile &&
     attachments.length === 0 &&
     targetBot.slug !== 'growth-mentor' &&
     !/ask_clarification|等你确认|请先确认/.test(cleanReply)
   ) {
-    issues.push('任务要求产出实际项目交付文件，但本轮尚未写入或导出任何文件，请直接把完整成品落盘到项目目录');
+    issues.push('任务明确要求产出交付文件，但本轮尚未写入或导出任何文件，请直接把完整成品落盘到项目目录');
   }
 
   // 3. Empty or near-empty stub reply with no file output

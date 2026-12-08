@@ -1150,11 +1150,12 @@ async function storeAndIndexKbFile(
   }
 
   const now = new Date().toISOString();
+  const initialStatus: 'ready' | 'error' = chunks.length > 0 ? 'ready' : 'error';
   appDb.db
     .prepare(
       `INSERT INTO kb_files
        (id, tenant_id, user_id, kb_id, name, file_type, ext, size_bytes, uploader_name, storage_rel_path, external_doc_id, chunk_count, status, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       fileId,
@@ -1169,6 +1170,7 @@ async function storeAndIndexKbFile(
       relPath,
       externalDocId,
       chunks.length,
+      initialStatus,
       now
     );
 

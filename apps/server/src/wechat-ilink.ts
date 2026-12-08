@@ -11,6 +11,7 @@ import type {
 import type { AppDatabase } from './db.js';
 import { newId } from './crypto.js';
 import { getUserSettings } from './settings.js';
+import { getBotByIdOrSlug } from './bots.js';
 import type { PiRuntimeManager } from './pi-runtime.js';
 
 const DEFAULT_ILINK_BASE_URL = 'https://ilinkai.weixin.qq.com';
@@ -783,11 +784,16 @@ export class WeChatILinkManager {
       .run(newId('msg'), botRow.tenant_id, botRow.user_id, sessionId, text, now);
 
     try {
+      // Attach bound Bot or default to Telo Bot (space coordinator) so WeChat users can delegate to all specialists
+      const wechatBot =
+        (botRow.expert_id ? getBotByIdOrSlug(this.appDb, ownerUser.tenantId, botRow.expert_id) : null) ||
+        getBotByIdOrSlug(this.appDb, ownerUser.tenantId, 'telo-bot');
       const outcome = await this.runtime.runSessionTurn({
         user: ownerUser,
         sessionId,
         projectId: botRow.project_id,
-        selectedExpertId: botRow.expert_id,
+        selectedExpertId: wechatBot ? null : botRow.expert_id,
+        bot: wechatBot,
         selectedKbIds,
         mode: 'agent',
         permission: 'accept-edits',
@@ -795,6 +801,9 @@ export class WeChatILinkManager {
         thinkingLevel: settings.thinkingLevel || 'default',
         history,
         userContent: text,
+        extraContextBlock:
+          '【微信通道说明】当前用户通过微信私信联系你（仅支持文本回复，无法直接点击澄清卡片或预览本地文件）。' +
+          '需要专业分工时照常调用 `delegate_to_bot` 派活给对应专职助手；若生成了 Word/Excel/PPT 等成品文件，请在微信回复中简明汇报核心结论，并提示用户「完整文件已同步存入 Telo 文件库，回电脑端即可直接打开或下载」。',
         emit: () => {},
         sourceType: 'im',
         sourceTitle: `微信 · ${botRow.name}`

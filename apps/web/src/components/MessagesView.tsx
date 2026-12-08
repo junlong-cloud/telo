@@ -349,6 +349,14 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   inputTextRef.current = inputText;
 
   useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const maxHeight = Math.max(180, Math.floor((typeof window !== 'undefined' ? window.innerHeight : 800) * 0.48));
+    el.style.height = `${Math.min(el.scrollHeight, maxHeight)}px`;
+  }, [inputText, activeChannelId]);
+
+  useEffect(() => {
     if (draftPrompt) {
       setInputText(draftPrompt);
       onConsumeDraftPrompt?.();

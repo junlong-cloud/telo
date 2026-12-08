@@ -2460,7 +2460,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ? `v${desktopInfo.version.replace(/^v/i, '')}`
                     : health?.version
                       ? `v${health.version.replace(/^v/i, '')}`
-                      : 'v0.12.5'}
+                      : 'v0.12.6'}
                 </span>
               </div>
 
@@ -2471,7 +2471,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="settings-row">
                     <div className="settings-row-info">
                       <div className="settings-row-label">
-                        当前桌面端版本：v{desktopInfo?.version || '0.12.5'}
+                        当前桌面端版本：v{desktopInfo?.version || '0.12.6'}
                       </div>
                       <div className="storage-path-sub">
                         {updateState?.message ||

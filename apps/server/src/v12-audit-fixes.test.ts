@@ -5,7 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { classifyLocalCommand } from './local-shell.js';
-import { applyThinkingOffToPayload, resolveThinkingFormat } from './pi-runtime.js';
+import {
+  applyThinkingOffToPayload,
+  detectPhantomDeliveryClaim,
+  isTransientScratchArtifactName,
+  resolveThinkingFormat
+} from './pi-runtime.js';
 
 test('Suite 50-A: thinkingLevel format detection and off-payload patching work for DeepSeek/GLM/Qwen/OpenAI', () => {
   assert.equal(resolveThinkingFormat('http://127.0.0.1:4970/v1', 'workbuddy/deepseek-v4.1-flash'), 'deepseek');
@@ -103,4 +108,26 @@ test('Suite 50-C: deck_check.py recognizes ### P1｜, ## 第 1 页：, and ## Sl
       // ignore
     }
   }
+});
+
+test('Suite 50-D: anti-phantom-delivery guard and transient scratch artifact filter work', () => {
+  assert.equal(isTransientScratchArtifactName('_calc.json'), true);
+  assert.equal(isTransientScratchArtifactName('zz-test-deck.md'), true);
+  assert.equal(isTransientScratchArtifactName('智慧实训室项目风控简报.docx'), false);
+
+  const fakeDelegate = detectPhantomDeliveryClaim({
+    bot: { roleType: 'coordinator' } as any,
+    replyContent: '演示助手交回了 4 页 .pptx，我已逐页核验通过，每页一句话结论齐全。',
+    toolEvents: [{ toolCallId: 't1', toolName: 'search_knowledge_base', summary: '查库', status: 'done' }],
+    attachments: []
+  });
+  assert.ok(fakeDelegate && fakeDelegate.includes('delegate_to_bot'));
+
+  const realDelegate = detectPhantomDeliveryClaim({
+    bot: { roleType: 'coordinator' } as any,
+    replyContent: '演示助手交回了 4 页 .pptx，我已逐页核验通过。',
+    toolEvents: [{ toolCallId: 't2', toolName: 'delegate_to_bot', summary: '派活', status: 'done' }],
+    attachments: []
+  });
+  assert.equal(realDelegate, null);
 });

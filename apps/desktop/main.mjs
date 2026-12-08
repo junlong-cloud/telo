@@ -18,7 +18,7 @@ import { createDesktopUpdater } from './updater.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const APP_VERSION = '0.12.5';
+const APP_VERSION = '0.12.6';
 const SMOKE_TEST = process.argv.includes('--smoke-test');
 const smokeReportArg = process.argv.find((a) => a.startsWith('--smoke-report='));
 const SMOKE_REPORT_PATH = smokeReportArg ? smokeReportArg.slice('--smoke-report='.length) : '';

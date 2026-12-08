@@ -244,6 +244,59 @@ export function applyThinkingOffToPayload(
   return p;
 }
 
+export function isTransientScratchArtifactName(name: string): boolean {
+  const base = String(name || '').trim().replace(/^.*[\\/]/, '');
+  if (!base) return true;
+  return /^(?:_|zz-)/i.test(base);
+}
+
+export function detectPhantomDeliveryClaim(opts: {
+  bot?: BotDTO | null;
+  replyContent: string;
+  toolEvents: ToolEventDTO[];
+  attachments: ChannelAttachmentDTO[];
+}): string | null {
+  const text = String(opts.replyContent || '').trim();
+  if (!text || text.length < 24) return null;
+
+  const calledDelegate = opts.toolEvents.some((t) => t.toolName === 'delegate_to_bot' && t.status === 'done');
+  const calledFileWrite = opts.toolEvents.some(
+    (t) =>
+      t.status === 'done' &&
+      [
+        'write_project_file',
+        'edit_project_file',
+        'export_office_document',
+        'create_pptx_deck',
+        'edit_pptx_deck',
+        'run_project_script'
+      ].includes(t.toolName)
+  );
+
+  // 1. Coordinator claims to have delegated and received/verified specialist deliverables, yet never called delegate_to_bot
+  if (
+    opts.bot?.roleType === 'coordinator' &&
+    !calledDelegate &&
+    /(?:已派|已委派|交回了|收到产物|已逐页核验|演示助手交回|教研专家交回|文档助手交回|财务交回|法务交回|标书助手交回|科研专家交回|审核助手交回|表格助手交回|成长导师交回)/.test(
+      text
+    )
+  ) {
+    return '你刚才仅在文字中声称已委派专职助手并收到/核验了产物，但本轮实际并未调用 `delegate_to_bot` 工具！严禁口头扮演委派与验收过程。请立刻真实调用 `delegate_to_bot` 派活给对应专职助手并收回真实产物后再汇报。';
+  }
+
+  // 2. Claims to have generated/exported concrete Office/PPTX deliverable files, yet zero files were created or attached
+  if (
+    !calledFileWrite &&
+    !calledDelegate &&
+    opts.attachments.length === 0 &&
+    /(?:已生成|已导出|已落盘|已交付|交回了)[^\n。]{0,36}\.(?:pptx|docx|xlsx)\b/i.test(text)
+  ) {
+    return '你刚才在文字中声称已生成或导出了 .pptx/.docx/.xlsx 文件，但本轮实际并未调用任何文件导出或委派工具，项目目录中没有任何新产物！请立刻调用对应工具真实生成并落盘文件后再回复。';
+  }
+
+  return null;
+}
+
 function formatCurrentSystemDate(): string {
   const now = new Date();
   const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
@@ -1737,6 +1790,7 @@ export class PiRuntimeManager {
     } = opts;
     const tools: AgentTool<any>[] = [];
     const upsertAttachment = (att: ChannelAttachmentDTO) => {
+      if (isTransientScratchArtifactName(att.name)) return;
       const idx = attachments.findIndex(
         (a) => (att.fileId && a.fileId === att.fileId) || a.name === att.name
       );
@@ -5152,6 +5206,24 @@ export class PiRuntimeManager {
         emit('delta', { text: fullContent });
         finalStatus = 'error';
         runError = agent.state.errorMessage;
+      }
+
+      // Deterministic anti-phantom-delivery guard: if a low-cost model role-played delegation or file export
+      // without actually invoking tools, force 1 real retry so users never receive fake deliverables.
+      if (finalStatus === 'done' && !isMock && delegateDepth === 0) {
+        const phantomReason = detectPhantomDeliveryClaim({
+          bot,
+          replyContent: fullContent,
+          toolEvents,
+          attachments
+        });
+        if (phantomReason) {
+          guard.recordEvent('anti_phantom_retry');
+          fullContent = '';
+          needsParagraphBreakBeforeText = false;
+          emit('delta', { text: '\n\n（检测到上一段未实际调用工具，正在重新真实派活与生成成品…）\n\n' });
+          await agent.prompt(`[系统硬校验拦截] ${phantomReason}`);
+        }
       }
 
       // Deterministic safety net: capture explicit user standing corrections ("下次…/以后…/记住…")
