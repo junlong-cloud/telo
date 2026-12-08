@@ -13,7 +13,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/Electron-40-47848F.svg" alt="Electron 40" />
-  <a href="https://github.com/junlong-cloud/telo/releases/latest"><img src="https://img.shields.io/badge/Release-v0.12.4-f5c842.svg" alt="Release v0.12.4" /></a>
+  <a href="https://github.com/junlong-cloud/telo/releases/latest"><img src="https://img.shields.io/badge/Release-v0.12.5-f5c842.svg" alt="Release v0.12.5" /></a>
 </p>
 
 ---
@@ -126,7 +126,7 @@ telo/
 
 ```bash
 npm run typecheck   # 全仓 TypeScript 严格检查
-npm test            # 16 套服务端与桌面端集成测试
+npm test            # 19 套服务端与桌面端集成测试
 npm run eval        # 6 项 Agent Harness 基准评测（防死循环、上下文压缩、委派、质检、Office 导出）
 ```
 
