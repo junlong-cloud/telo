@@ -27,6 +27,7 @@ import {
   listBotsForUser
 } from './bots.js';
 import { getUserSettings } from './settings.js';
+import { getTenantGovernance, getUserTodayMessageCount } from './admin.js';
 import { buildRollingGroupSummary } from './harness.js';
 import { autoExtractWikiAfterTurn, resolveMentionedWikiPages } from './library.js';
 import type { PiRuntimeManager } from './pi-runtime.js';
@@ -167,11 +168,16 @@ export function ensureUserDefaultChannels(appDb: AppDatabase, user: UserDTO): vo
     );
 }
 
-function mapChannelRow(appDb: AppDatabase, user: UserDTO, row: ChannelRow): ChatChannelDTO {
+function mapChannelRow(
+  appDb: AppDatabase,
+  user: UserDTO,
+  row: ChannelRow,
+  preloaded?: { botMap?: Map<string, BotDTO>; projectNameMap?: Map<string, string> }
+): ChatChannelDTO {
   const botIds = parseJson<string[]>(row.member_bot_ids_json, []);
   const kbIds = parseJson<string[]>(row.kb_ids_json, []);
-  const allBots = listBotsForUser(appDb, user);
-  const botMap = new Map(allBots.map((b) => [b.id, b]));
+  const botMap =
+    preloaded?.botMap ?? new Map(listBotsForUser(appDb, user).map((b) => [b.id, b]));
 
   const memberBots: ChannelMemberBotPreview[] = botIds
     .map((id) => botMap.get(id))
@@ -189,10 +195,14 @@ function mapChannelRow(appDb: AppDatabase, user: UserDTO, row: ChannelRow): Chat
 
   let projectName: string | null = null;
   if (row.project_id) {
-    const pRow = appDb.db
-      .prepare('SELECT name FROM projects WHERE id = ? AND tenant_id = ?')
-      .get(row.project_id, user.tenantId) as { name: string } | undefined;
-    projectName = pRow?.name ?? null;
+    if (preloaded?.projectNameMap) {
+      projectName = preloaded.projectNameMap.get(row.project_id) ?? null;
+    } else {
+      const pRow = appDb.db
+        .prepare('SELECT name FROM projects WHERE id = ? AND tenant_id = ?')
+        .get(row.project_id, user.tenantId) as { name: string } | undefined;
+      projectName = pRow?.name ?? null;
+    }
   }
 
   return {
@@ -218,15 +228,24 @@ function mapChannelRow(appDb: AppDatabase, user: UserDTO, row: ChannelRow): Chat
   };
 }
 
-function mapChannelMsgRowSafe(appDb: AppDatabase, row: ChannelMsgRow): ChannelMessageDTO {
-  const replyRow = appDb.db
-    .prepare('SELECT COUNT(*) AS cnt FROM channel_messages WHERE parent_message_id = ?')
-    .get(row.id) as { cnt: number } | undefined;
+function mapChannelMsgRowSafe(
+  appDb: AppDatabase,
+  row: ChannelMsgRow,
+  replyCountOverride?: number
+): ChannelMessageDTO {
+  const replyCount =
+    replyCountOverride !== undefined
+      ? replyCountOverride
+      : (
+          appDb.db
+            .prepare('SELECT COUNT(*) AS cnt FROM channel_messages WHERE parent_message_id = ?')
+            .get(row.id) as { cnt: number } | undefined
+        )?.cnt || 0;
   return {
     id: row.id,
     channelId: row.channel_id,
     parentMessageId: row.parent_message_id,
-    replyCount: replyRow?.cnt || 0,
+    replyCount,
     senderType: (row.sender_type as ChannelMessageDTO['senderType']) || 'user',
     senderName: row.sender_name,
     senderBotId: row.sender_bot_id,
@@ -345,8 +364,8 @@ export function postScheduledReportToTeloDm(
 
 export function createChannelsRouter(appDb: AppDatabase, runtime: PiRuntimeManager): Router {
   const router = Router();
-  // Track latest active runKey per channel so parallel turns never collide while /steer & /abort stay exact
-  const activeChannelRunKeys = new Map<string, string>();
+  // Track all active runKeys per channel so concurrent sends never collide and /abort stops every active run
+  const activeChannelRunKeys = new Map<string, Set<string>>();
 
   const loadChannelRow = (tenantId: string, userId: string, channelId: string): ChannelRow | undefined =>
     appDb.db
@@ -364,7 +383,18 @@ export function createChannelsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
       )
       .all(user.tenantId, user.id) as unknown as ChannelRow[];
 
-    const channels = rows.map((r) => mapChannelRow(appDb, user, r));
+    const botMap = new Map(listBotsForUser(appDb, user).map((b) => [b.id, b]));
+    const projectIds = Array.from(new Set(rows.map((r) => r.project_id).filter((id): id is string => Boolean(id))));
+    const projectNameMap = new Map<string, string>();
+    if (projectIds.length > 0) {
+      const ph = projectIds.map(() => '?').join(',');
+      const pRows = appDb.db
+        .prepare(`SELECT id, name FROM projects WHERE tenant_id = ? AND id IN (${ph})`)
+        .all(user.tenantId, ...projectIds) as Array<{ id: string; name: string }>;
+      for (const p of pRows) projectNameMap.set(p.id, p.name);
+    }
+
+    const channels = rows.map((r) => mapChannelRow(appDb, user, r, { botMap, projectNameMap }));
     channels.sort((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
       if (a.pinned && b.pinned) {
@@ -613,9 +643,19 @@ export function createChannelsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
         .all(row.id) as unknown as ChannelMsgRow[];
     }
 
+    const replyCountRows = appDb.db
+      .prepare(
+        `SELECT parent_message_id, COUNT(*) AS cnt
+         FROM channel_messages
+         WHERE channel_id = ? AND parent_message_id IS NOT NULL
+         GROUP BY parent_message_id`
+      )
+      .all(row.id) as Array<{ parent_message_id: string; cnt: number }>;
+    const replyCountMap = new Map(replyCountRows.map((r) => [r.parent_message_id, Number(r.cnt || 0)]));
+
     res.json({
       channel: mapChannelRow(appDb, user, row),
-      messages: msgRows.map((m) => mapChannelMsgRowSafe(appDb, m))
+      messages: msgRows.map((m) => mapChannelMsgRowSafe(appDb, m, replyCountMap.get(m.id) ?? 0))
     });
   });
 
@@ -631,7 +671,9 @@ export function createChannelsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
       res.status(400).json({ error: '补充内容不能为空' });
       return;
     }
-    const runKey = activeChannelRunKeys.get(row.id) || `chn:${row.id}`;
+    const activeSet = activeChannelRunKeys.get(row.id);
+    const activeList = activeSet ? Array.from(activeSet) : [];
+    const runKey = activeList.length > 0 ? activeList[activeList.length - 1]! : `chn:${row.id}`;
     const steered = runtime.steerSession(runKey, content);
     res.json({
       ok: true,
@@ -648,7 +690,14 @@ export function createChannelsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
       res.status(404).json({ error: '未找到该消息对话' });
       return;
     }
-    runtime.abortSession(activeChannelRunKeys.get(row.id) || `chn:${row.id}`);
+    const activeSet = activeChannelRunKeys.get(row.id);
+    if (activeSet && activeSet.size > 0) {
+      for (const rk of activeSet) {
+        runtime.abortSession(rk);
+      }
+    } else {
+      runtime.abortSession(`chn:${row.id}`);
+    }
     res.json({ ok: true });
   });
 
@@ -672,6 +721,20 @@ export function createChannelsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
     if (!isRegenerate && !content) {
       res.status(400).json({ error: '消息内容不能为空' });
       return;
+    }
+
+    // Enforce tenant daily message quota for non-admin users when configured (> 0)
+    if (user.role !== 'admin') {
+      const gov = getTenantGovernance(appDb, user.tenantId);
+      if (gov.dailyMessageQuota > 0) {
+        const usedToday = getUserTodayMessageCount(appDb, user.tenantId, user.id);
+        if (usedToday >= gov.dailyMessageQuota) {
+          res.status(429).json({
+            error: `今日对话次数已达管理员设置的上限（${gov.dailyMessageQuota} 条），请明日再试或联系管理员调整配额`
+          });
+          return;
+        }
+      }
     }
     const parentMessageId = body.parentMessageId ? String(body.parentMessageId).trim() : null;
     const replyToMessageId = body.replyToMessageId ? String(body.replyToMessageId).trim() : null;
@@ -893,7 +956,12 @@ export function createChannelsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
     const botReplies: ChannelMessageDTO[] = [];
     let rollingSummary = row.group_summary || '';
     const runKey = `chn:${row.id}:${userMsgId}`;
-    activeChannelRunKeys.set(row.id, runKey);
+    let runSet = activeChannelRunKeys.get(row.id);
+    if (!runSet) {
+      runSet = new Set<string>();
+      activeChannelRunKeys.set(row.id, runSet);
+    }
+    runSet.add(runKey);
     const onClientClose = () => {
       if (!res.writableEnded) {
         runtime.abortSession(runKey);
@@ -945,7 +1013,7 @@ export function createChannelsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
         const effectivePermission =
           body.permission === 'ask' || body.permission === 'accept-edits' || body.permission === 'auto'
             ? body.permission
-            : 'accept-edits';
+            : settings.defaultPermission || 'ask';
         const outcome = await runtime.runSessionTurn({
           user,
           sessionId: runKey,
@@ -967,6 +1035,10 @@ export function createChannelsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
           sourceTitle: row.kind === 'group' ? `群聊 · ${row.name}` : `私信 · ${targetBot.name}`,
           extraContextBlock: groupContextParts.join('\n\n')
         });
+
+        if (outcome.errorCode === 'missing_api_key') {
+          return;
+        }
 
         const cleanBotContent = stripLeadingBotPrefix(outcome.content, targetBot.name) || outcome.content;
 
@@ -1137,8 +1209,10 @@ export function createChannelsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
       emit('error', { message: err instanceof Error ? err.message : '消息处理失败，请稍后重试' });
     } finally {
       res.off('close', onClientClose);
-      if (activeChannelRunKeys.get(row.id) === runKey) {
-        activeChannelRunKeys.delete(row.id);
+      const currentSet = activeChannelRunKeys.get(row.id);
+      if (currentSet) {
+        currentSet.delete(runKey);
+        if (currentSet.size === 0) activeChannelRunKeys.delete(row.id);
       }
       res.end();
     }

@@ -770,7 +770,10 @@ test('TeachCub Server v0.1.0 full integration: auth, isolation, projects, Pi str
     const grpMsgResp = await fetch(`${base}/api/channels/${grpId}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
-      body: JSON.stringify({ content: '@审核助手 请导出 Word 规范审校报告.docx' })
+      body: JSON.stringify({
+        content: '@审核助手 请导出 Word 规范审校报告.docx',
+        permission: 'accept-edits'
+      })
     });
     const grpEvents = parseSseChunk(await grpMsgResp.text());
     const grpBotDone = grpEvents.find((e) => e.event === 'bot_done');

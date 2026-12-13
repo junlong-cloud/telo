@@ -428,6 +428,126 @@ export function decodeFloat32Blob(blob: unknown, expectedDims?: number): Float32
   return out;
 }
 
+const DECODED_VEC_CACHE = new Map<string, Float32Array>();
+const DECODED_VEC_CACHE_MAX = 25000;
+
+function decodeFloat32BlobCached(cacheKey: string, blob: unknown, expectedDims?: number): Float32Array | null {
+  const hit = DECODED_VEC_CACHE.get(cacheKey);
+  if (hit && (expectedDims === undefined || hit.length === expectedDims)) return hit;
+  const decoded = decodeFloat32Blob(blob, expectedDims);
+  if (decoded) {
+    if (DECODED_VEC_CACHE.size >= DECODED_VEC_CACHE_MAX) {
+      const oldestKey = DECODED_VEC_CACHE.keys().next().value;
+      if (oldestKey) DECODED_VEC_CACHE.delete(oldestKey);
+    }
+    DECODED_VEC_CACHE.set(cacheKey, decoded);
+  }
+  return decoded;
+}
+
+function normalizeUrlOrigin(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).origin.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function validateExternalEngineUrl(
+  rawUrl: string
+): { ok: true; normalized: string } | { ok: false; error: string } {
+  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    return { ok: false, error: '服务地址不能为空' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: '服务地址格式无效，请使用 http:// 或 https:// 开头的完整地址' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: '仅允许 http:// 或 https:// 协议的服务地址' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: '服务地址中不允许内嵌账号或密码，请通过密钥字段单独配置' };
+  }
+  return { ok: true, normalized: trimmed };
+}
+
+function fetchCandidateChunksForKeywordSearch(
+  appDb: AppDatabase,
+  tenantId: string,
+  allowedIds: string[],
+  rawQuery: string,
+  terms: string[],
+  limit = 400
+): KbChunkRow[] {
+  if (allowedIds.length === 0) return [];
+  const placeholders = allowedIds.map(() => '?').join(',');
+  const cleanTerms = Array.from(
+    new Set(
+      [rawQuery.trim().toLowerCase(), ...terms.map((t) => t.trim().toLowerCase())].filter(
+        (t) => t.length >= 2
+      )
+    )
+  ).slice(0, 16);
+  if (cleanTerms.length === 0) return [];
+
+  const longTerms = cleanTerms.filter((t) => t.length >= 3);
+  const shortTerms = cleanTerms.filter((t) => t.length === 2);
+  const seen = new Map<string, KbChunkRow>();
+
+  // 1. Sub-millisecond SQLite FTS5 trigram index lookup for terms >= 3 chars
+  if (longTerms.length > 0) {
+    try {
+      const ftsExpr = longTerms
+        .slice(0, 10)
+        .map((t) => `"${t.replace(/"/g, '""')}"`)
+        .join(' OR ');
+      const ftsRows = appDb.db
+        .prepare(
+          `SELECT c.*
+           FROM kb_chunks_fts f
+           JOIN kb_chunks c ON c.id = f.chunk_id
+           WHERE kb_chunks_fts MATCH ?
+             AND c.tenant_id = ?
+             AND c.kb_id IN (${placeholders})
+           LIMIT ?`
+        )
+        .all(ftsExpr, tenantId, ...allowedIds, limit) as unknown as KbChunkRow[];
+      for (const r of ftsRows) seen.set(r.id, r);
+    } catch {
+      // Fall through cleanly to SQL instr prefilter if FTS5 table is unavailable
+    }
+  }
+
+  // 2. Indexed SQL instr prefilter for 2-char CJK terms (or fallback when FTS5 yields 0 hits)
+  const instrTerms = seen.size === 0 ? cleanTerms.slice(0, 10) : shortTerms.slice(0, 8);
+  if (instrTerms.length > 0 && seen.size < limit) {
+    const conds = instrTerms
+      .map(() => '(instr(lower(content), ?) > 0 OR instr(lower(file_name), ?) > 0)')
+      .join(' OR ');
+    const params: Array<string | number> = [tenantId, ...allowedIds];
+    for (const t of instrTerms) {
+      params.push(t, t);
+    }
+    params.push(limit);
+    const sqlRows = appDb.db
+      .prepare(
+        `SELECT * FROM kb_chunks
+         WHERE tenant_id = ? AND kb_id IN (${placeholders}) AND (${conds})
+         LIMIT ?`
+      )
+      .all(...params) as unknown as KbChunkRow[];
+    for (const r of sqlRows) {
+      if (!seen.has(r.id)) seen.set(r.id, r);
+    }
+  }
+
+  return Array.from(seen.values());
+}
+
 export function cosineSimilarity(a: Float32Array | number[], b: Float32Array | number[]): number {
   const len = Math.min(a.length, b.length);
   if (len === 0) return 0;
@@ -530,12 +650,19 @@ async function embedAndStoreChunks(
       break;
     }
     const now = new Date().toISOString();
-    for (let i = 0; i < batch.length; i++) {
-      const item = batch[i]!;
-      const vec = vectors[i]!;
-      const blob = encodeFloat32Blob(vec);
-      upsert.run(item.id, tenantId, kbId, item.fileId, cfg.model, vec.length, blob, now);
-      embedded += 1;
+    appDb.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (let i = 0; i < batch.length; i++) {
+        const item = batch[i]!;
+        const vec = vectors[i]!;
+        const blob = encodeFloat32Blob(vec);
+        upsert.run(item.id, tenantId, kbId, item.fileId, cfg.model, vec.length, blob, now);
+        embedded += 1;
+      }
+      appDb.db.exec('COMMIT');
+    } catch (txErr) {
+      appDb.db.exec('ROLLBACK');
+      throw txErr;
     }
   }
 
@@ -720,9 +847,13 @@ function getEngineConfig(appDb: AppDatabase, tenantId: string): { baseUrl: strin
     .prepare('SELECT * FROM kb_engine_configs WHERE tenant_id = ?')
     .get(tenantId) as unknown as EngineConfigRow | undefined;
 
-  const baseUrl = (row?.base_url || process.env.WEKNORA_BASE_URL || 'http://127.0.0.1:8080').trim().replace(/\/+$/, '');
+  const envBaseUrl = (process.env.WEKNORA_BASE_URL || 'http://127.0.0.1:8080').trim().replace(/\/+$/, '');
+  const baseUrl = (row?.base_url || envBaseUrl).trim().replace(/\/+$/, '');
   const storedKey = row?.api_key_enc ? appDb.secretBox.decrypt(row.api_key_enc) : '';
-  const apiKey = (storedKey || process.env.WEKNORA_API_KEY || '').trim();
+  // Only fall back to process.env.WEKNORA_API_KEY when baseUrl targets the same origin as WEKNORA_BASE_URL
+  const sameOriginAsEnv =
+    normalizeUrlOrigin(baseUrl) !== '' && normalizeUrlOrigin(baseUrl) === normalizeUrlOrigin(envBaseUrl);
+  const apiKey = (storedKey || (sameOriginAsEnv ? process.env.WEKNORA_API_KEY || '' : '')).trim();
   return { baseUrl, apiKey };
 }
 
@@ -1179,11 +1310,20 @@ async function storeAndIndexKbFile(
      VALUES (?, ?, ?, ?, ?, ?, ?)`
   );
   const insertedChunks: Array<{ id: string; fileId: string; content: string }> = [];
-  chunks.forEach((chunk, idx) => {
-    const chunkId = newId('kbc');
-    insertChunk.run(chunkId, tenantId, kb.id, fileId, safeName, idx + 1, chunk);
-    insertedChunks.push({ id: chunkId, fileId, content: chunk });
-  });
+  if (chunks.length > 0) {
+    appDb.db.exec('BEGIN IMMEDIATE');
+    try {
+      chunks.forEach((chunk, idx) => {
+        const chunkId = newId('kbc');
+        insertChunk.run(chunkId, tenantId, kb.id, fileId, safeName, idx + 1, chunk);
+        insertedChunks.push({ id: chunkId, fileId, content: chunk });
+      });
+      appDb.db.exec('COMMIT');
+    } catch (txErr) {
+      appDb.db.exec('ROLLBACK');
+      throw txErr;
+    }
+  }
 
   if (insertedChunks.length > 0) {
     const embCfg = getUserKbModelSlot(appDb, tenantId, userId, 'embedding');
@@ -1264,15 +1404,12 @@ export function quickLocalSearchAccessibleKbs(
 
   const kbNameMap = new Map(accessibleKbs.map(k => [k.id, k.name]));
   const allowedIds = accessibleKbs.map(k => k.id);
-  const placeholders = allowedIds.map(() => '?').join(',');
-  const chunkRows = appDb.db
-    .prepare(`SELECT * FROM kb_chunks WHERE tenant_id = ? AND kb_id IN (${placeholders})`)
-    .all(tenantId, ...allowedIds) as unknown as KbChunkRow[];
-  if (chunkRows.length === 0) return [];
-
   const rawTerms = tokenizeQuery(trimmed);
   const terms = rawTerms.filter((t) => !AUTO_KB_STOP_TERMS.has(t));
   if (terms.length === 0) return [];
+
+  const chunkRows = fetchCandidateChunksForKeywordSearch(appDb, tenantId, allowedIds, trimmed, terms, 300);
+  if (chunkRows.length === 0) return [];
 
   const qLower = trimmed.toLowerCase();
   const scored: KbSearchHitDTO[] = [];
@@ -1905,19 +2042,11 @@ export async function searchKnowledgeBasesForUser(
 
   if (hits.length >= topK) return hits.slice(0, topK);
 
-  // 2. Local SQLite hybrid retrieval (on-demand load for allowedIds only: keyword + cosine similarity + optional rerank)
+  // 2. Local SQLite hybrid retrieval:
+  //    - Keyword-only path uses SQLite FTS5 trigram + SQL instr prefilter (sub-millisecond at 10k+ chunks)
+  //    - Vector hybrid path loads embeddings with decoded Float32Array cache
   const placeholders = allowedIds.map(() => '?').join(',');
-  const chunkRows = appDb.db
-    .prepare(`SELECT * FROM kb_chunks WHERE tenant_id = ? AND kb_id IN (${placeholders})`)
-    .all(tenantId, ...allowedIds) as unknown as KbChunkRow[];
-
-  if (chunkRows.length === 0) {
-    return hits.slice(0, topK);
-  }
-
   const terms = tokenizeQuery(query);
-  const keywordScores = chunkRows.map((row) => scoreChunk(row.content, query, terms, row.file_name));
-  const maxKwScore = keywordScores.reduce((max, s) => (s > max ? s : max), 0);
 
   interface ScoredCandidate {
     hit: KbSearchHitDTO;
@@ -1933,7 +2062,7 @@ export async function searchKnowledgeBasesForUser(
   if (embCfg) {
     const embRows = appDb.db
       .prepare(
-        `SELECT chunk_id, dims, vector_blob
+        `SELECT chunk_id, dims, vector_blob, updated_at
          FROM kb_chunk_embeddings
          WHERE tenant_id = ? AND kb_id IN (${placeholders}) AND model = ?`
       )
@@ -1941,16 +2070,30 @@ export async function searchKnowledgeBasesForUser(
       chunk_id: string;
       dims: number;
       vector_blob: Uint8Array;
+      updated_at: string;
     }>;
 
     if (embRows.length > 0) {
       const queryVecs = await requestEmbeddingsBatch(embCfg, [query.trim()]);
       const queryVec = queryVecs?.[0];
       if (queryVec && queryVec.length > 0) {
+        const chunkRows = appDb.db
+          .prepare(`SELECT * FROM kb_chunks WHERE tenant_id = ? AND kb_id IN (${placeholders})`)
+          .all(tenantId, ...allowedIds) as unknown as KbChunkRow[];
+        if (chunkRows.length === 0) {
+          return hits.slice(0, topK);
+        }
+        const keywordScores = chunkRows.map((row) => scoreChunk(row.content, query, terms, row.file_name));
+        const maxKwScore = keywordScores.reduce((max, s) => (s > max ? s : max), 0);
+
         usedVectorSearch = true;
         const vecMap = new Map<string, Float32Array>();
         for (const r of embRows) {
-          const decoded = decodeFloat32Blob(r.vector_blob, r.dims);
+          const decoded = decodeFloat32BlobCached(
+            `${r.chunk_id}:${r.dims}:${r.updated_at}`,
+            r.vector_blob,
+            r.dims
+          );
           if (decoded && decoded.length === queryVec.length) {
             vecMap.set(r.chunk_id, decoded);
           }
@@ -1989,11 +2132,11 @@ export async function searchKnowledgeBasesForUser(
     }
   }
 
-  // Fallback to pure local keyword scoring when embedding is disabled, unavailable, or empty
+  // Fallback to pure local keyword scoring via FTS5 / SQL prefilter when embedding is disabled, unavailable, or empty
   if (!usedVectorSearch) {
-    for (let i = 0; i < chunkRows.length; i++) {
-      const row = chunkRows[i]!;
-      const kwScore = keywordScores[i]!;
+    const candidateRows = fetchCandidateChunksForKeywordSearch(appDb, tenantId, allowedIds, query, terms, 400);
+    for (const row of candidateRows) {
+      const kwScore = scoreChunk(row.content, query, terms, row.file_name);
       if (kwScore > 0) {
         candidates.push({
           fullContent: row.content,
@@ -2017,24 +2160,35 @@ export async function searchKnowledgeBasesForUser(
   // Only fall back to leading chunks when the user explicitly selected a non-official user KB and asked for a general overview;
   // NEVER dump unrelated 官方使用说明 chunks as fake score=0.5 matches!
   const asksOverview = /总结|概览|目录|有哪些|全部内容|大纲|介绍|概貌|列出/i.test(query);
-  if (candidates.length === 0 && chunkRows.length > 0 && asksOverview) {
-    const nonOfficialChunks = chunkRows.filter((r) => !r.kb_id.startsWith(OFFICIAL_DOCS_KB_PREFIX));
-    for (const row of nonOfficialChunks.slice(0, Math.min(topK, 3))) {
-      candidates.push({
-        fullContent: row.content,
-        kwScore: 0.5,
-        cosSim: 0,
-        hit: {
-          kbId: row.kb_id,
-          kbName: kbNameMap.get(row.kb_id) || '知识库',
-          fileId: row.file_id,
-          fileName: row.file_name,
-          chunkIndex: row.chunk_index,
-          snippet: row.content.slice(0, 900),
-          score: 0.5,
-          retrievalMode: 'keyword'
-        }
-      });
+  if (candidates.length === 0 && asksOverview) {
+    const nonOfficialKbIds = allowedIds.filter((id) => !id.startsWith(OFFICIAL_DOCS_KB_PREFIX));
+    if (nonOfficialKbIds.length > 0) {
+      const noPh = nonOfficialKbIds.map(() => '?').join(',');
+      const leadingChunks = appDb.db
+        .prepare(
+          `SELECT * FROM kb_chunks
+           WHERE tenant_id = ? AND kb_id IN (${noPh})
+           ORDER BY file_id ASC, chunk_index ASC
+           LIMIT ?`
+        )
+        .all(tenantId, ...nonOfficialKbIds, Math.min(topK, 3)) as unknown as KbChunkRow[];
+      for (const row of leadingChunks) {
+        candidates.push({
+          fullContent: row.content,
+          kwScore: 0.5,
+          cosSim: 0,
+          hit: {
+            kbId: row.kb_id,
+            kbName: kbNameMap.get(row.kb_id) || '知识库',
+            fileId: row.file_id,
+            fileName: row.file_name,
+            chunkIndex: row.chunk_index,
+            snippet: row.content.slice(0, 900),
+            score: 0.5,
+            retrievalMode: 'keyword'
+          }
+        });
+      }
     }
   }
 
@@ -2194,6 +2348,22 @@ export function createKnowledgeBaseRouter(appDb: AppDatabase): Router {
     limits: { fileSize: 25 * 1024 * 1024 }
   });
 
+  const assertKbWriteAccess = (
+    kb: KbRow,
+    user: { id: string; role: string },
+    res: { status: (code: number) => { json: (body: unknown) => void } }
+  ): boolean => {
+    if (kb.id.startsWith(OFFICIAL_DOCS_KB_PREFIX) && user.role !== 'admin') {
+      res.status(403).json({ error: '官方使用说明仅管理员可修改或增删文档' });
+      return false;
+    }
+    if (kb.scope === 'shared' && kb.user_id !== user.id && user.role !== 'admin') {
+      res.status(403).json({ error: '无权修改或增删他人共享知识库中的文档' });
+      return false;
+    }
+    return true;
+  };
+
   // Engine status & configuration (never exposes third-party brand names)
   router.get('/knowledge-bases/engine', async (req: AuthedRequest, res) => {
     const user = req.authUser!;
@@ -2203,14 +2373,26 @@ export function createKnowledgeBaseRouter(appDb: AppDatabase): Router {
 
   router.patch('/knowledge-bases/engine', async (req: AuthedRequest, res) => {
     const user = req.authUser!;
+    if (user.role !== 'admin') {
+      res.status(403).json({ error: '仅系统管理员可修改知识库文档解析服务地址与密钥' });
+      return;
+    }
     const body = (req.body || {}) as UpdateKbEngineRequest;
     const current = getEngineConfig(appDb, user.tenantId);
-    const baseUrl =
-      body.baseUrl !== undefined ? body.baseUrl.trim().replace(/\/+$/, '') || current.baseUrl : current.baseUrl;
-    const apiKeyEnc =
-      body.apiKey !== undefined
-        ? appDb.secretBox.encrypt(body.apiKey.trim())
-        : appDb.secretBox.encrypt(current.apiKey);
+    let baseUrl = current.baseUrl;
+    if (body.baseUrl !== undefined && body.baseUrl.trim() !== '') {
+      const checked = validateExternalEngineUrl(body.baseUrl);
+      if (!checked.ok) {
+        res.status(400).json({ error: checked.error });
+        return;
+      }
+      baseUrl = checked.normalized;
+    }
+    const hostChanged = normalizeUrlOrigin(baseUrl) !== normalizeUrlOrigin(current.baseUrl);
+    // Security: if admin changes engine host without supplying a new apiKey, clear stored key to avoid forwarding credentials to a different host
+    const nextApiKey =
+      body.apiKey !== undefined ? body.apiKey.trim() : hostChanged ? '' : current.apiKey;
+    const apiKeyEnc = appDb.secretBox.encrypt(nextApiKey);
     const now = new Date().toISOString();
 
     appDb.db
@@ -2227,6 +2409,10 @@ export function createKnowledgeBaseRouter(appDb: AppDatabase): Router {
 
   router.post('/knowledge-bases/engine/test', async (req: AuthedRequest, res) => {
     const user = req.authUser!;
+    if (user.role !== 'admin') {
+      res.status(403).json({ error: '仅系统管理员可测试知识库外部解析服务连通性' });
+      return;
+    }
     const cfg = getEngineConfig(appDb, user.tenantId);
     const probe = await probeExternalEngine(cfg.baseUrl);
     const engine = await getKbEngineStatus(appDb, user.tenantId);
@@ -2570,12 +2756,7 @@ export function createKnowledgeBaseRouter(appDb: AppDatabase): Router {
       res.status(404).json({ error: '未找到该知识库' });
       return;
     }
-    if (kb.id.startsWith(OFFICIAL_DOCS_KB_PREFIX) && user.role !== 'admin') {
-      res.status(403).json({ error: '官方使用说明仅管理员可编辑' });
-      return;
-    }
-    if (kb.scope === 'shared' && kb.user_id !== user.id && user.role !== 'admin') {
-      res.status(403).json({ error: '无权编辑他人共享知识库中的文档' });
+    if (!assertKbWriteAccess(kb, user, res)) {
       return;
     }
     const row = appDb.db
@@ -2640,6 +2821,9 @@ export function createKnowledgeBaseRouter(appDb: AppDatabase): Router {
       res.status(404).json({ error: '未找到该知识库' });
       return;
     }
+    if (!assertKbWriteAccess(kb, user, res)) {
+      return;
+    }
     try {
       const uploaderName = user.displayName || user.username;
       if (req.file) {
@@ -2693,6 +2877,9 @@ export function createKnowledgeBaseRouter(appDb: AppDatabase): Router {
       res.status(404).json({ error: '未找到目标知识库' });
       return;
     }
+    if (!assertKbWriteAccess(kb, user, res)) {
+      return;
+    }
     const body = (req.body || {}) as { projectId?: string; fileId?: string };
     const projectId = String(body.projectId || '').trim();
     const fileId = String(body.fileId || '').trim();
@@ -2726,6 +2913,9 @@ export function createKnowledgeBaseRouter(appDb: AppDatabase): Router {
     const kb = getAccessibleKb(appDb, user.tenantId, user.id, req.params.id);
     if (!kb) {
       res.status(404).json({ error: '未找到该知识库' });
+      return;
+    }
+    if (!assertKbWriteAccess(kb, user, res)) {
       return;
     }
     const fileRow = appDb.db

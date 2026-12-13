@@ -65,19 +65,21 @@ interface ConnectorVisual {
   glyph: string;
   bg: string;
   fg: string;
+  darkBg: string;
+  darkFg: string;
 }
 
 const PRESET_VISUALS: Record<string, ConnectorVisual> = {
-  'bocha-search': { glyph: '博', bg: '#E8F3FF', fg: '#1D4ED8' },
-  'tavily-search': { glyph: 'T', bg: '#ECFDF5', fg: '#047857' },
-  'exa-search': { glyph: 'E', bg: '#EEF2FF', fg: '#4338CA' },
-  'arxiv-papers': { glyph: 'Ax', bg: '#FEF2F2', fg: '#B91C1C' },
-  'semantic-scholar': { glyph: 'S2', bg: '#EFF6FF', fg: '#1E40AF' },
-  'feishu-workspace': { glyph: '飞', bg: '#E6F9F5', fg: '#0F766E' },
-  'notion-workspace': { glyph: 'N', bg: '#F3F2EE', fg: '#1C1917' },
-  'amap-maps': { glyph: '高', bg: '#E0F2FE', fg: '#0369A1' },
-  'mermaid-diagram': { glyph: 'M', bg: '#FCE7F3', fg: '#BE185D' },
-  'github-search': { glyph: 'GH', bg: '#F1F5F9', fg: '#0F172A' }
+  'bocha-search': { glyph: '博', bg: '#E8F3FF', fg: '#1D4ED8', darkBg: 'rgba(59, 130, 246, 0.18)', darkFg: '#93C5FD' },
+  'tavily-search': { glyph: 'T', bg: '#ECFDF5', fg: '#047857', darkBg: 'rgba(16, 185, 129, 0.18)', darkFg: '#6EE7B7' },
+  'exa-search': { glyph: 'E', bg: '#EEF2FF', fg: '#4338CA', darkBg: 'rgba(129, 140, 248, 0.2)', darkFg: '#C7D2FE' },
+  'arxiv-papers': { glyph: 'Ax', bg: '#FEF2F2', fg: '#B91C1C', darkBg: 'rgba(248, 113, 113, 0.18)', darkFg: '#FCA5A5' },
+  'semantic-scholar': { glyph: 'S2', bg: '#EFF6FF', fg: '#1E40AF', darkBg: 'rgba(96, 165, 250, 0.18)', darkFg: '#BFDBFE' },
+  'feishu-workspace': { glyph: '飞', bg: '#E6F9F5', fg: '#0F766E', darkBg: 'rgba(45, 212, 191, 0.18)', darkFg: '#5EEAD4' },
+  'notion-workspace': { glyph: 'N', bg: '#F3F2EE', fg: '#1C1917', darkBg: 'rgba(231, 229, 228, 0.14)', darkFg: '#E7E5E4' },
+  'amap-maps': { glyph: '高', bg: '#E0F2FE', fg: '#0369A1', darkBg: 'rgba(56, 189, 248, 0.18)', darkFg: '#7DD3FC' },
+  'mermaid-diagram': { glyph: 'M', bg: '#FCE7F3', fg: '#BE185D', darkBg: 'rgba(244, 114, 182, 0.18)', darkFg: '#F9A8D4' },
+  'github-search': { glyph: 'GH', bg: '#F1F5F9', fg: '#0F172A', darkBg: 'rgba(203, 213, 225, 0.16)', darkFg: '#E2E8F0' }
 };
 
 function getConnectorVisual(presetId: string, name: string): ConnectorVisual {
@@ -85,7 +87,13 @@ function getConnectorVisual(presetId: string, name: string): ConnectorVisual {
     return PRESET_VISUALS[presetId]!;
   }
   const ch = (name || 'M').trim().slice(0, 1).toUpperCase();
-  return { glyph: ch || 'M', bg: '#FEF4D1', fg: '#8C6106' };
+  return {
+    glyph: ch || 'M',
+    bg: '#FEF4D1',
+    fg: '#8C6106',
+    darkBg: 'rgba(245, 199, 66, 0.18)',
+    darkFg: '#F5C742'
+  };
 }
 
 function formatEndpointHost(url: string): string {
@@ -623,7 +631,14 @@ export const SettingsConnectorsPanel: React.FC<SettingsConnectorsPanelProps> = (
                       <div className="telo-conn-card-main">
                         <span
                           className="telo-conn-glyph"
-                          style={{ background: vis.bg, color: vis.fg }}
+                          style={
+                            {
+                              '--conn-bg': vis.bg,
+                              '--conn-fg': vis.fg,
+                              '--conn-dark-bg': vis.darkBg,
+                              '--conn-dark-fg': vis.darkFg
+                            } as React.CSSProperties
+                          }
                           aria-hidden="true"
                         >
                           {vis.glyph}
@@ -847,7 +862,14 @@ export const SettingsConnectorsPanel: React.FC<SettingsConnectorsPanelProps> = (
                       <div className="wb-skill-card-top">
                         <span
                           className="telo-conn-glyph"
-                          style={{ background: vis.bg, color: vis.fg }}
+                          style={
+                            {
+                              '--conn-bg': vis.bg,
+                              '--conn-fg': vis.fg,
+                              '--conn-dark-bg': vis.darkBg,
+                              '--conn-dark-fg': vis.darkFg
+                            } as React.CSSProperties
+                          }
                           aria-hidden="true"
                         >
                           {vis.glyph}
@@ -889,7 +911,7 @@ export const SettingsConnectorsPanel: React.FC<SettingsConnectorsPanelProps> = (
                         </div>
                         <button
                           type="button"
-                          className={`btn xs ${addedCount > 0 ? '' : 'primary'}`}
+                          className="btn xs"
                           onClick={() => openPresetModal(preset)}
                         >
                           <Plus size={12} />

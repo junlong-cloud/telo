@@ -256,7 +256,7 @@ test('Suite 39: Telo v0.10.0 10-Bot Roster, 6 Teams, 11 Promoted Domain Skills, 
     const sendRes = await fetch(`${base}/api/channels/${docDmId}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: cookie },
-      body: JSON.stringify({ content: '请导出 Word 年度教学工作汇报.docx' })
+      body: JSON.stringify({ content: '请导出 Word 年度教学工作汇报.docx', permission: 'accept-edits' })
     });
     const sendEvents = parseSseChunk(await sendRes.text());
     const botDoneEvt = sendEvents.find((e) => e.event === 'bot_done');

@@ -174,6 +174,7 @@ export interface SessionRunOutcome {
   attachments: ChannelAttachmentDTO[];
   harnessEvents: string[];
   validatorReport: string;
+  errorCode?: string;
 }
 
 interface PendingApprovalEntry {
@@ -4437,8 +4438,8 @@ export class PiRuntimeManager {
 
     if (!provider || (!provider.apiKey && !isLocalOrMockBaseUrl(provider.baseUrl))) {
       const tip =
-        '尚未配置可用的模型 API Key。\n\n请点击左下角「设置 → 模型与服务商」，填入 DeepSeek API Key 或切换为本机算力盒子地址（如 `http://127.0.0.1:8000/v1`）后即可开始真实流式对话。';
-      emit('delta', { text: tip });
+        '尚未配置可用的模型 API Key。请点击左下角「设置 → 模型与服务商」，填入 DeepSeek API Key 或切换为本机/校内算力地址（如 http://127.0.0.1:8000/v1）后即可开始对话。';
+      emit('error', { code: 'missing_api_key', message: tip });
       const durationMs = Date.now() - startedAtMs;
       finishAgentRun(this.appDb, runId, {
         status: 'error',
@@ -4449,7 +4450,7 @@ export class PiRuntimeManager {
         errorMessage: '未配置可用模型密钥'
       });
       return {
-        content: tip,
+        content: '',
         thinking: '',
         model: effectiveModelId,
         tokenStats: {},
@@ -4459,7 +4460,8 @@ export class PiRuntimeManager {
         delegateTraces: [],
         attachments: [],
         harnessEvents: [],
-        validatorReport: ''
+        validatorReport: '',
+        errorCode: 'missing_api_key'
       };
     }
 

@@ -610,7 +610,10 @@ test('Suite 46 (v0.11.6): Timeout Pause, Serialized Delegation + Shared Clarity,
     const sseResp = await fetch(`${base}/api/channels/${teloDm.id}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: cookie },
-      body: JSON.stringify({ content: 'PARALLEL_DELEGATE_E2E 请组专家团完成AI人培方案与学时汇总' })
+      body: JSON.stringify({
+        content: 'PARALLEL_DELEGATE_E2E 请组专家团完成AI人培方案与学时汇总',
+        permission: 'accept-edits'
+      })
     });
     assert.equal(sseResp.status, 200);
 

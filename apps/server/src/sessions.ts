@@ -583,6 +583,10 @@ export function createSessionsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
         extraContextBlock: wikiContextBlock
       });
 
+      if (outcome.errorCode === 'missing_api_key') {
+        return;
+      }
+
       let wikiNotices: WikiNoticeDTO[] = [];
       const savedMemoryByTool = outcome.toolEvents.some(
         (t) => t.toolName === 'save_personal_memory' && t.status === 'done'

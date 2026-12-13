@@ -251,7 +251,10 @@ test('Suite 42: Telo v0.12.0 Bot Intelligence — Silent Script Sandbox, Auto-Sk
     const reworkTurn = await fetch(`${base}/api/channels/${chiefChannelId}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: cookie },
-      body: JSON.stringify({ content: '帮我写一份教学简报并导出 Word __DELEGATE_REWORK_TEST__' })
+      body: JSON.stringify({
+        content: '帮我写一份教学简报并导出 Word __DELEGATE_REWORK_TEST__',
+        permission: 'accept-edits'
+      })
     });
     const reworkEvents = parseSseChunk(await reworkTurn.text());
     const reworkDone = reworkEvents.find((e) => e.event === 'bot_done');

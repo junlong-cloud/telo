@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
@@ -70,7 +71,7 @@ export function createServer(options?: CreateServerOptions): ServerBundle {
     const body: HealthResponse = {
       ok: true,
       brand: 'Telo',
-      version: '0.12.6',
+      version: '0.13.0',
       piEngine: '@earendil-works/pi-agent-core@1.8.0',
       runtimeTarget: capabilities.target,
       capabilities,
@@ -103,15 +104,101 @@ export function createServer(options?: CreateServerOptions): ServerBundle {
   apiRouter.use(createBrowserRouter(browserEngine, appDb));
   app.use('/api', apiRouter);
 
-  // Serve built web assets when available
+  // Serve built web assets when available (with brotli/gzip compression + immutable cache for Vite hashed assets)
   const webDist = path.join(repoRoot, 'apps', 'web', 'dist');
   if (fs.existsSync(webDist)) {
-    app.use(express.static(webDist));
+    const compressibleExts = new Set(['.js', '.css', '.html', '.svg', '.json', '.txt', '.xml', '.wasm']);
+    const compressedCache = new Map<string, { mtimeMs: number; buf: Buffer }>();
+    const webDistResolved = path.resolve(webDist);
+
+    app.use((req, res, next) => {
+      if ((req.method !== 'GET' && req.method !== 'HEAD') || req.path.startsWith('/api/')) {
+        next();
+        return;
+      }
+      const acceptEnc = String(req.headers['accept-encoding'] || '');
+      const enc: 'br' | 'gzip' | null = acceptEnc.includes('br')
+        ? 'br'
+        : acceptEnc.includes('gzip')
+          ? 'gzip'
+          : null;
+      if (!enc) {
+        next();
+        return;
+      }
+      const rel = req.path === '/' ? 'index.html' : req.path.replace(/^\/+/, '');
+      const absPath = path.resolve(webDistResolved, rel);
+      if (!absPath.startsWith(webDistResolved + path.sep) && absPath !== webDistResolved) {
+        next();
+        return;
+      }
+      const ext = path.extname(absPath).toLowerCase();
+      if (!compressibleExts.has(ext)) {
+        next();
+        return;
+      }
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(absPath);
+        if (!stat.isFile() || stat.size < 1024) {
+          next();
+          return;
+        }
+      } catch {
+        next();
+        return;
+      }
+      const cacheKey = `${enc}:${absPath}`;
+      let entry = compressedCache.get(cacheKey);
+      if (!entry || entry.mtimeMs !== stat.mtimeMs) {
+        const raw = fs.readFileSync(absPath);
+        const buf =
+          enc === 'br'
+            ? zlib.brotliCompressSync(raw, {
+                params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 }
+              })
+            : zlib.gzipSync(raw, { level: 6 });
+        if (compressedCache.size >= 128) {
+          const oldest = compressedCache.keys().next().value;
+          if (oldest) compressedCache.delete(oldest);
+        }
+        entry = { mtimeMs: stat.mtimeMs, buf };
+        compressedCache.set(cacheKey, entry);
+      }
+      const isHashedAsset = req.path.startsWith('/assets/');
+      res.setHeader(
+        'Cache-Control',
+        isHashedAsset ? 'public, max-age=31536000, immutable' : 'no-cache'
+      );
+      res.setHeader('Content-Encoding', enc);
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.type(absPath);
+      res.setHeader('Content-Length', String(entry.buf.byteLength));
+      if (req.method === 'HEAD') {
+        res.status(200).end();
+      } else {
+        res.status(200).send(entry.buf);
+      }
+    });
+
+    app.use(
+      express.static(webDist, {
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (normalized.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (normalized.endsWith('/index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        }
+      })
+    );
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api/')) {
         next();
         return;
       }
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(webDist, 'index.html'));
     });
   }

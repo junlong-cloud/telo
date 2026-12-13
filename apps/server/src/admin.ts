@@ -136,13 +136,26 @@ export function getUserPolicyRow(
 
 export function getUserTodayMessageCount(appDb: AppDatabase, tenantId: string, userId: string): number {
   const todayPrefix = new Date().toISOString().slice(0, 10);
-  const row = appDb.db
+  const sinceIso = `${todayPrefix}T00:00:00.000Z`;
+  // Count direct session user messages (excluding auto-linked task sessions spawned from channel messages so we never double-count)
+  const sessionRow = appDb.db
     .prepare(
       `SELECT COUNT(*) AS cnt FROM chat_messages
-       WHERE tenant_id = ? AND user_id = ? AND role = 'user' AND created_at >= ?`
+       WHERE tenant_id = ? AND user_id = ? AND role = 'user' AND created_at >= ?
+         AND session_id NOT IN (
+           SELECT task_session_id FROM channel_messages
+           WHERE tenant_id = ? AND user_id = ? AND task_session_id IS NOT NULL
+         )`
     )
-    .get(tenantId, userId, `${todayPrefix}T00:00:00.000Z`) as unknown as { cnt: number };
-  return Number(row?.cnt ?? 0);
+    .get(tenantId, userId, sinceIso, tenantId, userId) as unknown as { cnt: number };
+  // Also count user turns sent in the default 「消息」 channels
+  const channelRow = appDb.db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM channel_messages
+       WHERE tenant_id = ? AND user_id = ? AND sender_type = 'user' AND created_at >= ?`
+    )
+    .get(tenantId, userId, sinceIso) as unknown as { cnt: number };
+  return Number(sessionRow?.cnt ?? 0) + Number(channelRow?.cnt ?? 0);
 }
 
 export function canUserAccessSharedKb(

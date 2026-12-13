@@ -503,11 +503,13 @@ export const SettingsImPanel: React.FC<SettingsImPanelProps> = ({
           </div>
 
           <div
+            className="telo-im-footer-note"
             style={{
               marginTop: 14,
               padding: '10px 12px',
               borderRadius: 10,
-              background: 'var(--bg-subtle, #f7f7f5)',
+              background: 'var(--ds-bg-secondary)',
+              border: '1px solid var(--ds-border-subtle)',
               color: 'var(--ds-text-muted)',
               fontSize: 12.2,
               lineHeight: 1.55

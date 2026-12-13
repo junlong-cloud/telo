@@ -33,6 +33,7 @@ import {
   Download,
   FolderOpen,
   Globe,
+  KeyRound,
   Loader2,
   MessageSquare,
   PanelLeftOpen,
@@ -83,6 +84,7 @@ interface ChatWorkspaceProps {
   user: UserDTO;
   settings: UserSettingsDTO;
   providers: ModelProviderDTO[];
+  hasConfiguredProvider?: boolean;
   knowledgeBases: KnowledgeBaseDTO[];
   selectedKbIds: string[];
   activeExpert: ExpertDTO | null;
@@ -512,6 +514,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   user,
   settings,
   providers,
+  hasConfiguredProvider = true,
   knowledgeBases,
   selectedKbIds,
   activeExpert,
@@ -594,6 +597,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const stickBottomRef = useRef(true);
   const [expandedToolMsgIds, setExpandedToolMsgIds] = useState<Record<string, boolean>>({});
   const [streamingToolsExpanded, setStreamingToolsExpanded] = useState(false);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
 
   useEffect(() => {
     setRenamingTitle(false);
@@ -796,6 +800,31 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
       {/* Center Conversation Stream */}
       <div className={`chat-surface ${btwState ? 'has-btw' : ''}`}>
+        {!hasConfiguredProvider && !onboardingDismissed && (
+          <div className="telo-onboarding-banner" role="status">
+            <div className="telo-onboarding-left">
+              <KeyRound size={15} />
+              <span>尚未配置模型密钥：填入 API Key 或本机地址即可开始对话</span>
+            </div>
+            <div className="telo-onboarding-actions">
+              <button
+                type="button"
+                className="btn xs primary"
+                onClick={onOpenProviderSettings}
+              >
+                <Settings2 size={12} /> 去配置模型
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="暂时收起引导"
+                onClick={() => setOnboardingDismissed(true)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        )}
         {loadingMessages ? (
           <div className="empty-home">
             <Loader2 size={22} className="spin" color="var(--brand)" />

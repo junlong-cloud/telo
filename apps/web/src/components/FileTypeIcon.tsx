@@ -106,13 +106,14 @@ export const FileTypeIcon: React.FC<FileTypeIconProps> = ({
       <svg width={size} height={size} viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
         {/* Crisp folded paper silhouette */}
         <path
+          className="ft-paper"
           d="M7 5.5C7 4.12 8.12 3 9.5 3H22.2L29 9.8V30.5C29 31.88 27.88 33 26.5 33H9.5C8.12 33 7 31.88 7 30.5V5.5Z"
           fill={tint}
           stroke={primary}
           strokeOpacity="0.28"
           strokeWidth="1.2"
         />
-        <path d="M22 3V8.2C22 9.2 22.8 10 23.8 10H29L22 3Z" fill={fold} />
+        <path className="ft-fold" d="M22 3V8.2C22 9.2 22.8 10 23.8 10H29L22 3Z" fill={fold} />
         {/* Subtle document decoration lines on upper area */}
         {kind === 'excel' ? (
           <g stroke={primary} strokeOpacity="0.26" strokeWidth="1.1">

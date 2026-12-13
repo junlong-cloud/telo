@@ -283,8 +283,25 @@ export const App: React.FC = () => {
   const [approvals, setApprovals] = useState<ToolApprovalDTO[]>([]);
   const [resolvingApprovalIds, setResolvingApprovalIds] = useState<Record<string, boolean>>({});
   const [streamingDraft, setStreamingDraft] = useState<StreamingDraft | null>(null);
-  const [isStreaming, setIsStreaming] = useState(false);
+  const [streamingSessionIds, setStreamingSessionIds] = useState<string[]>([]);
   const [streamError, setStreamError] = useState<string | null>(null);
+  const isStreaming = Boolean(activeSessionId && streamingSessionIds.includes(activeSessionId));
+  const primaryStreamingSessionId = streamingSessionIds[0] ?? null;
+
+  const hasConfiguredProvider = useMemo(() => {
+    if (providers.length === 0) return true;
+    const isLocalUrl = (u: string) =>
+      /^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(
+        u.trim()
+      ) || u.startsWith('mock://');
+    return providers.some(
+      (p) =>
+        p.status !== 'disabled' &&
+        (p.hasApiKey ||
+          (isLocalUrl(p.baseUrl || '') &&
+            (p.isDefault || p.name !== '本地算力盒子 (OpenAI 兼容)')))
+    );
+  }, [providers]);
 
   // Composer state
   const [composerText, setComposerText] = useState('');
@@ -362,7 +379,7 @@ export const App: React.FC = () => {
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
-  const abortControllerRef = useRef<AbortController | null>(null);
+  const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
   const activeSessionIdRef = useRef<string | null>(null);
   const activeProjectIdRef = useRef<string | null>(null);
 
@@ -728,7 +745,6 @@ export const App: React.FC = () => {
         activeSessionIdRef.current = latest.id;
         if (latest.projectId) {
           activeProjectIdRef.current = latest.projectId;
-          setRightPanelOpen(true);
         }
         await loadSessionDetail(latest.id);
       } else {
@@ -792,6 +808,17 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [user]);
 
+  // Auto-collapse right panel when viewport narrows below 1180px so chat area is never crushed
+  useEffect(() => {
+    const onResize = () => {
+      if (window.innerWidth < 1180) {
+        setRightPanelOpen(false);
+      }
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
   // Actions
   const handleLogout = async () => {
     try {
@@ -799,9 +826,15 @@ export const App: React.FC = () => {
     } catch {
       // Ignore logout network error and clear client state anyway
     }
-    abortControllerRef.current?.abort();
+    for (const ac of abortControllersRef.current.values()) {
+      ac.abort();
+    }
+    abortControllersRef.current.clear();
+    sessionPredictSeqRef.current += 1;
     setUser(null);
     setActiveSessionId(null);
+    activeSessionIdRef.current = null;
+    activeProjectIdRef.current = null;
     setSessions([]);
     setMessages([]);
     setApprovals([]);
@@ -811,14 +844,42 @@ export const App: React.FC = () => {
     setExperts([]);
     setKnowledgeBases([]);
     setKbEngine(null);
+    setProviders([]);
+    setBots([]);
+    setBotTeams([]);
+    setAgentRuns([]);
+    setSkills([]);
+    setChannels([]);
+    setActiveChannelId(null);
+    setChannelDraftPrompt('');
+    setPinnedPanelProjectId(null);
     setWikiPages([]);
     setPendingWikiConflicts([]);
+    setFocusWikiPageId(null);
+    setFocusWikiConflictId(null);
+    setFocusKbId(null);
+    setFocusReadDocName(null);
     setClarities([]);
+    setComposerText('');
+    setPendingChatAttachments([]);
+    setPredictedNextInput('');
+    setEnhanceUndoText(null);
     setDraftSelectedKbIds([]);
     setDraftSelectedExpertId(null);
+    setQueuedPromptsBySession({});
+    queuedPromptsRef.current = {};
+    setBrowserState(null);
+    setCitationView(null);
+    setCitationHitChunks([]);
+    setAttachmentPreview(null);
+    setRequestedPanelFile(null);
+    setRightPanelOpen(false);
+    setSearchOpen(false);
+    setSettingsOpen(false);
     setStreamingDraft(null);
-    setIsStreaming(false);
-    setRoute('chat');
+    setStreamError(null);
+    setStreamingSessionIds([]);
+    setRoute('messages');
   };
 
   const handleNewTask = useCallback(() => {
@@ -851,7 +912,7 @@ export const App: React.FC = () => {
       setStreamError(null);
       setPredictedNextInput('');
       setClarities([]);
-      if (session.projectId) {
+      if (session.projectId && window.innerWidth >= 1280) {
         setRightPanelOpen(true);
       }
       void loadSessionDetail(session.id);
@@ -862,7 +923,9 @@ export const App: React.FC = () => {
   const handleSelectProject = useCallback(
     async (project: ProjectDTO) => {
       setRoute('chat');
-      setRightPanelOpen(true);
+      if (window.innerWidth >= 1280) {
+        setRightPanelOpen(true);
+      }
       activeProjectIdRef.current = project.id;
 
       const existing = sessions.find((s) => s.projectId === project.id);
@@ -981,8 +1044,6 @@ export const App: React.FC = () => {
 
   const handleUseExpert = async (expert: ExpertDTO) => {
     // Summon expert directly into a fresh New Task composer with pre-filled prompt & selected expert chip
-    abortControllerRef.current?.abort();
-    setIsStreaming(false);
     setRoute('chat');
     setActiveSessionId(null);
     activeSessionIdRef.current = null;
@@ -1550,10 +1611,10 @@ export const App: React.FC = () => {
       toolEvents: [],
       model: targetSessionModel
     });
-    setIsStreaming(true);
+    setStreamingSessionIds((prev) => (prev.includes(targetSessionId) ? prev : [...prev, targetSessionId]));
 
     const controller = new AbortController();
-    abortControllerRef.current = controller;
+    abortControllersRef.current.set(targetSessionId, controller);
     let completedNormally = false;
 
     try {
@@ -1742,8 +1803,10 @@ export const App: React.FC = () => {
         }
       }
     } finally {
-      abortControllerRef.current = null;
-      setIsStreaming(false);
+      if (abortControllersRef.current.get(targetSessionId) === controller) {
+        abortControllersRef.current.delete(targetSessionId);
+      }
+      setStreamingSessionIds((prev) => prev.filter((id) => id !== targetSessionId));
       if (!completedNormally && activeSessionIdRef.current === targetSessionId) {
         setStreamingDraft(null);
         void loadSessionDetail(targetSessionId, true);
@@ -1763,15 +1826,16 @@ export const App: React.FC = () => {
 
   const handleAbortStream = async () => {
     const sid = activeSessionIdRef.current;
-    abortControllerRef.current?.abort();
     if (sid) {
+      abortControllersRef.current.get(sid)?.abort();
+      abortControllersRef.current.delete(sid);
+      setStreamingSessionIds((prev) => prev.filter((id) => id !== sid));
       try {
         await api.abortSession(sid);
       } catch {
         // Ignore if stream already completed on server
       }
     }
-    setIsStreaming(false);
     setStreamingDraft(null);
     notify('已停止生成');
   };
@@ -2251,7 +2315,7 @@ export const App: React.FC = () => {
           route={route}
           sessions={sessions}
           activeSessionId={activeSessionId}
-          runningSessionId={isStreaming ? activeSessionId : null}
+          runningSessionId={primaryStreamingSessionId}
           attentionSessionId={
             approvals.some((a) => a.status === 'pending') || clarities.some((c) => c.status === 'pending')
               ? activeSessionId
@@ -2303,6 +2367,11 @@ export const App: React.FC = () => {
             projects={projects}
             knowledgeBases={knowledgeBases}
             wikiPages={wikiPages}
+            hasConfiguredProvider={hasConfiguredProvider}
+            onOpenProviderSettings={() => {
+              setSettingsTab('providers');
+              setSettingsOpen(true);
+            }}
             predictNextInput={Boolean(settings.predictNextInput)}
             draftPrompt={channelDraftPrompt}
             onConsumeDraftPrompt={() => setChannelDraftPrompt('')}
@@ -2400,6 +2469,7 @@ export const App: React.FC = () => {
           user={user}
           settings={settings}
           providers={providers}
+          hasConfiguredProvider={hasConfiguredProvider}
           knowledgeBases={knowledgeBases}
           selectedKbIds={activeSelectedKbIds}
           activeExpert={activeExpert}
@@ -2569,6 +2639,16 @@ export const App: React.FC = () => {
             onBackToChat={() => setRoute('messages')}
             onOpenSession={(sid) => {
               setRoute('chat');
+              setActiveSessionId(sid);
+              activeSessionIdRef.current = sid;
+              setStreamingDraft(null);
+              setStreamError(null);
+              setPredictedNextInput('');
+              setClarities([]);
+              void api
+                .listSessions()
+                .then((res) => setSessions(res.sessions))
+                .catch(() => {});
               void loadSessionDetail(sid);
             }}
             onNotify={notify}
@@ -2654,8 +2734,13 @@ export const App: React.FC = () => {
           setCreateKbOpen(true);
         }}
         onSendAnnotationsToChat={(promptText, annotationIds) => {
-          setRoute('chat');
-          void handleSendMessage(promptText);
+          if (route === 'messages') {
+            setChannelDraftPrompt(promptText);
+            notify('已将批注修改要求填入当前消息输入框');
+          } else {
+            setRoute('chat');
+            void handleSendMessage(promptText);
+          }
           if (activeProject && annotationIds.length > 0) {
             void Promise.all(
               annotationIds.map((aid) =>
@@ -2716,12 +2801,20 @@ export const App: React.FC = () => {
 
       <SearchModal
         open={searchOpen}
+        channels={channels}
+        bots={installedBots}
         sessions={sessions}
         projects={projects}
         groups={groups}
         experts={experts}
         knowledgeBases={knowledgeBases}
+        wikiPages={wikiPages}
         onClose={() => setSearchOpen(false)}
+        onSelectChannel={(ch) => {
+          setActiveChannelId(ch.id);
+          setRoute('messages');
+        }}
+        onOpenBotDm={(bot) => void handleOpenBotDm(bot)}
         onSelectSession={handleSelectSession}
         onSelectProject={(p) => void handleSelectProject(p)}
         onUseExpert={(expert) => void handleUseExpert(expert)}
@@ -2729,6 +2822,8 @@ export const App: React.FC = () => {
           setFocusKbId(kb.id);
           setRoute('kb');
         }}
+        onOpenWikiPage={(page) => handleOpenWikiPage(page.id)}
+        onOpenScheduledTasks={() => setRoute('scheduled')}
         onNewTask={handleNewTask}
         onOpenCreateProject={() => {
           setCreateProjectGroupId(null);

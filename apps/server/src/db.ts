@@ -86,6 +86,10 @@ export function initDatabase(options?: { dataDir?: string; repoRoot?: string }):
 
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec('PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA cache_size = -16000;');
+  db.exec('PRAGMA temp_store = MEMORY;');
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS tenants (
@@ -721,6 +725,82 @@ export function initDatabase(options?: { dataDir?: string; repoRoot?: string }):
     } catch {
       // Ignore if table empty
     }
+  }
+
+  // v0.13.0: Composite indexes on hot query paths + SQLite FTS5 trigram index for kb_chunks
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_kb_chunks_tenant_kb_file
+      ON kb_chunks (tenant_id, kb_id, file_id, chunk_index);
+    CREATE INDEX IF NOT EXISTS idx_kb_chunks_file_tenant
+      ON kb_chunks (file_id, tenant_id, chunk_index);
+    CREATE INDEX IF NOT EXISTS idx_kb_files_tenant_kb_updated
+      ON kb_files (tenant_id, kb_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_kb_chunk_embeddings_lookup
+      ON kb_chunk_embeddings (tenant_id, kb_id, model, chunk_id);
+    CREATE INDEX IF NOT EXISTS idx_channel_messages_channel_parent_created
+      ON channel_messages (channel_id, parent_message_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_channel_messages_parent
+      ON channel_messages (parent_message_id);
+    CREATE INDEX IF NOT EXISTS idx_channel_messages_quota
+      ON channel_messages (tenant_id, user_id, sender_type, created_at);
+    CREATE INDEX IF NOT EXISTS idx_channel_messages_task_session
+      ON channel_messages (tenant_id, user_id, task_session_id);
+    CREATE INDEX IF NOT EXISTS idx_chat_messages_session_created
+      ON chat_messages (session_id, user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_chat_messages_quota
+      ON chat_messages (tenant_id, user_id, role, created_at);
+    CREATE INDEX IF NOT EXISTS idx_chat_channels_user_sort
+      ON chat_channels (tenant_id, user_id, pinned DESC, last_message_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_chat_sessions_user_updated
+      ON chat_sessions (tenant_id, user_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_project_files_project_updated
+      ON project_files (tenant_id, project_id, updated_at DESC);
+  `);
+
+  try {
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS kb_chunks_fts USING fts5(
+        chunk_id UNINDEXED,
+        tenant_id UNINDEXED,
+        kb_id UNINDEXED,
+        file_name,
+        content,
+        tokenize='trigram'
+      );
+
+      CREATE TRIGGER IF NOT EXISTS trg_kb_chunks_fts_ai AFTER INSERT ON kb_chunks BEGIN
+        INSERT INTO kb_chunks_fts (chunk_id, tenant_id, kb_id, file_name, content)
+        VALUES (new.id, new.tenant_id, new.kb_id, new.file_name, new.content);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_kb_chunks_fts_ad AFTER DELETE ON kb_chunks BEGIN
+        DELETE FROM kb_chunks_fts WHERE chunk_id = old.id;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_kb_chunks_fts_au AFTER UPDATE ON kb_chunks BEGIN
+        DELETE FROM kb_chunks_fts WHERE chunk_id = old.id;
+        INSERT INTO kb_chunks_fts (chunk_id, tenant_id, kb_id, file_name, content)
+        VALUES (new.id, new.tenant_id, new.kb_id, new.file_name, new.content);
+      END;
+    `);
+    const chunkCount = (db.prepare('SELECT COUNT(*) AS cnt FROM kb_chunks').get() as { cnt: number } | undefined)?.cnt ?? 0;
+    const ftsCount = (db.prepare('SELECT COUNT(*) AS cnt FROM kb_chunks_fts').get() as { cnt: number } | undefined)?.cnt ?? 0;
+    if (chunkCount > 0 && ftsCount !== chunkCount) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.exec('DELETE FROM kb_chunks_fts');
+        db.exec(`
+          INSERT INTO kb_chunks_fts (chunk_id, tenant_id, kb_id, file_name, content)
+          SELECT id, tenant_id, kb_id, file_name, content FROM kb_chunks
+        `);
+        db.exec('COMMIT');
+      } catch (ftsErr) {
+        db.exec('ROLLBACK');
+        throw ftsErr;
+      }
+    }
+  } catch {
+    // Non-fatal fallback if SQLite build lacks FTS5 trigram support
   }
 
   // One-time v0.7.5 defaults migration for upgraded databases:

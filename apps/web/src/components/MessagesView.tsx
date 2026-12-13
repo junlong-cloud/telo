@@ -19,6 +19,7 @@ import type {
   WorkspaceUpdateScope
 } from '@teachcub/shared';
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowUp,
   BookOpen,
@@ -34,6 +35,7 @@ import {
   Eye,
   FolderOpen,
   Globe,
+  KeyRound,
   Loader2,
   MessageCircleQuestion,
   MoreHorizontal,
@@ -95,6 +97,8 @@ interface MessagesViewProps {
   projects: ProjectDTO[];
   knowledgeBases: KnowledgeBaseDTO[];
   wikiPages?: WikiPageDTO[];
+  hasConfiguredProvider?: boolean;
+  onOpenProviderSettings?: () => void;
   predictNextInput?: boolean;
   draftPrompt?: string;
   onConsumeDraftPrompt?: () => void;
@@ -190,6 +194,8 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   projects,
   knowledgeBases,
   wikiPages = [],
+  hasConfiguredProvider = true,
+  onOpenProviderSettings,
   predictNextInput = false,
   draftPrompt,
   onConsumeDraftPrompt,
@@ -216,7 +222,11 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   const [inputText, setInputText] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachmentItem[]>([]);
   const [predictedNext, setPredictedNext] = useState('');
-  const [isStreaming, setIsStreaming] = useState(false);
+  const [streamingChannelId, setStreamingChannelId] = useState<string | null>(null);
+  const streamingChannelIdRef = useRef<string | null>(null);
+  streamingChannelIdRef.current = streamingChannelId;
+  const [channelStreamError, setChannelStreamError] = useState<string | null>(null);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [streamingBot, setStreamingBot] = useState<{
     botName: string;
     avatarStyle: BotAvatarStyle;
@@ -332,7 +342,8 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   // Group settings drawer
   const [groupInfoOpen, setGroupInfoOpen] = useState(false);
 
-  const abortRef = useRef<AbortController | null>(null);
+  const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const messagesFetchSeqRef = useRef(0);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const attachRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -344,6 +355,8 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     () => channels.find((c) => c.id === activeChannelId) || channels[0] || null,
     [channels, activeChannelId]
   );
+
+  const isStreaming = Boolean(activeChannel && streamingChannelId === activeChannel.id);
 
   activeChannelIdRef.current = activeChannel?.id ?? null;
   inputTextRef.current = inputText;
@@ -371,22 +384,36 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   }, [draftPrompt, onConsumeDraftPrompt]);
 
   useEffect(() => {
-    // Switching channel MUST invalidate any in-flight prediction from previous channel
+    // Switching channel MUST invalidate any in-flight prediction & stale message loads from previous channel
     predictSeqRef.current += 1;
+    const reqSeq = ++messagesFetchSeqRef.current;
     setPredictedNext('');
+    setChannelStreamError(null);
     if (!activeChannel) {
       setMessages([]);
+      setLoadingMsgs(false);
       return;
     }
+    const targetCid = activeChannel.id;
     setReplyToMsg(null);
     setBtwState(null);
     setGroupInfoOpen(false);
     setLoadingMsgs(true);
     void api
-      .listChannelMessages(activeChannel.id)
-      .then((res) => setMessages(res.messages))
-      .catch((err) => onNotify(err instanceof ApiError ? err.message : '加载消息失败', 'error'))
-      .finally(() => setLoadingMsgs(false));
+      .listChannelMessages(targetCid)
+      .then((res) => {
+        if (reqSeq !== messagesFetchSeqRef.current || activeChannelIdRef.current !== targetCid) return;
+        setMessages(res.messages);
+      })
+      .catch((err) => {
+        if (reqSeq !== messagesFetchSeqRef.current || activeChannelIdRef.current !== targetCid) return;
+        onNotify(err instanceof ApiError ? err.message : '加载消息失败', 'error');
+      })
+      .finally(() => {
+        if (reqSeq === messagesFetchSeqRef.current) {
+          setLoadingMsgs(false);
+        }
+      });
   }, [activeChannel?.id]);
 
   useEffect(() => {
@@ -673,7 +700,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
 
   const handleInputChange = (val: string) => {
     setInputText(val);
-    const m = /@([\u4e00-\u9fa5A-Za-z0-9_-]*)$/.exec(val);
+    const m = /@([\u4e00-\u9fa5A-Za-z0-9_:《》-]*)$/.exec(val);
     if (m) {
       setMentionQuery(m[1] ?? '');
       setMentionIdx(0);
@@ -683,7 +710,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   };
 
   const insertMention = (bot: BotDTO) => {
-    setInputText((prev) => prev.replace(/@([\u4e00-\u9fa5A-Za-z0-9_-]*)$/, `@${bot.name} `));
+    setInputText((prev) => prev.replace(/@([\u4e00-\u9fa5A-Za-z0-9_:《》-]*)$/, `@${bot.name} `));
     setMentionQuery(null);
   };
 
@@ -795,7 +822,8 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
       setMentionQuery(null);
     }
     setPredictedNext('');
-    setIsStreaming(true);
+    setChannelStreamError(null);
+    setStreamingChannelId(targetChannel.id);
     setStreamingContent('');
     setStreamingTools([]);
     setStreamingStepsExpanded(false);
@@ -805,8 +833,9 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     setStreamingBot(null);
 
     const ac = new AbortController();
-    abortRef.current = ac;
+    abortControllersRef.current.set(targetChannel.id, ac);
     let completedNormally = false;
+    const isViewingTarget = () => activeChannelIdRef.current === targetChannel.id;
 
     try {
       await api.streamChannelMessage(
@@ -816,15 +845,18 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
           : { content: outgoingContent, replyToMessageId: quotedId },
         {
           onMessagesReplaced: ({ removedIds }) => {
+            if (!isViewingTarget()) return;
             if (removedIds && removedIds.length > 0) {
               const rm = new Set(removedIds);
               setMessages((prev) => prev.filter((x) => !rm.has(x.id)));
             }
           },
           onUserMessage: (msg) => {
+            if (!isViewingTarget()) return;
             setMessages((prev) => (prev.some((x) => x.id === msg.id) ? prev : [...prev, msg]));
           },
           onBotStart: (info) => {
+            if (!isViewingTarget()) return;
             setStreamingBot({
               botName: info.botName,
               avatarStyle: (info.avatarStyle as BotAvatarStyle) || 'bot-blue',
@@ -835,14 +867,17 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
             setStreamingDelegates([]);
           },
           onDelta: ({ text: chunk }) => {
+            if (!isViewingTarget()) return;
             setStreamingContent((prev) => prev + chunk);
           },
           onToolStart: (ev) => {
+            if (!isViewingTarget()) return;
             setStreamingTools((prev) =>
               prev.some((t) => t.toolCallId === ev.toolCallId) ? prev : [...prev, { ...ev, status: 'running' }]
             );
           },
           onToolEnd: (ev) => {
+            if (!isViewingTarget()) return;
             setStreamingTools((prev) =>
               prev.map((t) =>
                 t.toolCallId === ev.toolCallId
@@ -852,6 +887,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
             );
           },
           onDelegateStart: (d) => {
+            if (!isViewingTarget()) return;
             setStreamingDelegates((prev) => [
               ...prev,
               {
@@ -870,6 +906,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
             ]);
           },
           onDelegateProgress: (ev) => {
+            if (!isViewingTarget()) return;
             setStreamingDelegates((prev) => {
               const idx = prev.findIndex((x) => x.botId === ev.botId && x.status === 'running');
               if (idx < 0) return prev;
@@ -879,6 +916,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
             });
           },
           onDelegateEnd: (trace) => {
+            if (!isViewingTarget()) return;
             setStreamingDelegates((prev) => {
               const idx = prev.findIndex((x) => x.botId === trace.botId && x.status === 'running');
               if (idx >= 0) {
@@ -890,9 +928,11 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
             });
           },
           onClarityRequired: (clarity) => {
+            if (!isViewingTarget()) return;
             setStreamingClarities((prev) => (prev.some((c) => c.id === clarity.id) ? prev : [...prev, clarity]));
           },
           onClarityResolved: (ev) => {
+            if (!isViewingTarget()) return;
             setStreamingClarities((prev) =>
               prev.map((c) =>
                 c.id === ev.clarityId
@@ -902,9 +942,11 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
             );
           },
           onApprovalRequired: (approval) => {
+            if (!isViewingTarget()) return;
             setStreamingApprovals((prev) => (prev.some((a) => a.id === approval.id) ? prev : [...prev, approval]));
           },
           onApprovalResolved: (ev) => {
+            if (!isViewingTarget()) return;
             setStreamingApprovals((prev) =>
               prev.map((a) => (a.id === ev.approvalId ? { ...a, status: ev.decision } : a))
             );
@@ -933,6 +975,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
             onBrowserUpdated?.(state);
           },
           onBotDone: (msg) => {
+            if (!isViewingTarget()) return;
             setMessages((prev) => (prev.some((x) => x.id === msg.id) ? prev : [...prev, msg]));
             setStreamingContent('');
             setStreamingTools([]);
@@ -960,25 +1003,33 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
             await onChannelsChanged();
           },
           onError: ({ message }) => {
-            onNotify(message, 'error');
+            if (!isViewingTarget()) return;
+            setChannelStreamError(message || '模型响应出错，请检查模型服务商配置');
           }
         },
         ac.signal
       );
     } catch (err) {
       if ((err as { name?: string })?.name !== 'AbortError') {
-        onNotify(err instanceof ApiError ? err.message : '发送消息失败', 'error');
+        const msg = err instanceof ApiError ? err.message : '发送消息失败';
+        if (isViewingTarget()) {
+          setChannelStreamError(msg);
+        }
       }
     } finally {
-      setIsStreaming(false);
-      setStreamingBot(null);
-      setStreamingContent('');
-      setStreamingTools([]);
-      setStreamingStepsExpanded(false);
-      setStreamingDelegates([]);
-      setStreamingClarities([]);
-      setStreamingApprovals([]);
-      abortRef.current = null;
+      if (abortControllersRef.current.get(targetChannel.id) === ac) {
+        abortControllersRef.current.delete(targetChannel.id);
+      }
+      if (streamingChannelIdRef.current === targetChannel.id) {
+        setStreamingChannelId(null);
+        setStreamingBot(null);
+        setStreamingContent('');
+        setStreamingTools([]);
+        setStreamingStepsExpanded(false);
+        setStreamingDelegates([]);
+        setStreamingClarities([]);
+        setStreamingApprovals([]);
+      }
       if (completedNormally && activeChannelIdRef.current === targetChannel.id) {
         const pendingList = queuedPromptsRef.current[targetChannel.id] || [];
         if (pendingList.length > 0) {
@@ -1446,6 +1497,33 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
 
             <div className="telo-msg-body-split">
               <div className="telo-msg-column">
+                {!hasConfiguredProvider && !onboardingDismissed && (
+                  <div className="telo-onboarding-banner" role="status">
+                    <div className="telo-onboarding-left">
+                      <KeyRound size={15} />
+                      <span>尚未配置模型密钥：填入 API Key 或本机地址即可开始对话</span>
+                    </div>
+                    <div className="telo-onboarding-actions">
+                      {onOpenProviderSettings && (
+                        <button
+                          type="button"
+                          className="btn xs primary"
+                          onClick={onOpenProviderSettings}
+                        >
+                          <Settings2 size={12} /> 去配置模型
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label="暂时收起引导"
+                        onClick={() => setOnboardingDismissed(true)}
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                  </div>
+                )}
                 <div className="telo-msg-scroll">
                   {loadingMsgs ? (
                     <div className="telo-loading-row">
@@ -1961,6 +2039,48 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                       </div>
                     </div>
                   )}
+                  {channelStreamError && (
+                    <div className="stream-error-banner" role="alert">
+                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, flex: 1 }}>
+                        <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                        <span>{channelStreamError}</span>
+                      </div>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="btn xs"
+                          onClick={() => {
+                            setChannelStreamError(null);
+                            handleRegenerateChannelLast();
+                          }}
+                        >
+                          <RefreshCw size={11} />
+                          重试
+                        </button>
+                        {onOpenProviderSettings && (
+                          <button
+                            type="button"
+                            className="btn xs primary"
+                            onClick={() => {
+                              setChannelStreamError(null);
+                              onOpenProviderSettings();
+                            }}
+                          >
+                            <Settings2 size={11} />
+                            配置服务商
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => setChannelStreamError(null)}
+                          aria-label="关闭提示"
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <div ref={bottomRef} />
                 </div>
 
@@ -2299,7 +2419,8 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                             type="button"
                             className="btn xs danger"
                             onClick={() => {
-                              abortRef.current?.abort();
+                              abortControllersRef.current.get(activeChannel.id)?.abort();
+                              abortControllersRef.current.delete(activeChannel.id);
                               void api.abortChannel(activeChannel.id);
                             }}
                           >

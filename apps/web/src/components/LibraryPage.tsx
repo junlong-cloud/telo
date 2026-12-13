@@ -662,12 +662,12 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                     }}
                   >
                     {kb.isOfficial ? (
-                      <BookOpen size={14} color="var(--brand-text, #2563eb)" />
+                      <BookOpen size={14} color="var(--brand-text)" />
                     ) : (
                       <FolderOpen size={14} />
                     )}
                     <span className="telo-wiki-rail-title">{kb.name}</span>
-                    {kb.isOfficial && <span className="telo-official-pill">官方</span>}
+                    {kb.isOfficial && <span className="telo-official-pill">官方内置</span>}
                     <small>{kb.fileCount}</small>
                   </button>
                 );

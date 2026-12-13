@@ -470,7 +470,10 @@ test('Suite 42: Telo Bot Chief Orchestration — Same-Turn Enable+Delegate, Visi
     const respA = await fetch(`${base}/api/channels/${teloDm.id}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: cookie },
-      body: JSON.stringify({ content: 'SCENARIO_A_SAME_TURN_CLARITY 帮我起草高职人工智能专业人培方案框架' })
+      body: JSON.stringify({
+        content: 'SCENARIO_A_SAME_TURN_CLARITY 帮我起草高职人工智能专业人培方案框架',
+        permission: 'accept-edits'
+      })
     });
     assert.equal(respA.status, 200);
 
@@ -548,7 +551,10 @@ test('Suite 42: Telo Bot Chief Orchestration — Same-Turn Enable+Delegate, Visi
     const respB = await fetch(`${base}/api/channels/${teloDm.id}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: cookie },
-      body: JSON.stringify({ content: 'SCENARIO_B_AUTO_ENABLE 请找科研专家梳理省教改课题骨架' })
+      body: JSON.stringify({
+        content: 'SCENARIO_B_AUTO_ENABLE 请找科研专家梳理省教改课题骨架',
+        permission: 'accept-edits'
+      })
     });
     const eventsB = await consumeSseStream(respB);
     const botDoneB = eventsB.find((e) => e.event === 'bot_done');
@@ -567,7 +573,10 @@ test('Suite 42: Telo Bot Chief Orchestration — Same-Turn Enable+Delegate, Visi
     const respC = await fetch(`${base}/api/channels/${teloDm.id}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: cookie },
-      body: JSON.stringify({ content: 'SCENARIO_C_TEAM_GROUP 组建教研专家团先出初稿再审核' })
+      body: JSON.stringify({
+        content: 'SCENARIO_C_TEAM_GROUP 组建教研专家团先出初稿再审核',
+        permission: 'accept-edits'
+      })
     });
     const eventsC = await consumeSseStream(respC);
     const botDoneC = eventsC.find((e) => e.event === 'bot_done');

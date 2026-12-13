@@ -1,15 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type {
+  BotDTO,
+  ChatChannelDTO,
   ExpertDTO,
   KnowledgeBaseDTO,
   ProjectDTO,
   ProjectGroupDTO,
-  SessionDTO
+  ScheduledTaskDTO,
+  SessionDTO,
+  WikiPageDTO
 } from '@teachcub/shared';
 import {
   BookOpen,
+  Bot,
+  Clock,
+  FileText,
   Folder,
   FolderPlus,
+  MessageCircle,
   MessageSquare,
   Search,
   Settings,
@@ -17,69 +25,134 @@ import {
   Users,
   X
 } from 'lucide-react';
+import { api } from '../api/client';
 import { formatRelativeTime } from '../utils/format';
 
 interface SearchModalProps {
   open: boolean;
+  channels?: ChatChannelDTO[];
+  bots?: BotDTO[];
   sessions: SessionDTO[];
   projects: ProjectDTO[];
   groups: ProjectGroupDTO[];
   experts: ExpertDTO[];
   knowledgeBases: KnowledgeBaseDTO[];
+  wikiPages?: WikiPageDTO[];
   onClose: () => void;
+  onSelectChannel?: (channel: ChatChannelDTO) => void;
+  onOpenBotDm?: (bot: BotDTO) => void;
   onSelectSession: (session: SessionDTO) => void;
   onSelectProject: (project: ProjectDTO) => void;
   onUseExpert: (expert: ExpertDTO) => void;
   onOpenKb: (kb: KnowledgeBaseDTO) => void;
+  onOpenWikiPage?: (page: WikiPageDTO) => void;
+  onOpenScheduledTasks?: () => void;
   onNewTask: () => void;
   onOpenCreateProject: () => void;
   onOpenSettings: () => void;
 }
 
 type SearchItem =
+  | { kind: 'channel'; id: string; title: string; meta: string; channel: ChatChannelDTO }
+  | { kind: 'bot'; id: string; title: string; meta: string; bot: BotDTO }
   | { kind: 'session'; id: string; title: string; meta: string; session: SessionDTO }
   | { kind: 'project'; id: string; title: string; meta: string; project: ProjectDTO }
+  | { kind: 'wiki'; id: string; title: string; meta: string; page: WikiPageDTO }
+  | { kind: 'scheduled'; id: string; title: string; meta: string; task: ScheduledTaskDTO }
   | { kind: 'expert'; id: string; title: string; meta: string; expert: ExpertDTO }
   | { kind: 'kb'; id: string; title: string; meta: string; kb: KnowledgeBaseDTO }
   | { kind: 'action'; id: string; title: string; meta: string; run: () => void };
 
 export const SearchModal: React.FC<SearchModalProps> = ({
   open,
+  channels = [],
+  bots = [],
   sessions,
   projects,
   groups,
   experts,
   knowledgeBases,
+  wikiPages = [],
   onClose,
+  onSelectChannel,
+  onOpenBotDm,
   onSelectSession,
   onSelectProject,
   onUseExpert,
   onOpenKb,
+  onOpenWikiPage,
+  onOpenScheduledTasks,
   onNewTask,
   onOpenCreateProject,
   onOpenSettings
 }) => {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
+  const [scheduledTasks, setScheduledTasks] = useState<ScheduledTaskDTO[]>([]);
 
   useEffect(() => {
     if (open) {
       setQuery('');
       setActiveIndex(0);
+      void api
+        .listScheduledTasks()
+        .then((res) => setScheduledTasks(res.tasks || []))
+        .catch(() => {});
     }
   }, [open]);
 
   const groupNameMap = useMemo(() => new Map(groups.map((g) => [g.id, g.name])), [groups]);
 
   const results = useMemo<{
+    channelItems: SearchItem[];
+    botItems: SearchItem[];
     sessionItems: SearchItem[];
     projectItems: SearchItem[];
+    wikiItems: SearchItem[];
+    scheduledItems: SearchItem[];
     expertItems: SearchItem[];
     kbItems: SearchItem[];
     actionItems: SearchItem[];
     flat: SearchItem[];
   }>(() => {
     const q = query.trim().toLowerCase();
+
+    const channelItems: SearchItem[] = channels
+      .filter((c) => {
+        if (!q) return false;
+        return (
+          c.name.toLowerCase().includes(q) ||
+          (c.description || '').toLowerCase().includes(q) ||
+          (c.lastMessagePreview || '').toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 5)
+      .map((c) => ({
+        kind: 'channel',
+        id: `channel-${c.id}`,
+        title: c.name,
+        meta: `${c.kind === 'group' ? '协作群' : '私信'} · ${formatRelativeTime(c.lastMessageAt)}`,
+        channel: c
+      }));
+
+    const botItems: SearchItem[] = bots
+      .filter((b) => {
+        if (!q) return false;
+        return (
+          b.name.toLowerCase().includes(q) ||
+          b.shortTitle.toLowerCase().includes(q) ||
+          (b.duty || '').toLowerCase().includes(q) ||
+          b.slug.toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 5)
+      .map((b) => ({
+        kind: 'bot',
+        id: `bot-${b.id}`,
+        title: b.name,
+        meta: `${b.shortTitle || '专职助手'} · 发起私信`,
+        bot: b
+      }));
 
     const sessionItems: SearchItem[] = sessions
       .filter((s) => {
@@ -122,6 +195,43 @@ export const SearchModal: React.FC<SearchModalProps> = ({
           project: p
         };
       });
+
+    const wikiItems: SearchItem[] = wikiPages
+      .filter((w) => {
+        if (!q) return false;
+        return (
+          w.title.toLowerCase().includes(q) ||
+          (w.summary || '').toLowerCase().includes(q) ||
+          (w.content || '').toLowerCase().includes(q) ||
+          (w.tags || []).some((t) => t.toLowerCase().includes(q))
+        );
+      })
+      .slice(0, 5)
+      .map((w) => ({
+        kind: 'wiki',
+        id: `wiki-${w.id}`,
+        title: w.title,
+        meta: `${w.botName ? `${w.botName} 记忆` : '个人记忆'} · ${formatRelativeTime(w.updatedAt)}`,
+        page: w
+      }));
+
+    const scheduledItems: SearchItem[] = scheduledTasks
+      .filter((t) => {
+        if (!q) return false;
+        return (
+          t.name.toLowerCase().includes(q) ||
+          (t.prompt || '').toLowerCase().includes(q) ||
+          (t.scheduleLabel || '').toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 5)
+      .map((t) => ({
+        kind: 'scheduled',
+        id: `scheduled-${t.id}`,
+        title: t.name,
+        meta: `${t.enabled ? '已启用' : '已暂停'} · ${t.scheduleLabel || t.cronExpr}`,
+        task: t
+      }));
 
     const expertItems: SearchItem[] = experts
       .filter((e) => {
@@ -180,17 +290,35 @@ export const SearchModal: React.FC<SearchModalProps> = ({
       : baseActions;
 
     return {
+      channelItems,
+      botItems,
       sessionItems,
       projectItems,
+      wikiItems,
+      scheduledItems,
       expertItems,
       kbItems,
       actionItems,
-      flat: [...sessionItems, ...projectItems, ...expertItems, ...kbItems, ...actionItems]
+      flat: [
+        ...channelItems,
+        ...botItems,
+        ...sessionItems,
+        ...projectItems,
+        ...wikiItems,
+        ...scheduledItems,
+        ...expertItems,
+        ...kbItems,
+        ...actionItems
+      ]
     };
   }, [
     query,
+    channels,
+    bots,
     sessions,
     projects,
+    wikiPages,
+    scheduledTasks,
     experts,
     knowledgeBases,
     groupNameMap,
@@ -205,10 +333,18 @@ export const SearchModal: React.FC<SearchModalProps> = ({
 
   const executeItem = (item: SearchItem) => {
     onClose();
-    if (item.kind === 'session') {
+    if (item.kind === 'channel') {
+      onSelectChannel?.(item.channel);
+    } else if (item.kind === 'bot') {
+      onOpenBotDm?.(item.bot);
+    } else if (item.kind === 'session') {
       onSelectSession(item.session);
     } else if (item.kind === 'project') {
       onSelectProject(item.project);
+    } else if (item.kind === 'wiki') {
+      onOpenWikiPage?.(item.page);
+    } else if (item.kind === 'scheduled') {
+      onOpenScheduledTasks?.();
     } else if (item.kind === 'expert') {
       onUseExpert(item.expert);
     } else if (item.kind === 'kb') {
@@ -247,10 +383,18 @@ export const SearchModal: React.FC<SearchModalProps> = ({
   const renderItem = (item: SearchItem) => {
     const idx = runningIdx++;
     const icon =
-      item.kind === 'session' ? (
+      item.kind === 'channel' ? (
+        <MessageCircle size={14} color="var(--brand)" />
+      ) : item.kind === 'bot' ? (
+        <Bot size={14} color="var(--brand)" />
+      ) : item.kind === 'session' ? (
         <MessageSquare size={14} color="var(--ds-text-muted)" />
       ) : item.kind === 'project' ? (
         <Folder size={14} color="var(--brand)" />
+      ) : item.kind === 'wiki' ? (
+        <FileText size={14} color="var(--ds-info, #3b82f6)" />
+      ) : item.kind === 'scheduled' ? (
+        <Clock size={14} color="var(--ds-warning, #d97706)" />
       ) : item.kind === 'expert' ? (
         <Users size={14} color="var(--brand)" />
       ) : item.kind === 'kb' ? (
@@ -289,7 +433,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索会话、项目、专家·助手或知识库..."
+            placeholder="搜索频道、助手、会话、项目、个人记忆、知识库或定时任务..."
             autoFocus
           />
           <span className="kbd-pill">Esc</span>
@@ -301,10 +445,22 @@ export const SearchModal: React.FC<SearchModalProps> = ({
         <div className="search-results">
           {results.flat.length === 0 ? (
             <div style={{ padding: '26px 12px', textAlign: 'center', fontSize: 13, color: 'var(--ds-text-muted)' }}>
-              未找到与「{query}」匹配的会话或项目
+              未找到与「{query}」匹配的频道、助手、会话、项目或记忆
             </div>
           ) : (
             <>
+              {results.channelItems.length > 0 && (
+                <>
+                  <div className="search-group-label">消息频道</div>
+                  {results.channelItems.map(renderItem)}
+                </>
+              )}
+              {results.botItems.length > 0 && (
+                <>
+                  <div className="search-group-label">专职助手</div>
+                  {results.botItems.map(renderItem)}
+                </>
+              )}
               {results.sessionItems.length > 0 && (
                 <>
                   <div className="search-group-label">最近会话</div>
@@ -317,9 +473,21 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                   {results.projectItems.map(renderItem)}
                 </>
               )}
+              {results.wikiItems.length > 0 && (
+                <>
+                  <div className="search-group-label">个人记忆（Wiki）</div>
+                  {results.wikiItems.map(renderItem)}
+                </>
+              )}
+              {results.scheduledItems.length > 0 && (
+                <>
+                  <div className="search-group-label">定时任务</div>
+                  {results.scheduledItems.map(renderItem)}
+                </>
+              )}
               {results.expertItems.length > 0 && (
                 <>
-                  <div className="search-group-label">专家·助手</div>
+                  <div className="search-group-label">专家角色</div>
                   {results.expertItems.map(renderItem)}
                 </>
               )}

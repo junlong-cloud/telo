@@ -2583,8 +2583,7 @@ a:hover { text-decoration: underline; }
   width: 28px;
   height: 28px;
   border-radius: 7px;
-  background: #ffffff;
-  box-shadow: var(--ds-raised-shadow);
+  background: transparent;
   color: var(--ds-text-muted);
   display: inline-flex;
   align-items: center;
@@ -8081,10 +8080,11 @@ html[data-theme="dark"] .telo-files-left {
   border-color: var(--ds-border-default) !important;
 }
 
-html[data-theme="dark"] .telo-bubble.user {
+html[data-theme="dark"] .telo-bubble.user,
+html[data-theme="dark"] .msg-row.user .msg-bubble {
   background: var(--brand-soft) !important;
   color: var(--ds-text-primary) !important;
-  border: 1px solid var(--brand-border);
+  border: 1px solid var(--brand-border) !important;
 }
 
 html[data-theme="dark"] .telo-chan-item.active {
@@ -8712,19 +8712,21 @@ html[data-theme="dark"] .telo-quote-reply-btn:hover {
   justify-content: center;
   gap: 6px;
   margin: 0 12px 10px;
-  height: 38px;
-  border: none;
-  border-radius: 999px;
-  background: var(--brand, #18181b);
-  color: var(--brand-ink, #ffffff);
-  font-size: 13.4px;
-  font-weight: 620;
+  height: 36px;
+  border: 1px solid var(--ds-border-strong);
+  border-radius: 10px;
+  background: var(--ds-raised);
+  color: var(--ds-text-primary);
+  font-size: 13.2px;
+  font-weight: 600;
   cursor: pointer;
   flex-shrink: 0;
-  transition: filter 0.14s ease, transform 0.12s ease;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
 }
 .telo-lib-create-cta:hover {
-  filter: brightness(1.06);
+  background: var(--brand-soft);
+  border-color: var(--brand-border);
+  color: var(--brand-text);
 }
 .telo-lib-create-cta:active {
   transform: translateY(0.5px);
@@ -8928,10 +8930,16 @@ html[data-theme="dark"] .telo-link-btn {
 html[data-theme="dark"] .telo-chan-item.is-pinned {
   background: rgba(246, 242, 235, 0.04) !important;
 }
-html[data-theme="dark"] .send-circle,
-html[data-theme="dark"] .telo-send-circle {
+html[data-theme="dark"] .send-circle:not(:disabled),
+html[data-theme="dark"] .telo-send-circle:not(:disabled) {
   background: var(--brand) !important;
   color: var(--brand-ink) !important;
+}
+html[data-theme="dark"] .send-circle:disabled,
+html[data-theme="dark"] .telo-send-circle:disabled {
+  background: var(--ds-bg-inset) !important;
+  color: var(--ds-text-faint) !important;
+  cursor: not-allowed;
 }
 html[data-theme="dark"] .memory-panel-surface {
   background: var(--ds-bg-secondary) !important;
@@ -11749,9 +11757,9 @@ html[data-theme="dark"] .wb-search-input::placeholder {
   color: var(--ds-text-faint);
 }
 html[data-theme="dark"] .telo-official-pill {
-  background: rgba(56, 189, 248, 0.16);
-  color: #7dd3fc;
-  border: 0.5px solid rgba(56, 189, 248, 0.32);
+  background: var(--brand-soft);
+  color: var(--brand-text);
+  border: 0.5px solid var(--brand-border);
 }
 html[data-theme="dark"] .telo-conn-cat-chip {
   background: var(--ds-bg-tertiary);
@@ -13052,4 +13060,192 @@ html[data-theme="dark"] .telo-steps-fold-bar:hover {
 }
 .assistant-meta-bar .btn.is-copied {
   color: var(--ds-success, #16a34a);
+}
+
+/* ============================================================================
+   v0.13.0: Cold-Start Onboarding Banner, Dark Theme Icon/Tile Polish &
+            Responsive Narrow/Mobile Layout Protection (V-01..V-07, U-02)
+   ============================================================================ */
+.telo-onboarding-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 10px 18px 2px;
+  padding: 9px 12px 9px 14px;
+  border-radius: 11px;
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-border);
+  color: var(--ds-text-primary);
+  font-size: 12.6px;
+  line-height: 1.45;
+  flex-shrink: 0;
+}
+.telo-onboarding-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.telo-onboarding-left svg {
+  color: var(--brand-text);
+  flex-shrink: 0;
+}
+.telo-onboarding-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Connector glyphs: adaptive light/dark theme tiles */
+.telo-conn-glyph {
+  background: var(--conn-bg, var(--brand-soft));
+  color: var(--conn-fg, var(--brand-text));
+}
+html[data-theme="dark"] .telo-conn-glyph {
+  background: var(--conn-dark-bg, var(--brand-soft)) !important;
+  color: var(--conn-dark-fg, var(--brand-text)) !important;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+/* FileTypeIcon: eliminate glaring bright paper rectangles in dark mode */
+html[data-theme="dark"] .telo-file-ico .ft-paper {
+  fill: var(--ds-bg-tertiary);
+  stroke-opacity: 0.48;
+}
+html[data-theme="dark"] .telo-file-ico .ft-fold {
+  fill: rgba(255, 255, 255, 0.16);
+}
+html[data-theme="dark"] .telo-file-thumb {
+  background: var(--ds-bg-tertiary);
+  border-color: var(--ds-border-default);
+}
+
+/* Unified warm brand tone for 官方内置 pill & unmistakable dark-mode active KB item */
+.telo-official-pill {
+  background: var(--brand-soft);
+  color: var(--brand-text);
+  border: 0.5px solid var(--brand-border);
+}
+html[data-theme="dark"] .telo-lib-nav-item.active {
+  background: var(--brand-soft) !important;
+  color: var(--brand-text) !important;
+  border-left: 2.5px solid var(--brand) !important;
+  font-weight: 620;
+}
+
+/* Responsive narrow desktop (<= 1180px): float .work-panel as overlay drawer so main chat is NEVER crushed */
+@media (max-width: 1180px) {
+  .work-panel:not(.closed) {
+    position: fixed !important;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(440px, calc(100vw - 56px)) !important;
+    max-width: calc(100vw - 56px) !important;
+    flex-basis: auto !important;
+    z-index: 75;
+    box-shadow: -12px 0 36px rgba(0, 0, 0, 0.24);
+  }
+  .work-panel-resizer {
+    display: none;
+  }
+  .app-shell.telo-dual-shell .sidebar {
+    width: 224px !important;
+    min-width: 200px !important;
+    flex-basis: 224px !important;
+  }
+  .telo-sub-rail {
+    width: 224px !important;
+    min-width: 196px !important;
+  }
+}
+
+/* Standard 1280px laptop comfort: slightly trimmer side rails when 3 columns are open */
+@media (max-width: 1320px) and (min-width: 1181px) {
+  .app-shell.telo-dual-shell .sidebar {
+    width: 228px;
+    min-width: 200px;
+    flex-basis: 228px;
+  }
+  .telo-sub-rail {
+    width: 232px;
+    min-width: 200px;
+  }
+  .work-panel:not(.closed) {
+    max-width: 390px;
+  }
+}
+
+/* Mobile Web (<= 768px): stack Messages sub-rail as compact top channel bar so main chat keeps full width */
+@media (max-width: 768px) {
+  .work-panel:not(.closed) {
+    width: calc(100vw - 48px) !important;
+    max-width: calc(100vw - 48px) !important;
+  }
+  .telo-split-view {
+    flex-direction: column !important;
+  }
+  .telo-split-view > .telo-sub-rail {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    flex: 0 0 auto !important;
+    height: auto !important;
+    max-height: 112px;
+    border-right: none !important;
+    border-bottom: 1px solid var(--ds-border-default);
+  }
+  .telo-split-view > .telo-sub-rail .telo-sub-header {
+    padding: 8px 12px 4px;
+  }
+  .telo-split-view > .telo-sub-rail .telo-space-pill,
+  .telo-split-view > .telo-sub-rail .telo-sub-search,
+  .telo-split-view > .telo-sub-rail .sidebar-resizer {
+    display: none;
+  }
+  .telo-split-view > .telo-sub-rail .telo-sub-scroll {
+    display: flex;
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    gap: 6px;
+    padding: 4px 10px 8px;
+  }
+  .telo-split-view > .telo-sub-rail .telo-chan-item {
+    flex: 0 0 auto;
+    max-width: none;
+    padding: 5px 10px;
+  }
+  .telo-split-view > .telo-sub-rail .telo-chan-item p {
+    display: none;
+  }
+  .telo-starter-box {
+    margin-left: 0 !important;
+    padding: 10px !important;
+  }
+  .telo-msg-header {
+    padding: 8px 12px !important;
+  }
+  .telo-msg-main,
+  .telo-msg-column {
+    min-width: 0 !important;
+    flex: 1 1 auto !important;
+  }
+  .app-shell.telo-dual-shell .sidebar:not(.collapsed) {
+    width: 168px !important;
+    min-width: 150px !important;
+    flex-basis: 168px !important;
+  }
+  .telo-onboarding-banner {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    margin: 6px 10px 2px;
+    padding: 7px 10px;
+    font-size: 11.8px;
+  }
 }
