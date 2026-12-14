@@ -1,55 +1,27 @@
 ---
-name: 转成问卷
-description: "Use when 用户有件事需要别人填表确认（需求收集、检查表、报名表），要转成问卷或收集表。"
-tags: [问卷设计, 收集表, 报名表, 检查表, 需求调研]
-disable-model-invocation: true
+name: to-questionnaire
+label: 问卷设计与调研量表生成
+description: 面向教学评价、学情调研、企业岗位需求调研与满意度调查，设计结构严谨、无诱导偏差、便于统计分析的结构化问卷。
 ---
 
-Turn something the user can't answer alone into a **questionnaire**: a Markdown document they hand to one person to fill in async, or fill out together over a meeting. The recipient holds knowledge the user lacks; the questionnaire pulls it out of them.
+# 问卷设计与调研量表生成
 
-**Grill the send, not the subject.** Interview the user only about the _send_, which they can always answer: who it goes to, and what they need back. The questions in the document then target the **gap** between what the recipient knows and what the user needs.
+目标：设计一份受访者愿意 3–5 分钟填完、收回来能直接做交叉统计的高质量问卷，不做啰嗦无效的凑题表。
 
+## 1. 设计前明确 3 个核心锚点
+若用户未说明且无法从上下文判断，再简短确认；信息够就直接出稿并注明默认假设：
+- **调研对象与分发场景**（在校生/毕业生/企业HR/教师；手机微信填答还是课堂扫码）；
+- **核心决策问题**（回收数据后到底要回答哪 2–3 个问题，防止题库发散）；
+- **题量控制**（移动端填答建议 12–20 题、5 分钟内完成）。
 
-1. **Who is it going to?** Ask, in one exchange, the recipient's role, expertise, and relationship to the user. This fixes the questionnaire's tone and how much context it must carry. Done when you know who the recipient is and what they know that the user doesn't.
+## 2. 题目设计专业准则
+- **逻辑分区清晰**：卷首语（目的、匿名承诺、预计耗时）→ 基础画像（仅问后续交叉分析真需要的 2–4 题，放开头或结尾）→ 核心业务题组（按维度分组）→ 1–2 道收口开放题。
+- **杜绝四大外行病**：
+  1. 绝不一题两问（如“课程实用且老师讲得好吗”拆成两题）；
+  2. 选项互斥且穷尽（如区间绝不重叠“1-3年/3-5年”，并合理提供“其他/不适用”）；
+  3. 绝不使用诱导措辞（不问“您是否赞同大幅提升实训课时”）；
+  4. 量表维度统一（全卷统一 5 级李克特量表，清楚标注 1 分与 5 分含义）。
+- **标注跳题与统计口径**：关键分叉题明确写清跳题逻辑（如“选 A 跳至第 8 题”），并附简短《指标—题项对应表》方便回收后直接统计。
 
-2. **What do you need back?** Ask, in one exchange, the specific decisions or facts the user can't resolve alone and needs from this person. Done when you have a concrete list of what the user must walk away able to do or decide.
-
-3. **Write the questionnaire.** Draft questions aimed at the gap from steps 1–2, following the Document structure below. Write it to `to-questionnaire-<slug>.md` in the current directory (slug from the topic) and report the path. Done when the file exists and every item the user named in step 2 is covered by a question.
-
-## Document structure
-
-Frame the document as a **discovery questionnaire**: the user lacks context, the recipient holds it. Order questions most-important-first, since async means you may only get one pass, and group them under `##` headings by theme once there are more than a handful. Write it using the template below.
-
-<questionnaire-template>
-
-# <Questionnaire title>
-
-**Purpose:** why this questionnaire exists and the decision riding on it.
-
-**From:** <the user>, **To:** <the recipient>, **How your answers will be used:** <where they go>
-
-## Context
-
-One paragraph orienting a recipient who wasn't in the user's head. Enough to answer well, not a page.
-
-## How to answer
-
-Deadline and rough effort. Partial answers and "I don't know" are useful: flag anything you're unsure of rather than skipping it.
-
-## <Theme heading>
-
-One `##` section per theme. Under each, its questions, most-important-first. Every question is one idea, never compound, with an answer stub directly beneath, and a one-line _why this matters_ only where the question could be misread or invite a throwaway answer.
-
-<question-example>
-### What load is the system expected to handle at launch?
-
-_Why this matters: it decides whether we provision for burst traffic now or defer it._
-
->
-</question-example>
-
-## Anything else?
-
-A closing catch-all: anything we didn't ask that we should know?
-
-</questionnaire-template>
+## 3. 交付形态
+- 默认输出可直接导入问卷星/腾讯问卷的清晰文本版与结构化 Word 版（`export_office_document(format="docx")`），必要时附一份统计字段编码表。

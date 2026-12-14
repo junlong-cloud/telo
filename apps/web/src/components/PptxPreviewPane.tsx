@@ -46,6 +46,10 @@ const LAYOUT_LABELS: Record<PptxSlideLayout, string> = {
   bullets: '要点',
   two_column: '双栏',
   table: '表格',
+  kpi: '指标卡',
+  chart: '图表',
+  timeline: '时间线',
+  matrix: '矩阵',
   summary: '总结'
 };
 
@@ -253,6 +257,193 @@ const SlideCanvas: React.FC<SlideCanvasProps> = ({
                       </div>
                     </div>
                   ))}
+                </div>
+              ) : slide.layout === 'kpi' && slide.kpis && slide.kpis.length > 0 ? (
+                <div className="pptx-s-kpi-wrap">
+                  <div
+                    className="pptx-s-kpi-grid"
+                    style={{ gridTemplateColumns: `repeat(${Math.min(4, slide.kpis.length)}, minmax(0, 1fr))` }}
+                  >
+                    {slide.kpis.slice(0, 4).map((kpi, ki) => {
+                      const barColor = ki % 2 === 0 ? primary : accent;
+                      return (
+                        <div
+                          key={ki}
+                          className="pptx-s-kpi-card"
+                          style={{ backgroundColor: surface, borderColor: border, borderTopColor: barColor }}
+                        >
+                          <div className="pptx-s-kpi-label" style={{ color: muted }}>
+                            {kpi.label}
+                          </div>
+                          <div className="pptx-s-kpi-value" style={{ color: barColor }}>
+                            {kpi.value}
+                          </div>
+                          {kpi.delta && (
+                            <div className="pptx-s-kpi-delta" style={{ color: accent }}>
+                              {kpi.delta}
+                            </div>
+                          )}
+                          {kpi.note && (
+                            <div className="pptx-s-kpi-note" style={{ color: text }}>
+                              {kpi.note}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {bullets.length > 0 && (
+                    <div
+                      className="pptx-s-kpi-takeaway"
+                      style={{ backgroundColor: surface, borderColor: border, borderLeftColor: accent, color: text }}
+                    >
+                      {bullets.slice(0, 2).map((b, bi) => (
+                        <div key={bi} className="pptx-s-bullet-row">
+                          <span className="pptx-s-dot" style={{ backgroundColor: accent }} />
+                          <span>{b}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : slide.layout === 'chart' && slide.chart && slide.chart.items.length > 0 ? (
+                (() => {
+                  const items = slide.chart.items.slice(0, 8);
+                  const unit = slide.chart.unit || '';
+                  const maxVal = Math.max(1, ...items.map((it) => Math.abs(Number(it.value) || 0)));
+                  const isVert = slide.chart.kind === 'bar' && items.length <= 6;
+                  return (
+                    <div
+                      className={`pptx-s-chart-card ${isVert ? 'is-vertical' : 'is-horizontal'}`}
+                      style={{ backgroundColor: surface, borderColor: border }}
+                    >
+                      {isVert ? (
+                        <div className="pptx-s-vchart" style={{ borderBottomColor: border }}>
+                          {items.map((it, ci) => {
+                            const pct = Math.max(6, Math.min(100, (Math.abs(Number(it.value) || 0) / maxVal) * 100));
+                            const fill = it.highlight || ci === 0 ? accent : primary;
+                            return (
+                              <div key={ci} className="pptx-s-vchart-col">
+                                <div className="pptx-s-vchart-val" style={{ color: fill }}>
+                                  {it.value}
+                                  {unit}
+                                </div>
+                                <div className="pptx-s-vchart-bar-wrap">
+                                  <div
+                                    className="pptx-s-vchart-bar"
+                                    style={{ height: `${pct}%`, backgroundColor: fill }}
+                                  />
+                                </div>
+                                <div className="pptx-s-vchart-label" style={{ color: text }}>
+                                  {it.label}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div className="pptx-s-hchart">
+                          {items.map((it, ci) => {
+                            const pct = Math.max(5, Math.min(100, (Math.abs(Number(it.value) || 0) / maxVal) * 100));
+                            const fill = it.highlight || ci === 0 ? accent : primary;
+                            return (
+                              <div key={ci} className="pptx-s-hchart-row">
+                                <div className="pptx-s-hchart-label" style={{ color: text }}>
+                                  {it.label}
+                                </div>
+                                <div
+                                  className="pptx-s-hchart-track"
+                                  style={{ backgroundColor: bg, borderColor: border }}
+                                >
+                                  <div
+                                    className="pptx-s-hchart-fill"
+                                    style={{ width: `${pct}%`, backgroundColor: fill }}
+                                  />
+                                </div>
+                                <div className="pptx-s-hchart-val" style={{ color: fill }}>
+                                  {it.value}
+                                  {unit}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()
+              ) : slide.layout === 'timeline' && slide.timeline && slide.timeline.length > 0 ? (
+                (() => {
+                  const steps = slide.timeline.slice(0, 5);
+                  const railInsetPct = steps.length > 1 ? 50 / steps.length : 50;
+                  return (
+                    <div className="pptx-s-timeline">
+                      {steps.length > 1 && (
+                        <div
+                          className="pptx-s-timeline-line"
+                          style={{
+                            backgroundColor: border,
+                            left: `${railInsetPct}%`,
+                            right: `${railInsetPct}%`
+                          }}
+                        />
+                      )}
+                      <div
+                        className="pptx-s-timeline-grid"
+                        style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))` }}
+                      >
+                        {steps.map((st, ti) => {
+                          const badgeBg = ti % 2 === 0 ? primary : accent;
+                          return (
+                            <div key={ti} className="pptx-s-timeline-col">
+                              <div className="pptx-s-timeline-badge" style={{ backgroundColor: badgeBg }}>
+                                {st.step || `0${ti + 1}`}
+                              </div>
+                              <div
+                                className="pptx-s-timeline-card"
+                                style={{ backgroundColor: surface, borderColor: border }}
+                              >
+                                <div className="pptx-s-timeline-title" style={{ color: primary }}>
+                                  {st.title}
+                                </div>
+                                {st.detail && (
+                                  <div className="pptx-s-timeline-detail" style={{ color: text }}>
+                                    {st.detail}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()
+              ) : slide.layout === 'matrix' && slide.matrix && slide.matrix.length > 0 ? (
+                <div className="pptx-s-matrix-grid">
+                  {slide.matrix.slice(0, 4).map((card, mi) => {
+                    const headBg = mi % 2 === 0 ? primary : accent;
+                    return (
+                      <div
+                        key={mi}
+                        className="pptx-s-matrix-card"
+                        style={{ backgroundColor: surface, borderColor: border }}
+                      >
+                        <div className="pptx-s-matrix-head" style={{ backgroundColor: headBg }}>
+                          <span>{card.heading}</span>
+                          {card.badge && <span className="pptx-s-matrix-badge">{card.badge}</span>}
+                        </div>
+                        <div className="pptx-s-matrix-body" style={{ color: text }}>
+                          {(card.bullets || []).slice(0, 5).map((b, bi) => (
+                            <div key={bi} className="pptx-s-bullet-row">
+                              <span className="pptx-s-dot" style={{ backgroundColor: headBg }} />
+                              <span>{b}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               ) : slide.layout === 'table' && slide.table ? (
                 <div className="pptx-s-table-wrap">

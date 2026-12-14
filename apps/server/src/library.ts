@@ -27,6 +27,7 @@ import type { AppDatabase } from './db.js';
 import type { AuthedRequest } from './auth.js';
 import { maskApiKey, newId } from './crypto.js';
 import { getUserSettings } from './settings.js';
+import { scoreTextByMemoryTokens, tokenizeMemoryQuery } from './memories.js';
 import { resolveProjectFileAbsPath } from './files.js';
 import { autoEmbedOfficialGuideIfNeeded } from './kb.js';
 import type { PiRuntimeManager } from './pi-runtime.js';
@@ -346,27 +347,81 @@ export function loadRecentWikiMemorySummaryBlock(
   userId: string,
   memoryEnabled: boolean,
   limit = 8,
-  activeBotId?: string | null
+  activeBotId?: string | null,
+  queryContext?: string
 ): string {
   if (!memoryEnabled) return '';
-  const globalRows = appDb.db
+  const cap = Math.max(1, Math.min(20, limit));
+  const candidateRows = appDb.db
     .prepare(
-      `SELECT id, title, summary, content, tags_json, bot_id, bot_name, updated_at
+      `SELECT id, title, summary, content, tags_json, linked_ids_json, bot_id, bot_name, updated_at
        FROM wiki_pages
        WHERE tenant_id = ? AND user_id = ? AND (bot_id IS NULL OR bot_id = '')
        ORDER BY updated_at DESC
-       LIMIT ?`
+       LIMIT 80`
     )
-    .all(tenantId, userId, Math.max(1, Math.min(20, limit))) as unknown as Array<{
+    .all(tenantId, userId) as unknown as Array<{
     id: string;
     title: string;
     summary: string;
     content: string;
     tags_json: string;
+    linked_ids_json?: string;
     bot_id?: string | null;
     bot_name?: string;
     updated_at: string;
   }>;
+
+  // v0.14.0: Topic-relevance ranked recall with 1-hop linked-memory expansion (falls back cleanly to recency)
+  const tokens = queryContext ? tokenizeMemoryQuery(queryContext) : [];
+  let globalRows = candidateRows.slice(0, cap);
+  if (tokens.length > 0 && candidateRows.length > 1) {
+    const scored = candidateRows.map((r, idx) => {
+      const tags = parseStrArr(r.tags_json).join(' ');
+      const titleScore = scoreTextByMemoryTokens(r.title, tokens) * 3.5;
+      const tagScore = scoreTextByMemoryTokens(tags, tokens) * 2.5;
+      const summaryScore = scoreTextByMemoryTokens(r.summary || '', tokens) * 2.0;
+      const bodyScore = scoreTextByMemoryTokens(r.content.slice(0, 1200), tokens) * 1.0;
+      const rel = titleScore + tagScore + summaryScore + bodyScore;
+      const recency = Math.max(0, 0.8 - idx * 0.01);
+      return { row: r, rel, score: rel + recency };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    const picked: typeof candidateRows = [];
+    const pickedIds = new Set<string>();
+    const rowById = new Map(candidateRows.map((r) => [r.id, r]));
+
+    // Pick top relevant hits first, then auto-pull 1-hop linked memories for high-relevance matches
+    const topRelevant = scored.filter((s) => s.rel > 0).slice(0, cap);
+    for (const s of topRelevant) {
+      if (picked.length >= cap) break;
+      if (!pickedIds.has(s.row.id)) {
+        picked.push(s.row);
+        pickedIds.add(s.row.id);
+      }
+      if (s.rel >= 3.0) {
+        const linked = parseStrArr(s.row.linked_ids_json || '[]');
+        for (const lid of linked) {
+          if (picked.length >= cap) break;
+          const neighbor = rowById.get(lid);
+          if (neighbor && !pickedIds.has(neighbor.id)) {
+            picked.push(neighbor);
+            pickedIds.add(neighbor.id);
+          }
+        }
+      }
+    }
+    // Fill remaining slots (up to min(cap, 4) when there were relevant hits, or full cap on generic greetings)
+    const fillTarget = topRelevant.length > 0 ? Math.min(cap, Math.max(picked.length, 4)) : cap;
+    for (const s of scored) {
+      if (picked.length >= fillTarget) break;
+      if (!pickedIds.has(s.row.id)) {
+        picked.push(s.row);
+        pickedIds.add(s.row.id);
+      }
+    }
+    globalRows = picked;
+  }
 
   const botRows = activeBotId
     ? (appDb.db
@@ -394,7 +449,7 @@ export function loadRecentWikiMemorySummaryBlock(
   const sections: string[] = [];
   if (globalRows.length > 0) {
     const lines = [
-      '## 用户个人长期记忆页摘要（全助手共享，可直接参考；如需完整内容与原话溯源可调用 search_personal_memory）'
+      '## 用户个人长期记忆页摘要（按当前话题相关性优先召回；如需完整内容可调用 search_personal_memory，用户要求忘掉或删除时调用 delete_personal_memory）'
     ];
     for (const r of globalRows) {
       const tags = parseStrArr(r.tags_json).slice(0, 4);
@@ -557,8 +612,11 @@ export async function autoExtractWikiAfterTurn(params: {
     return null;
   }
 
-  // Skip capability queries, onboarding & how-to meta-questions
-  if (isNonMemoryMetaPrompt(cleanUser)) {
+  // Skip capability queries, onboarding, tests, roleplay & one-off demos
+  if (
+    isNonMemoryMetaPrompt(cleanUser) ||
+    /\[测试\]|【测试】|测试一下|测试用|单元测试|压测|演练|假装你是|假设你是|角色扮演|扮演成|演示数据/i.test(cleanUser)
+  ) {
     return null;
   }
 

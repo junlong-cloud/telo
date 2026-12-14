@@ -295,37 +295,25 @@ interface SkillMetaOverride {
 }
 
 const SKILL_OVERRIDES: Record<string, SkillMetaOverride> = {
-  docx: { label: 'Word 规范精排', desc: '生成与审校带规范目录、页码、表格与红头版式的 .docx 文档。', version: 'v1.4' },
-  pptx: { label: 'PPT 演示文稿生成', desc: '将逐页文案与教学结构转化为可编辑演示文稿并核验版面溢出。', version: 'v1.3' },
-  xlsx: { label: 'Excel 公式重算与制表', desc: '写入标准统计公式、多表汇总与图表，杜绝人工合计偏差。', version: 'v1.2' },
-  pdf: { label: 'PDF 解析与红头文件处理', desc: '解析扫描版 PDF 条款、拆分合并、提取表格与批量归档。', version: 'v1.2' },
-  'humanizer-chinese': { label: '中文去 AI 味润色', desc: '识别并改写宏大开场、路标套话与模板化排比，让材料更自然平实。', version: 'v1.1' },
-  'to-questionnaire': { label: '问卷设计与调研生成', desc: '按教学评价、学情调研或企业需求快速生成结构化问卷。', version: 'v1.0' },
-  'grill-me': { label: '方案压力追问评审', desc: '以挑剔评审视角反向追问申报书与建设方案漏洞，提前暴露风险。', version: 'v1.0' },
-  'verification-before-completion': { label: '交付前证据核验', desc: '交付前强制校验学时总计、文号一致与缺项标注。', version: 'v1.1' },
-  brainstorming: { label: '结构化头脑风暴', desc: '动手前通过聚焦追问收敛目标、约束与备选方案。', version: 'v1.0' },
-  'doc-coauthoring': { label: '长文档协同起草', desc: '按背景收集、结构打磨与读者校验三阶段共同起草方案与制度文档。', version: 'v1.0' },
-  'internal-comms': { label: '院系内部简报与通报', desc: '按标准格式起草周报、进展通报、活动通知与领导汇报摘要。', version: 'v1.0' },
-  'discernment-nudge': { label: '关键事实复核提醒', desc: '在重要方案或分析末尾附带 2–3 个复核问题，提醒核实关键前提。', version: 'v1.0' },
-  teach: { label: '概念拆解与启发讲解', desc: '面向师生循序渐进拆解复杂概念、设计案例与随堂小测。', version: 'v1.0' },
-  'canvas-design': { label: '海报与视觉版式设计', desc: '为校园活动海报、学术展板与宣传图提供统一视觉设计规范。', version: 'v1.0' },
-  'theme-factory': { label: '文档与演示主题配色', desc: '为演示文稿、报告与教学页面快速套用协调的字体与主题色板。', version: 'v1.0' },
-  'frontend-design': { label: '教学展示页面设计', desc: '构建简洁克制的课程主页、互动演示页与教学看板界面。', version: 'v1.0' },
-  'web-artifacts-builder': { label: '交互式网页微件构建', desc: '将教学演示、表单或计算小工具打包为可交互前端页面。', version: 'v1.0' },
-  'webapp-testing': { label: '页面交互自动化核验', desc: '对生成的教学演示页或工具页面做端到端交互与排版检查。', version: 'v1.0' },
-  'writing-plans': { label: '分阶段实施规划', desc: '将复杂课程建设、科研或项目任务拆解为带里程碑的清晰计划。', version: 'v1.0' },
-  'systematic-debugging': { label: '问题根因系统排查', desc: '面对实验代码、数据脚本或流程异常时按证据定位根因。', version: 'v1.0' },
-  'skill-creator': { label: '校本技能规范编写', desc: '将院系高频经验沉淀为标准化、可复用的校本技能指令包。', version: 'v1.0' },
+  docx: { label: 'Word 规范精排与母版交付', desc: '生成与套版交付带封面、目录、页眉页码、固定列宽真表格与红头母版的 .docx 正式文档。', version: 'v2.0' },
+  pptx: { label: 'PPT 演示文稿设计与视觉排版', desc: '使用指标卡、原生图表、时间轴与对比矩阵制作 16:9 演示文稿并执行防溢出核验。', version: 'v2.0' },
+  xlsx: { label: 'Excel 公式重算与多表制表', desc: '基于 exceljs/xlsx 生成多 Sheet、真公式、规范格式与异常高亮工作簿，严禁心算写死合计。', version: 'v2.0' },
+  pdf: { label: 'PDF 解析、抽取与长文档核对', desc: '完整分段读取 PDF 附件与知识库文档，精准抽取条款表格并识别扫描件/编码异常。', version: 'v2.0' },
+  'humanizer-chinese': { label: '中文去 AI 味润色', desc: '识别并去除宏大开场、黑话成簇与模板排比，在事实零丢失下让文字自然像真人写的。', version: 'v2.0' },
+  'to-questionnaire': { label: '问卷设计与调研量表生成', desc: '面向教学评价、学情与企业岗位调研，设计无诱导偏差、易统计分析的结构化问卷。', version: 'v2.0' },
+  'grill-me': { label: '方案压力追问与漏洞挑刺', desc: '以挑剔评委或甲方视角压力测试方案与申报书，直击隐藏假设、数字矛盾与落地风险。', version: 'v2.0' },
+  'verification-before-completion': { label: '交付前证据核验', desc: '交付前强制基于真实工具输出、脚本校验与文件回读核验结果，严禁凭猜测宣称通过。', version: 'v2.0' },
+  'frontend-design': { label: '交互网页与数据看板设计', desc: '构建审美克制、开箱可交互的单文件 HTML 专题页、教学演示页与数据看板。', version: 'v2.0' },
   'pm-write-spec': { label: '写需求文档（PRD）', desc: '把模糊想法拆成问题、目标、不做项、分优先级需求与可核验验收标准的开工文档。', version: 'v1.0' },
   'code-engineering': { label: '代码开发与脚本自测', desc: '先读代码现场再最小精准改动，写完实跑构建、脚本或测试拿到通过证据才交付。', version: 'v1.0' },
-  'pc-and-incident-fix': { label: '电脑与系统故障排查', desc: '先只读查进程/端口/网络/磁盘/日志拿证据定位根因，经确认最小修复并复验恢复。', version: 'v1.0' },
+  'pc-and-incident-fix': { label: '电脑与系统故障排查', desc: '先只读查进程/端口/网络/磁盘/日志拿证据定位根因，经确认最小修复并复验恢复。', version: 'v1.1' },
   'review-code': { label: '审代码改动', desc: '按逻辑边界、安全、性能与兼容审查代码或 diff，开头一句话给出能否合并结论。', version: 'v1.0' },
   'review-security': { label: '代码与配置安全检查', desc: '排查密钥泄露、依赖漏洞、注入越权、危险配置与日志脱敏，按风险分级给改法。', version: 'v1.0' },
   'review-acceptance': { label: '交付与上线前验收', desc: '照需求逐条实测页面/接口/脚本与异常态，过完清单给出能否交付的明确结论。', version: 'v1.0' },
   'bid-rfp-breakdown': { label: '拆招标文件与评分清单', desc: '提炼资格门槛、★/▲实质性条款、评分权重表、时间轴与偏离表骨架，兼顾商业与高校采购项目。', version: 'v1.0' },
   'bid-proposal-drafting': { label: '标书技术与商务方案撰写', desc: '按评分细则逐项对位起草投标方案与评分索引表，缺证照业绩标【待补充】，导出原生 Word 表格。', version: 'v1.0' },
   'bid-disqualification-audit': { label: '标书废标红线终检', desc: '递交前排查资格证明、实质性响应、报价大小写与最高限价脚本验算、签章与串名错漏。', version: 'v1.0' },
-  'contract-risk-review': { label: '合同审查与风险标注', desc: '站在我方立场按高/中/低风险审查商业合同与高校科研/校企协议，给出可直接替换的修订条款。', version: 'v1.0' },
+  'contract-risk-review': { label: '合同审查与风险标注', desc: '站在我方立场按高/中/低风险审查商业合同与高校科研/校企协议，给出可直接替换的修订条款。', version: 'v1.1' },
   'finance-bookkeeping-reconcile': { label: '记账建账与流水发票对账', desc: '双口径收支记账、银行流水与发票交叉对账及科研经费预算核对，脚本实算零心算并出公式 Excel。', version: 'v1.0' },
   'finance-tax-budget-reminder': { label: '报税与经费节点定时提醒', desc: '梳理企业报税征期或高校经费序时与年底关账节点，联动 Telo 定时任务自动提醒。', version: 'v1.0' },
   'course-syllabus-handout': { label: '课程大纲与讲义成套编写', desc: '编写规范课程教学大纲（含学时与考核权重核算）及可直接授课的逐讲教学讲义。', version: 'v1.0' },
@@ -338,22 +326,10 @@ const UNIVERSAL_SKILL_DOMAINS: Record<string, string> = {
   xlsx: '表格与数据',
   pdf: '文档与排版',
   'humanizer-chinese': '文稿润色',
-  'doc-coauthoring': '文档与排版',
-  'internal-comms': '办公协同',
   'grill-me': '审校与把关',
   'verification-before-completion': '审校与把关',
-  'discernment-nudge': '审校与把关',
-  brainstorming: '规划与思考',
-  'writing-plans': '规划与思考',
-  teach: '教学与辅导',
   'to-questionnaire': '调研与分析',
-  'canvas-design': '演示与视觉',
-  'theme-factory': '演示与视觉',
   'frontend-design': '网页与交互',
-  'web-artifacts-builder': '网页与交互',
-  'webapp-testing': '网页与交互',
-  'systematic-debugging': '效率与排错',
-  'skill-creator': '能力沉淀',
   'pm-write-spec': '产品与研发',
   'code-engineering': '产品与研发',
   'pc-and-incident-fix': '效率与排错',
@@ -636,6 +612,33 @@ export function listSkillsForUser(appDb: AppDatabase, tenantId: string, userId: 
   return results;
 }
 
+function resolveSkillAssetDir(repoRoot: string, skill: SkillDTO): string | null {
+  const domMeta = DOMAIN_ROLE_SKILLS.find(d => d.id === skill.id || d.slug === skill.slug);
+  if (domMeta) {
+    return path.join(repoRoot, 'assets', 'roles', domMeta.roleAssetSlug);
+  }
+  if (skill.kind === 'skill') {
+    return path.join(repoRoot, 'assets', 'skills', skill.slug);
+  }
+  return null;
+}
+
+function listSkillReferencesInDir(assetDir: string | null): string[] {
+  if (!assetDir) return [];
+  const refsDir = path.join(assetDir, 'references');
+  if (!fs.existsSync(refsDir)) return [];
+  const refs: string[] = [];
+  const walk = (dir: string, prefix = '') => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(path.join(dir, entry.name), rel);
+      else refs.push(rel);
+    }
+  };
+  walk(refsDir);
+  return refs.sort((a, b) => a.localeCompare(b));
+}
+
 export function getSkillDetailForUser(
   appDb: AppDatabase,
   tenantId: string,
@@ -643,18 +646,16 @@ export function getSkillDetailForUser(
   skillId: string
 ): SkillDetailResponse | null {
   const all = listSkillsForUser(appDb, tenantId, userId);
-  const skill = all.find(s => s.id === skillId || s.slug === skillId);
+  const needle = String(skillId || '').trim().toLowerCase();
+  const skill = all.find(
+    s => s.id.toLowerCase() === needle || s.slug.toLowerCase() === needle || s.name.toLowerCase() === needle
+  );
   if (!skill) return null;
 
+  const assetDir = resolveSkillAssetDir(appDb.repoRoot, skill);
   let skillMd = '';
-  const domMeta = DOMAIN_ROLE_SKILLS.find(d => d.id === skill.id || d.slug === skill.slug);
-  if (domMeta) {
-    const roleMdPath = path.join(appDb.repoRoot, 'assets', 'roles', domMeta.roleAssetSlug, 'SKILL.md');
-    if (fs.existsSync(roleMdPath)) {
-      skillMd = fs.readFileSync(roleMdPath, 'utf8');
-    }
-  } else if (skill.kind === 'skill') {
-    const mdPath = path.join(appDb.repoRoot, 'assets', 'skills', skill.slug, 'SKILL.md');
+  if (assetDir) {
+    const mdPath = path.join(assetDir, 'SKILL.md');
     if (fs.existsSync(mdPath)) {
       skillMd = fs.readFileSync(mdPath, 'utf8');
     }
@@ -662,7 +663,57 @@ export function getSkillDetailForUser(
     skillMd = `# ${skill.label} (${skill.name})\n\n类型：${skill.tag} · 版本：${skill.version}\n\n${skill.desc}`;
   }
 
-  return { skill, skillMd };
+  const references = listSkillReferencesInDir(assetDir);
+  return { skill, skillMd, references };
+}
+
+export function readSkillReferenceForUser(
+  appDb: AppDatabase,
+  tenantId: string,
+  userId: string,
+  skillId: string,
+  refPath: string
+): { ok: true; skill: SkillDTO; refPath: string; content: string } | { ok: false; error: string; availableReferences?: string[] } {
+  const detail = getSkillDetailForUser(appDb, tenantId, userId, skillId);
+  if (!detail) {
+    return { ok: false, error: `未找到技能：${skillId}` };
+  }
+  const available = detail.references || [];
+  const rawRel = String(refPath || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^references\//i, '')
+    .replace(/^\/+/, '');
+  if (!rawRel) {
+    return {
+      ok: false,
+      error: available.length > 0
+        ? `请指定参考资料文件名，可用文件：${available.join('、')}`
+        : `技能「${detail.skill.label}」未包含 references 参考资料。`,
+      availableReferences: available
+    };
+  }
+  if (rawRel.includes('..') || path.isAbsolute(rawRel) || /^[a-zA-Z]:/.test(rawRel)) {
+    return { ok: false, error: '安全拦截：参考资料路径不得越出当前技能 references 目录。', availableReferences: available };
+  }
+
+  const assetDir = resolveSkillAssetDir(appDb.repoRoot, detail.skill);
+  if (!assetDir) {
+    return { ok: false, error: `技能「${detail.skill.label}」无本地参考资料目录。`, availableReferences: available };
+  }
+  const refsRoot = path.resolve(assetDir, 'references');
+  const resolved = path.resolve(refsRoot, rawRel);
+  if (!resolved.startsWith(refsRoot + path.sep) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+    return {
+      ok: false,
+      error: available.length > 0
+        ? `未找到参考资料「${rawRel}」，可用文件：${available.join('、')}`
+        : `未找到参考资料「${rawRel}」。`,
+      availableReferences: available
+    };
+  }
+  const content = fs.readFileSync(resolved, 'utf8');
+  return { ok: true, skill: detail.skill, refPath: rawRel, content };
 }
 
 export function runRoleValidatorScript(

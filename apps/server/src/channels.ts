@@ -1018,7 +1018,7 @@ export function createChannelsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
           user,
           sessionId: runKey,
           projectId: effectiveProjectId,
-          selectedExpertId: targetBot.roleAssetSlug ? targetBot.slug : null,
+          selectedExpertId: null,
           selectedKbIds: Array.from(new Set([...channelKbIds, ...targetBot.kbIds])),
           mode: settings.defaultMode || 'agent',
           permission: effectivePermission,

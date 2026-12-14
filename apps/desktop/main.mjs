@@ -18,7 +18,7 @@ import { createDesktopUpdater } from './updater.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const APP_VERSION = '0.13.0';
+const APP_VERSION = '0.15.0';
 const SMOKE_TEST = process.argv.includes('--smoke-test');
 const smokeReportArg = process.argv.find((a) => a.startsWith('--smoke-report='));
 const SMOKE_REPORT_PATH = smokeReportArg ? smokeReportArg.slice('--smoke-report='.length) : '';
@@ -36,18 +36,46 @@ function findFreePort(startPort = 3180) {
   });
 }
 
+const THEME_BG = {
+  light: '#f8f6f2',
+  dark: '#181613'
+};
+
+function resolveInitialTheme(desktopCfg, nativeTheme) {
+  if (desktopCfg && desktopCfg.resolvedTheme === 'dark') return 'dark';
+  if (desktopCfg && desktopCfg.resolvedTheme === 'light') return 'light';
+  if (desktopCfg && desktopCfg.themeMode === 'dark') return 'dark';
+  if (desktopCfg && desktopCfg.themeMode === 'system' && nativeTheme?.shouldUseDarkColors) {
+    return 'dark';
+  }
+  return 'light';
+}
+
+function buildSplashDataUrl(theme) {
+  const isDark = theme === 'dark';
+  const bg = isDark ? '#181613' : '#f8f6f2';
+  const fg = isDark ? '#f5f2eb' : '#1c1917';
+  const muted = isDark ? '#a8a29e' : '#78716c';
+  const accent = isDark ? '#d97706' : '#c26d1f';
+  const track = isDark ? 'rgba(245,242,235,0.12)' : 'rgba(28,25,23,0.1)';
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><style>html,body{margin:0;height:100%;background:${bg};color:${fg};font-family:"Microsoft YaHei UI",system-ui,sans-serif;display:flex;align-items:center;justify-content:center;user-select:none;overflow:hidden}.box{display:flex;flex-direction:column;align-items:center;gap:14px}.ring{width:28px;height:28px;border-radius:999px;border:2.5px solid ${track};border-top-color:${accent};animation:s .75s linear infinite}@keyframes s{to{transform:rotate(360deg)}}.t{font-size:16px;font-weight:700;letter-spacing:.02em}.s{font-size:12px;color:${muted}}</style></head><body><div class="box"><div class="ring"></div><div class="t">Telo</div><div class="s">正在唤醒本地工作台…</div></div></body></html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
 async function waitForServerHealth(url, timeoutMs = 25000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const r = await fetch(`${url}/api/health`);
+      const r = await fetch(`${url}/api/health`, {
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(1200) : undefined
+      });
       if (r.ok) {
         return await r.json();
       }
     } catch {
       // Wait for embedded server boot
     }
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 50));
   }
   return null;
 }
@@ -84,8 +112,9 @@ function validateRemoteUrl(raw) {
 }
 
 async function boot() {
+  const bootStartMs = Date.now();
   const electron = await import('electron');
-  const { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, shell } = electron;
+  const { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, nativeTheme, shell } = electron;
 
   app.setName('Telo');
   if (process.platform === 'win32') {
@@ -147,8 +176,11 @@ async function boot() {
     ? ''
     : envRemote || String(desktopCfg.remoteServerUrl || '').trim();
 
+  const initialTheme = resolveInitialTheme(desktopCfg, nativeTheme);
   let targetUrl = configuredRemote;
   let healthPayload = null;
+  let serverHealthPromise = null;
+  let serverReadyMs = 0;
 
   function stopEmbeddedServer() {
     if (serverProc && !serverProc.killed) {
@@ -243,22 +275,11 @@ async function boot() {
       if (serverBootErrors.length < 20) serverBootErrors.push(text.trim());
     });
 
-    healthPayload = await waitForServerHealth(targetUrl, 25000);
-    if (!healthPayload) {
-      stopEmbeddedServer();
-      const errDetail = serverBootErrors.filter(Boolean).join('\n').slice(0, 600);
-      const msg = `Telo 内置服务端未能在 25 秒内就绪。\n${errDetail}`;
-      if (SMOKE_TEST) {
-        if (SMOKE_REPORT_PATH) {
-          fs.writeFileSync(SMOKE_REPORT_PATH, JSON.stringify({ ok: false, error: msg }, null, 2), 'utf8');
-        }
-        app.exit(1);
-        return;
-      }
-      dialog.showErrorBox('Telo 启动超时', msg);
-      app.quit();
-      return;
-    }
+    // Kick off health polling immediately so embedded server boots in parallel with window creation
+    serverHealthPromise = waitForServerHealth(targetUrl, 25000).then((res) => {
+      serverReadyMs = Date.now() - bootStartMs;
+      return res;
+    });
   }
 
   // ---- Secure Desktop IPC Handlers ----
@@ -347,6 +368,28 @@ async function boot() {
       return errMsg ? { ok: false, error: errMsg } : { ok: true };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : '打开数据目录失败' };
+    }
+  });
+
+  ipcMain.handle('telo:set-theme', async (_ev, payload) => {
+    try {
+      const resolved = payload?.resolvedTheme === 'dark' ? 'dark' : 'light';
+      const themeMode =
+        payload?.themeMode === 'dark' || payload?.themeMode === 'light' || payload?.themeMode === 'system'
+          ? payload.themeMode
+          : resolved;
+      const nextCfg = {
+        ...readDesktopConfig(configPath),
+        resolvedTheme: resolved,
+        themeMode
+      };
+      writeDesktopConfig(configPath, nextCfg);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setBackgroundColor(THEME_BG[resolved]);
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : '同步主题失败' };
     }
   });
 
@@ -541,7 +584,7 @@ async function boot() {
   ipcMain.handle('telo:download-update', async () => updater.downloadUpdate());
   ipcMain.handle('telo:install-update', async (_ev, options) => updater.installUpdate(options || {}));
 
-  // ---- Create Main BrowserWindow ----
+  // ---- Create Main BrowserWindow (in parallel with embedded server boot; zero dark-mode white flash) ----
   const savedBounds = desktopCfg.windowBounds || {};
   mainWindow = new BrowserWindow({
     width: typeof savedBounds.width === 'number' && savedBounds.width >= 1000 ? savedBounds.width : 1420,
@@ -550,7 +593,7 @@ async function boot() {
     minHeight: 680,
     show: !SMOKE_TEST,
     title: 'Telo — 高校 AI 工作伙伴',
-    backgroundColor: '#f8f6f2',
+    backgroundColor: THEME_BG[initialTheme],
     autoHideMenuBar: true,
     icon: iconPath || undefined,
     webPreferences: {
@@ -560,6 +603,11 @@ async function boot() {
       webviewTag: true
     }
   });
+
+  if (!SMOKE_TEST && serverHealthPromise) {
+    // Show instant theme-matched splash while embedded Node server finishes warming up
+    void mainWindow.loadURL(buildSplashDataUrl(initialTheme)).catch(() => {});
+  }
 
   mainWindow.setMenuBarVisibility(false);
 
@@ -665,7 +713,27 @@ async function boot() {
     if (level >= 3) rendererErrors.push(message);
   });
 
+  if (serverHealthPromise) {
+    healthPayload = await serverHealthPromise;
+    if (!healthPayload) {
+      stopEmbeddedServer();
+      const errDetail = serverBootErrors.filter(Boolean).join('\n').slice(0, 600);
+      const msg = `Telo 内置服务端未能在 25 秒内就绪。\n${errDetail}`;
+      if (SMOKE_TEST) {
+        if (SMOKE_REPORT_PATH) {
+          fs.writeFileSync(SMOKE_REPORT_PATH, JSON.stringify({ ok: false, error: msg }, null, 2), 'utf8');
+        }
+        app.exit(1);
+        return;
+      }
+      dialog.showErrorBox('Telo 启动超时', msg);
+      app.quit();
+      return;
+    }
+  }
+
   await mainWindow.loadURL(targetUrl);
+  const totalBootMs = Date.now() - bootStartMs;
 
   if (!SMOKE_TEST && updater.getUpdateConfig().autoCheckUpdates) {
     setTimeout(() => {
@@ -705,6 +773,11 @@ async function boot() {
         nodeVersion: process.versions.node,
         targetUrl,
         dataDir,
+        initialTheme,
+        bootMetrics: {
+          serverReadyMs,
+          totalBootMs
+        },
         health: healthPayload,
         renderer: check,
         rendererErrors

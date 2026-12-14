@@ -45,6 +45,7 @@ import {
   upsertProjectFileForUser
 } from './files.js';
 import {
+  auditPptxDeckLayout,
   buildPptxBuffer,
   editPptxBuffer,
   formatPptxOutlineText,
@@ -53,8 +54,19 @@ import {
   parsePptxBuffer,
   type PptxEditOperation
 } from './pptx-studio.js';
+import {
+  buildProDocxBuffer,
+  buildProXlsxBuffer,
+  type ProXlsxSheetInput
+} from './office-engine.js';
 import { getUserSettings, resolveProviderForModel, type ResolvedProvider } from './settings.js';
-import { getSkillDetailForUser, listSkillsForUser, loadExpertPromptContext, runRoleValidatorScript } from './catalog.js';
+import {
+  getSkillDetailForUser,
+  listSkillsForUser,
+  loadExpertPromptContext,
+  readSkillReferenceForUser,
+  runRoleValidatorScript
+} from './catalog.js';
 import { getTenantGovernance } from './admin.js';
 import { buildPluginWorkspaceTools, PLUGIN_WRITE_TOOLS } from './plugins.js';
 import { buildConnectorToolsForUser, resolveConfiguredSearchConnector } from './connectors.js';
@@ -69,8 +81,6 @@ import { extractMemoriesFromTurn, loadMemoryPromptBlock } from './memories.js';
 import { loadRecentWikiMemorySummaryBlock } from './library.js';
 import {
   applyHarnessContextTransform,
-  buildDocxBuffer,
-  buildXlsxBuffer,
   createAgentRun,
   finishAgentRun,
   HarnessGuard,
@@ -82,6 +92,11 @@ import { buildTeloChiefTools, ensureBotDmChannel } from './telo-chief-tools.js';
 import type { BrowserEngineManager } from './browser-engine.js';
 import { detectPythonRuntime, runProjectScriptForUser } from './project-sandbox.js';
 import { classifyLocalCommand, executeLocalCommand, isLocalShellEnabled } from './local-shell.js';
+import {
+  buildProjectContextPromptBlock,
+  upsertProjectContextEntries,
+  type ProjectContextSectionKey
+} from './project-context.js';
 import {
   assessDelegationQuality,
   buildCompactSkillsSummary,
@@ -346,6 +361,7 @@ function buildSystemPrompt(opts: {
   bot?: BotDTO | null;
   premisesGateSection?: string;
   botNotesSection?: string;
+  projectContextSection?: string;
   delegateRosterSection?: string;
   expertSection?: string;
   autoSkillsBlock?: string;
@@ -365,8 +381,8 @@ function buildSystemPrompt(opts: {
 
   if (opts.bot) {
     parts.push(
-      `你是 Telo 工作空间成员「${opts.bot.name}」（${opts.bot.shortTitle || '专职助手'}），用简洁自然、直奔主题的中文交付结果；缺少真实数据或依据一律标注【待补充】，绝不编造。`,
-      `## 岗位职责\n${opts.bot.duty}`
+      `你是 Telo 成员「${opts.bot.name}」（${opts.bot.shortTitle || '专职助手'}），像一位靠谱、懂行的资深同事，用简洁自然的中文直接交付结果；缺真实数据时标【待补充】，绝不编造。`,
+      `## 岗位灵魂与职责\n${opts.bot.duty}`
     );
     if (opts.premisesGateSection) {
       parts.push(opts.premisesGateSection);
@@ -374,11 +390,14 @@ function buildSystemPrompt(opts: {
     if (opts.botNotesSection) {
       parts.push(opts.botNotesSection);
     }
+    if (opts.projectContextSection) {
+      parts.push(opts.projectContextSection);
+    }
     if (opts.bot.backgroundNotes.trim()) {
-      parts.push(`## 岗位铁律与禁区\n${opts.bot.backgroundNotes.trim()}`);
+      parts.push(`## 判断品味与底线\n${opts.bot.backgroundNotes.trim()}`);
     }
     if (opts.bot.workflowHint.trim()) {
-      parts.push(`## 执行路径\n${opts.bot.workflowHint.trim()}`);
+      parts.push(`## 建议推进节奏\n${opts.bot.workflowHint.trim()}`);
     }
   } else {
     parts.push(
@@ -398,9 +417,9 @@ function buildSystemPrompt(opts: {
   }
   if (opts.projectId) {
     parts.push(
-      '当前会话已绑定项目工作区，可按需使用文件工具（ls / find / read / grep / write / edit）与 Word/Excel/PPT 成品工具。' +
+      '当前会话已绑定项目工作区，可按需使用文件工具与 Word/Excel/PPT 成品工具；涉及跨助手共享口径、核心数字或基线文件索引时，可调用 `update_project_context` 更新项目口径卡 `project-context.md`。' +
         (opts.hasProjectScript
-          ? '同时已启用静默脚本计算沙箱 `run_project_script`（内置 Node.js 与 `xlsx` 库，无需弹窗审批）：凡涉及表格合计、学分学时核算、跨表对账、大文本清洗或成品自检，**务必优先写短脚本实算**，严禁靠大脑心算。'
+          ? '同时已启用静默脚本沙箱 `run_project_script`（内置 Node.js 与 `exceljs`/`xlsx`/`docx` 库，免弹窗审批）：凡涉及表格合计、公式工作簿、学分学时核算、跨表对账或成品自检，优先写短脚本实算，不靠心算。'
           : '')
     );
   }
@@ -598,6 +617,85 @@ function expandAttachmentMarkersForModel(
   } catch {
     return rest || raw;
   }
+}
+
+function extractTurnChatAttachmentContext(
+  rawUserContent: string,
+  history: MessageDTO[],
+  appDb: AppDatabase,
+  tenantId: string,
+  userId: string
+): string {
+  const re = /^<!--TELO_ATT:([\s\S]*?)-->\r?\n?/;
+  const candidateTexts: string[] = [rawUserContent];
+  for (let i = history.length - 1; i >= 0 && candidateTexts.length < 3; i--) {
+    if (history[i].role === 'user' && /^<!--TELO_ATT:/.test(history[i].content || '')) {
+      candidateTexts.push(history[i].content);
+    }
+  }
+  const seenIds = new Set<string>();
+  const blocks: string[] = [];
+  let totalChars = 0;
+
+  for (const text of candidateTexts) {
+    const match = re.exec(text || '');
+    if (!match) continue;
+    try {
+      const items = JSON.parse(match[1] || '[]') as Array<{
+        name?: string;
+        isImage?: boolean;
+        attachmentId?: string;
+        inlineText?: string;
+      }>;
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        if (item.attachmentId && !seenIds.has(item.attachmentId)) {
+          seenIds.add(item.attachmentId);
+          const row = appDb.db
+            .prepare(
+              'SELECT id, name, ext, mime_type, size_bytes, extracted_text FROM chat_attachments WHERE id = ? AND tenant_id = ? AND user_id = ?'
+            )
+            .get(item.attachmentId, tenantId, userId) as
+            | {
+                id: string;
+                name: string;
+                ext: string;
+                mime_type: string;
+                size_bytes: number;
+                extracted_text: string;
+              }
+            | undefined;
+          if (!row) continue;
+          const remaining = Math.max(0, 9000 - totalChars);
+          if (item.isImage || String(row.mime_type || '').startsWith('image/')) {
+            blocks.push(`- 图片附件「${row.name}」（attachmentId=${row.id}，${Math.max(1, Math.round(row.size_bytes / 1024))} KB）`);
+          } else if (row.extracted_text && row.extracted_text.trim()) {
+            const perCap = Math.min(4500, remaining);
+            const excerpt = perCap > 200 ? row.extracted_text.slice(0, perCap) : '';
+            const moreNote =
+              row.extracted_text.length > excerpt.length
+                ? `\n…（已透传前 ${excerpt.length} 字，全文共 ${row.extracted_text.length} 字，请调用 \`read_chat_attachment(attachmentId="${row.id}", offset=${excerpt.length})\` 续读）`
+                : '';
+            const block = `### 附件：${row.name}（attachmentId=${row.id}）\n${excerpt}${moreNote}`;
+            blocks.push(block);
+            totalChars += block.length;
+          } else {
+            blocks.push(`- 附件「${row.name}」（attachmentId=${row.id}，${row.ext} 格式，未提取到纯文本正文）`);
+          }
+        } else if (item.inlineText && item.name && !seenIds.has(`inline:${item.name}`)) {
+          seenIds.add(`inline:${item.name}`);
+          const excerpt = String(item.inlineText).slice(0, 2000);
+          blocks.push(`### 附件：${item.name}\n${excerpt}`);
+          totalChars += excerpt.length;
+        }
+      }
+    } catch {
+      // ignore malformed attachment JSON
+    }
+  }
+
+  if (blocks.length === 0) return '';
+  return `## 用户本轮上传的对话附件（系统已自动透传，长文档可直接调用 read_chat_attachment 读取全文）\n\n${blocks.join('\n\n')}`;
 }
 
 function historyToPiMessages(
@@ -1755,6 +1853,7 @@ export class PiRuntimeManager {
     rootSourceType: AgentRunDTO['sourceType'];
     delegateTraces: DelegateTraceItemDTO[];
     attachments: ChannelAttachmentDTO[];
+    turnAttachmentContext?: string;
     guard: HarnessGuard;
     getAssistantTextLength?: () => number;
     parentGetAssistantTextLength?: () => number;
@@ -1782,6 +1881,7 @@ export class PiRuntimeManager {
       rootSourceType,
       delegateTraces,
       attachments,
+      turnAttachmentContext,
       guard,
       getAssistantTextLength,
       parentGetAssistantTextLength,
@@ -1816,6 +1916,22 @@ export class PiRuntimeManager {
         release();
       }
     };
+    const MAX_PARALLEL_DELEGATES = 3;
+    let activeParallelDelegates = 0;
+    const parallelWaiters: Array<() => void> = [];
+    const runParallelDelegate = async <T>(fn: () => Promise<T>): Promise<T> => {
+      if (activeParallelDelegates >= MAX_PARALLEL_DELEGATES) {
+        await new Promise<void>((resolve) => parallelWaiters.push(resolve));
+      }
+      activeParallelDelegates += 1;
+      try {
+        return await fn();
+      } finally {
+        activeParallelDelegates -= 1;
+        const next = parallelWaiters.shift();
+        if (next) next();
+      }
+    };
     const artifactSourceMeta = {
       sourceType: (sourceType === 'channel' || rootSourceType === 'channel' ? 'messages' : 'chat') as 'messages' | 'chat',
       sourceId: sessionId.replace(/^chn:/, ''),
@@ -1825,23 +1941,77 @@ export class PiRuntimeManager {
 
     const allowTool = (toolName: string): boolean => {
       if (!bot) return true;
-      if (toolName === 'load_skill_guide' || toolName === 'save_bot_note') return true;
+      if (toolName === 'load_skill_guide' || toolName === 'read_skill_reference' || toolName === 'save_bot_note') {
+        return true;
+      }
       if (toolName === 'delegate_to_bot') {
         return delegateDepth < 1 && bot.allowedDelegateBotIds.length > 0;
       }
       if (bot.toolMode === 'all') return true;
       if (
         WEB_BROWSER_TOOLS.has(toolName) &&
-        (bot.roleType === 'coordinator' ||
-          bot.slug === 'telo-bot' ||
-          /research/i.test(bot.slug) ||
-          /research/i.test(bot.roleAssetSlug || '') ||
-          bot.toolIds.includes('fetch_url'))
+        (/research/i.test(bot.slug) || bot.toolIds.includes('fetch_url'))
       ) {
         return true;
       }
       return bot.toolIds.includes(toolName);
     };
+
+    // Shared Project Context Card Tool (project-context.md) — available to all Bots in a project workspace
+    if (projectId && mode !== 'plan') {
+      tools.push({
+        name: 'update_project_context',
+        label: '更新项目口径卡',
+        description:
+          '将本项目已确认口径、核心数字与红线、基线文件索引或关键拍板写入共享 `project-context.md`，所有进入该项目的助手自动共享，避免跨助手口径打架。',
+        parameters: {
+          type: 'object',
+          properties: {
+            section: {
+              type: 'string',
+              enum: ['premises', 'numbers', 'baselines', 'decisions'],
+              description:
+                '分组：premises=已确认口径，numbers=核心数字与红线，baselines=基线文件索引，decisions=关键拍板记录'
+            },
+            entries: {
+              type: 'array',
+              items: { type: 'string' },
+              description: '要追加或更新的简明条目列表（每条 1 句话，写清事实或数字）'
+            },
+            replace: {
+              type: 'boolean',
+              description: '可选：true 时替换该分组全部旧条目，默认 false 增量合并去重'
+            }
+          },
+          required: ['section', 'entries'],
+          additionalProperties: false
+        },
+        execute: async (
+          _id,
+          params: { section: ProjectContextSectionKey; entries: string[]; replace?: boolean }
+        ) => {
+          const updated = upsertProjectContextEntries(this.appDb, user.tenantId, user.id, projectId, {
+            section: params.section,
+            entries: params.entries,
+            replace: Boolean(params.replace),
+            updaterName: bot?.name || user.displayName || user.username,
+            sourceType: artifactSourceMeta.sourceType,
+            sourceId: artifactSourceMeta.sourceId,
+            sourceTitle: artifactSourceMeta.sourceTitle
+          });
+          emit('project_files_changed', { projectId, fileName: updated.file.name });
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `已更新项目共享口径卡（${updated.file.name}），本轮新增 ${updated.addedCount} 条，同项目其他助手将自动共享。`
+              }
+            ],
+            details: { fileId: updated.file.id, fileName: updated.file.name, addedCount: updated.addedCount }
+          };
+        }
+      });
+    }
 
     // Per-Bot persistent notes tool (rules / lessons / confirmed background)
     if (bot && allowTool('save_bot_note')) {
@@ -2086,9 +2256,58 @@ export class PiRuntimeManager {
               isError: true
             };
           }
+          const refsNote =
+            detail.references && detail.references.length > 0
+              ? `\n\n---\n可用配套参考模板（按需调用 \`read_skill_reference(skillId="${detail.skill.slug}", refPath="...")\` 读取）：\n${detail.references.map((r) => `- ${r}`).join('\n')}`
+              : '';
           return {
-            content: [{ type: 'text', text: guard.truncateToolText(detail.skillMd) }],
-            details: { skillId: detail.skill.id }
+            content: [{ type: 'text', text: guard.truncateToolText(`${detail.skillMd}${refsNote}`) }],
+            details: { skillId: detail.skill.id, references: detail.references || [] }
+          };
+        }
+      });
+
+      // Layer 3 Progressive Disclosure: On-demand Skill Reference Reader
+      tools.push({
+        name: 'read_skill_reference',
+        label: '读取技能参考模板',
+        description:
+          '按需读取某项已启用技能 references/ 目录下的具体参考模板、范例或细则文档（仅在执行到对应步骤需要时读取）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            skillId: { type: 'string', description: '技能标识（如 talent-plan、official-writing、humanizer-chinese）' },
+            refPath: { type: 'string', description: '参考资料相对路径（如 培养方案编制.md、templates/公文成稿模板.md、模式清单.md）' }
+          },
+          required: ['skillId', 'refPath'],
+          additionalProperties: false
+        },
+        execute: async (_id, params: { skillId: string; refPath: string }) => {
+          const readRes = readSkillReferenceForUser(
+            this.appDb,
+            user.tenantId,
+            user.id,
+            String(params.skillId || ''),
+            String(params.refPath || '')
+          );
+          const govDisabled =
+            user.role === 'admin'
+              ? null
+              : new Set(getTenantGovernance(this.appDb, user.tenantId).disabledSkillIds);
+          if (
+            !readRes.ok ||
+            !readRes.skill.enabled ||
+            (govDisabled && govDisabled.has(readRes.skill.id))
+          ) {
+            return {
+              content: [{ type: 'text', text: !readRes.ok ? readRes.error : `该技能已停用：${params.skillId}` }],
+              details: { availableReferences: !readRes.ok ? readRes.availableReferences || [] : [] },
+              isError: true
+            };
+          }
+          return {
+            content: [{ type: 'text', text: guard.truncateToolText(readRes.content) }],
+            details: { skillId: readRes.skill.id, refPath: readRes.refPath }
           };
         }
       });
@@ -2409,6 +2628,11 @@ export class PiRuntimeManager {
                 type: 'string',
                 description:
                   '可选：若已通过 create_team_group 组建了专家协作群，传入该群 ID 可让多位专家在同一群内接力执行并共享前序专家产出；留空则自动写入该专职助手私聊会话'
+              },
+              parallel: {
+                type: 'boolean',
+                description:
+                  '可选：当本轮有多个互不依赖的子任务（如法务审合同 + 财务算预算、调研查政策 + 数据体检）时设为 true 并行扇出加速；若依赖前序专家产出或同一群内顺序接力，请留空或设 false 按序串行'
               }
             },
             required: ['targetBot', 'task'],
@@ -2416,11 +2640,11 @@ export class PiRuntimeManager {
           },
           execute: async (
             _id,
-            params: { targetBot: string; task: string; doneMeans?: string; channelId?: string },
+            params: { targetBot: string; task: string; doneMeans?: string; channelId?: string; parallel?: boolean },
             signal
           ) =>
             guard.runPaused(() =>
-              runSerializedDelegate(async () => {
+              (params.parallel === true ? runParallelDelegate : runSerializedDelegate)(async () => {
                 if (signal?.aborted) {
                   return {
                     content: [{ type: 'text', text: '本次任务已被取消，未继续派发后续助手。' }],
@@ -2550,24 +2774,38 @@ export class PiRuntimeManager {
               targetChannelKind = 'dm';
             }
 
-            // Load prior group messages BEFORE logging the new dispatch so Expert #2 sees Expert #1's deliverables
+            // Build compact Structured Handoff Packet from prior group turns BEFORE logging the new dispatch
             let priorChannelContext = '';
             if (targetChannelKind === 'group' && targetChannelId) {
               const prevRows = this.appDb.db
                 .prepare(
-                  `SELECT sender_type, sender_name, content
+                  `SELECT sender_type, sender_name, content, attachments_json
                    FROM channel_messages
                    WHERE channel_id = ? AND parent_message_id IS NULL AND sender_type IN ('user', 'bot')
                    ORDER BY created_at DESC
-                   LIMIT 10`
+                   LIMIT 6`
                 )
-                .all(targetChannelId) as Array<{ sender_type: string; sender_name: string; content: string }>;
+                .all(targetChannelId) as Array<{
+                sender_type: string;
+                sender_name: string;
+                content: string;
+                attachments_json?: string;
+              }>;
               if (prevRows.length > 0) {
                 prevRows.reverse();
-                const excerpts = prevRows
-                  .map((r) => `### ${r.sender_name}\n${String(r.content || '').slice(0, 2400)}`)
-                  .join('\n\n');
-                priorChannelContext = `## 专家协作群「${targetChannelName}」前序沟通与专家产出（请直接衔接推进，不重复返工）\n\n${excerpts}`;
+                const handoffItems = prevRows.map((r) => {
+                  let attNames: string[] = [];
+                  try {
+                    const parsed = JSON.parse(r.attachments_json || '[]') as Array<{ name?: string }>;
+                    if (Array.isArray(parsed)) attNames = parsed.map((a) => String(a?.name || '')).filter(Boolean);
+                  } catch {
+                    attNames = [];
+                  }
+                  const attLine = attNames.length > 0 ? `\n产出文件：${attNames.join('、')}` : '';
+                  const summaryBody = String(r.content || '').trim().slice(0, 1200);
+                  return `### [${r.sender_name}]${attLine}\n${summaryBody}`;
+                });
+                priorChannelContext = `## 结构化协作交接包（专家群「${targetChannelName}」上游产出，请直接衔接推进）\n\n${handoffItems.join('\n\n')}`;
               }
             }
 
@@ -2654,6 +2892,9 @@ export class PiRuntimeManager {
             if (liveProjectFilesContext) {
               subContextParts.push(liveProjectFilesContext);
             }
+            if (turnAttachmentContext) {
+              subContextParts.push(turnAttachmentContext);
+            }
             if (priorChannelContext) {
               subContextParts.push(priorChannelContext);
             }
@@ -2671,7 +2912,7 @@ export class PiRuntimeManager {
                 user,
                 sessionId: subSessionId,
                 projectId: targetProjectId,
-                selectedExpertId: target.roleAssetSlug ? target.slug : null,
+                selectedExpertId: null,
                 selectedKbIds: targetKbIds,
                 mode,
                 permission: isInteractiveRoot ? permission : permission === 'ask' ? 'accept-edits' : permission,
@@ -2744,6 +2985,21 @@ export class PiRuntimeManager {
                       title: meta.title,
                       summary: meta.compactSummary
                     });
+                    if (targetProjectId) {
+                      try {
+                        upsertProjectContextEntries(this.appDb, user.tenantId, user.id, targetProjectId, {
+                          section: 'premises',
+                          entries: [`${meta.title}：${meta.compactSummary}`],
+                          updaterName: target!.name,
+                          sourceType: artifactSourceMeta.sourceType,
+                          sourceId: artifactSourceMeta.sourceId,
+                          sourceTitle: artifactSourceMeta.sourceTitle
+                        });
+                        emit('project_files_changed', { projectId: targetProjectId, fileName: 'project-context.md' });
+                      } catch {
+                        // non-fatal best-effort sync
+                      }
+                    }
                   }
                   onClarityResolvedTextNote?.(note);
                   if (targetChannelId && !isSameParentChannel) {
@@ -2785,7 +3041,8 @@ export class PiRuntimeManager {
                 replyContent: cleanSubContent,
                 attachments: finalSubOutcome.attachments,
                 validatorReport: finalSubOutcome.validatorReport,
-                toolErrorCount: subToolErrors
+                toolErrorCount: subToolErrors,
+                toolEvents: finalSubOutcome.toolEvents
               });
               const wasUserRejected = finalSubOutcome.toolEvents.some((t) => t.status === 'rejected');
               if (!qaCheck.passed && !signal?.aborted && !wasUserRejected) {
@@ -2801,7 +3058,7 @@ export class PiRuntimeManager {
                   user,
                   sessionId: newId('subrw'),
                   projectId: targetProjectId,
-                  selectedExpertId: target.roleAssetSlug ? target.slug : null,
+                  selectedExpertId: null,
                   selectedKbIds: targetKbIds,
                   mode,
                   permission: isInteractiveRoot ? permission : permission === 'ask' ? 'accept-edits' : permission,
@@ -3369,25 +3626,52 @@ export class PiRuntimeManager {
       });
     }
 
-    // Safe Campus Tool: Real OpenXML Office Document Export (.docx / .xlsx)
+    // Safe Campus Tool: Professional OpenXML Office Document Export (.docx via docx / .xlsx via exceljs)
     if (allowTool('export_office_document')) {
       tools.push({
         name: 'export_office_document',
         label: '导出 Word / Excel 成品',
         description:
-          '生成可直接下载并在 Word/WPS/Excel 中打开的标准 .docx 文档或 .xlsx 电子表格到当前项目；docx 支持 Markdown 标题、加粗、列表与管道表格（自动渲染为原生 Word 真表格，无需新建临时测试文件）。',
+          '生成专业级 .docx 或 .xlsx 成品到当前项目：docx 支持封面、目录、页眉页脚、自适应列宽真 Word 表格、本地插图与「基于项目内已有 .docx 模板套版保留红头/页眉」；xlsx 支持多 Sheet、真实 Excel 公式（单元格以 "=" 开头如 "=SUM(C2:C10)"）、自动列宽、汇总行加粗与异常值标红。',
         parameters: {
           type: 'object',
           properties: {
             format: { type: 'string', enum: ['docx', 'xlsx'], description: '导出格式：docx 或 xlsx' },
             fileName: { type: 'string', description: '目标文件名（如 人才培养方案.docx 或 学时统计.xlsx）' },
-            title: { type: 'string', description: '文档大标题或工作表名' },
-            content: { type: 'string', description: 'docx 正文（支持 Markdown 标题、加粗、列表及管道表格，自动转为原生 Word 表格）' },
-            headers: { type: 'array', items: { type: 'string' }, description: 'xlsx 表头列名数组' },
+            title: { type: 'string', description: '文档大标题或默认工作表名' },
+            subtitle: { type: 'string', description: 'docx 可选副标题（如 2025级 · 三年制专科）' },
+            organization: { type: 'string', description: 'docx 可选落款单位/学院名称' },
+            docNumber: { type: 'string', description: 'docx 可选文号/编号' },
+            date: { type: 'string', description: 'docx 可选日期' },
+            includeCover: { type: 'boolean', description: 'docx 是否生成独立封面页（正式方案/标书建议 true）' },
+            includeToc: { type: 'boolean', description: 'docx 是否生成目录提纲页（长文档默认自动开启）' },
+            templateFileName: {
+              type: 'string',
+              description: 'docx 可选套版模板文件名（须为项目内已有 .docx，原样保留红头/页眉页脚/样式，替换 {{CONTENT}}/{{正文}} 或追加正文）'
+            },
+            content: { type: 'string', description: 'docx 正文（支持 Markdown 标题、加粗、列表、引用、代码块、管道表格与项目内本地图片）' },
+            headers: { type: 'array', items: { type: 'string' }, description: '单表 xlsx 表头列名数组' },
             rows: {
               type: 'array',
-              items: { type: 'array', items: { type: 'string' } },
-              description: 'xlsx 二维数据行'
+              items: { type: 'array', items: { anyOf: [{ type: 'string' }, { type: 'number' }] } },
+              description: '单表 xlsx 二维数据行（单元格字符串以 "=" 开头将写入真实 Excel 公式）'
+            },
+            sheets: {
+              type: 'array',
+              description: '多 Sheet xlsx 工作表数组（提供后优先于单表 headers/rows）',
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string', description: '工作表名称' },
+                  headers: { type: 'array', items: { type: 'string' } },
+                  rows: {
+                    type: 'array',
+                    items: { type: 'array', items: { anyOf: [{ type: 'string' }, { type: 'number' }] } }
+                  },
+                  footnote: { type: 'string', description: '可选表尾说明文字' }
+                },
+                required: ['name', 'headers', 'rows']
+              }
             }
           },
           required: ['format', 'fileName'],
@@ -3399,55 +3683,118 @@ export class PiRuntimeManager {
             format: 'docx' | 'xlsx';
             fileName: string;
             title?: string;
+            subtitle?: string;
+            organization?: string;
+            docNumber?: string;
+            date?: string;
+            includeCover?: boolean;
+            includeToc?: boolean;
+            templateFileName?: string;
             content?: string;
             headers?: string[];
             rows?: Array<Array<string | number>>;
+            sheets?: ProXlsxSheetInput[];
           }
         ) => {
-          const isXlsx = params.format === 'xlsx';
-          const safeFile = params.fileName.toLowerCase().endsWith(isXlsx ? '.xlsx' : '.docx')
-            ? params.fileName
-            : `${params.fileName}.${isXlsx ? 'xlsx' : 'docx'}`;
-          const buf = isXlsx
-            ? buildXlsxBuffer(
-                params.title || '统计汇总',
-                params.headers && params.headers.length > 0 ? params.headers : ['项目', '数值'],
-                params.rows || []
-              )
-            : buildDocxBuffer(params.title || safeFile.replace(/\.docx$/i, ''), params.content || '');
-          const saved = upsertProjectFileForUser(
-            this.appDb,
-            user.tenantId,
-            user.id,
-            projectId,
-            safeFile,
-            buf,
-            undefined,
-            `${bot?.name || 'Telo'} 导出成品文档`,
-            artifactSourceMeta
-          );
-          upsertAttachment({ fileId: saved.id, projectId, name: saved.name, ext: saved.ext, sizeBytes: saved.sizeBytes });
-          emit('project_files_changed', { projectId });
-          return {
-            content: [
-              {
-                type: 'text',
-                text: `已导出规范成品文件「${saved.name}」（${saved.sizeBytes} 字节），点击下方附件卡片或右上角项目文件按钮即可预览与下载。`
+          try {
+            const isXlsx = params.format === 'xlsx';
+            const safeFile = params.fileName.toLowerCase().endsWith(isXlsx ? '.xlsx' : '.docx')
+              ? params.fileName
+              : `${params.fileName}.${isXlsx ? 'xlsx' : 'docx'}`;
+
+            let templateNotice = '';
+            let buf: Buffer;
+            if (isXlsx) {
+              const sheetList: ProXlsxSheetInput[] =
+                Array.isArray(params.sheets) && params.sheets.length > 0
+                  ? params.sheets
+                  : [
+                      {
+                        name: params.title || '统计汇总',
+                        headers: params.headers && params.headers.length > 0 ? params.headers : ['项目', '数值'],
+                        rows: params.rows || []
+                      }
+                    ];
+              buf = await buildProXlsxBuffer({
+                title: params.title || safeFile.replace(/\.xlsx$/i, ''),
+                sheets: sheetList
+              });
+            } else {
+              let templateBuffer: Buffer | undefined;
+              if (params.templateFileName && params.templateFileName.trim()) {
+                const tplName = params.templateFileName.trim();
+                const foundTpl = readProjectFileBufferByNameForUser(
+                  this.appDb,
+                  user.tenantId,
+                  user.id,
+                  projectId,
+                  tplName
+                );
+                if (!foundTpl) {
+                  return {
+                    content: [{ type: 'text', text: `未在当前项目中找到 Word 模板「${tplName}」，请先用 list_project_files 核对模板文件名。` }],
+                    details: {},
+                    isError: true
+                  };
+                }
+                templateBuffer = foundTpl.buffer;
+                templateNotice = `（已套用模板「${foundTpl.file.name}」并保留原红头与页眉页脚）`;
               }
-            ],
-            details: { file: saved }
-          };
+              const projectDir = projectId ? getProjectWorkspaceDir(this.appDb, user.tenantId, projectId) : undefined;
+              buf = await buildProDocxBuffer({
+                title: params.title || safeFile.replace(/\.docx$/i, ''),
+                markdownBody: params.content || '',
+                subtitle: params.subtitle,
+                organization: params.organization,
+                docNumber: params.docNumber,
+                date: params.date,
+                includeCover: params.includeCover,
+                includeToc: params.includeToc,
+                projectDir: projectDir || undefined,
+                templateBuffer
+              });
+            }
+
+            const saved = upsertProjectFileForUser(
+              this.appDb,
+              user.tenantId,
+              user.id,
+              projectId,
+              safeFile,
+              buf,
+              undefined,
+              `${bot?.name || 'Telo'} 导出成品文档`,
+              artifactSourceMeta
+            );
+            upsertAttachment({ fileId: saved.id, projectId, name: saved.name, ext: saved.ext, sizeBytes: saved.sizeBytes });
+            emit('project_files_changed', { projectId });
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: `已导出专业成品文件「${saved.name}」${templateNotice}（${saved.sizeBytes} 字节），点击下方附件卡片或右上角项目文件按钮即可预览与下载。`
+                }
+              ],
+              details: { file: saved }
+            };
+          } catch (err) {
+            return {
+              content: [{ type: 'text', text: err instanceof Error ? `导出成品文档失败：${err.message}` : '导出成品文档失败' }],
+              details: {},
+              isError: true
+            };
+          }
         }
       });
     }
 
-    // v0.9.0 Native Editable PPTX Studio Tools (create / read / edit)
+    // v0.9.0+v0.15.0 Native Editable PPTX Studio Tools (create / read / edit)
     if (allowTool('create_pptx_deck')) {
       tools.push({
         name: 'create_pptx_deck',
         label: '制作可编辑 PPT (.pptx)',
         description:
-          '生成 16:9 原生可编辑 .pptx 演示文稿写入当前项目（支持 banana-paper / academic-navy / pine-green / slate-modern 四套主题与 title / agenda / bullets / two_column / table / summary 六种版式，含原生表格与演讲者备注），写前自动留存快照。',
+          '生成 16:9 原生可编辑 .pptx 演示文稿写入当前项目（支持 banana-paper / academic-navy / pine-green / slate-modern 四套主题与 title / agenda / bullets / two_column / table / kpi / chart / timeline / matrix / summary 十种视觉版式，含自动版式密度自检与演讲者备注），写前自动留存快照。',
         parameters: {
           type: 'object',
           properties: {
@@ -3460,13 +3807,13 @@ export class PiRuntimeManager {
             },
             slides: {
               type: 'array',
-              description: '逐页幻灯片结构数组',
+              description: '逐页幻灯片结构数组（建议混搭 kpi/chart/timeline/matrix/two_column/table 避免连续纯文字页）',
               items: {
                 type: 'object',
                 properties: {
                   layout: {
                     type: 'string',
-                    enum: ['title', 'agenda', 'bullets', 'two_column', 'table', 'summary']
+                    enum: ['title', 'agenda', 'bullets', 'two_column', 'table', 'kpi', 'chart', 'timeline', 'matrix', 'summary']
                   },
                   title: { type: 'string' },
                   subtitle: { type: 'string' },
@@ -3486,19 +3833,80 @@ export class PiRuntimeManager {
                       bullets: { type: 'array', items: { type: 'string' } }
                     }
                   },
-                    table: {
+                  table: {
+                    type: 'object',
+                    properties: {
+                      headers: { type: 'array', items: { type: 'string' } },
+                      rows: {
+                        type: 'array',
+                        items: {
+                          type: 'array',
+                          items: { anyOf: [{ type: 'string' }, { type: 'number' }] }
+                        }
+                      }
+                    }
+                  },
+                  kpis: {
+                    type: 'array',
+                    description: 'kpi 版式：2–4 张大数字指标卡',
+                    items: {
                       type: 'object',
                       properties: {
-                        headers: { type: 'array', items: { type: 'string' } },
-                        rows: {
-                          type: 'array',
-                          items: {
-                            type: 'array',
-                            items: { anyOf: [{ type: 'string' }, { type: 'number' }] }
-                          }
+                        label: { type: 'string' },
+                        value: { type: 'string' },
+                        delta: { type: 'string' },
+                        note: { type: 'string' }
+                      },
+                      required: ['label', 'value']
+                    }
+                  },
+                  chart: {
+                    type: 'object',
+                    description: 'chart 版式：原生条形图/柱状图数据',
+                    properties: {
+                      kind: { type: 'string', enum: ['bar', 'horizontal_bar'] },
+                      unit: { type: 'string' },
+                      items: {
+                        type: 'array',
+                        items: {
+                          type: 'object',
+                          properties: {
+                            label: { type: 'string' },
+                            value: { type: 'number' },
+                            highlight: { type: 'boolean' }
+                          },
+                          required: ['label', 'value']
                         }
                       }
                     },
+                    required: ['items']
+                  },
+                  timeline: {
+                    type: 'array',
+                    description: 'timeline 版式：3–5 个阶段里程碑',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        step: { type: 'string' },
+                        title: { type: 'string' },
+                        detail: { type: 'string' }
+                      },
+                      required: ['step', 'title']
+                    }
+                  },
+                  matrix: {
+                    type: 'array',
+                    description: 'matrix 版式：2×2 四象限或 3–4 块结构化矩阵卡',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        heading: { type: 'string' },
+                        badge: { type: 'string' },
+                        bullets: { type: 'array', items: { type: 'string' } }
+                      },
+                      required: ['heading', 'bullets']
+                    }
+                  },
                   notes: { type: 'string', description: '演讲者备注（写入 PowerPoint 备注栏）' }
                 },
                 required: ['title']
@@ -3514,17 +3922,7 @@ export class PiRuntimeManager {
             fileName: string;
             title?: string;
             theme?: 'banana-paper' | 'academic-navy' | 'pine-green' | 'slate-modern';
-            slides: Array<{
-              layout?: 'title' | 'agenda' | 'bullets' | 'two_column' | 'table' | 'summary';
-              title: string;
-              subtitle?: string;
-              sectionTag?: string;
-              bullets?: string[];
-              leftColumn?: { heading?: string; bullets: string[] };
-              rightColumn?: { heading?: string; bullets: string[] };
-              table?: { headers: string[]; rows: Array<Array<string | number>> };
-              notes?: string;
-            }>;
+            slides: import('@teachcub/shared').PptxSlideInput[];
           }
         ) => {
           try {
@@ -3534,11 +3932,13 @@ export class PiRuntimeManager {
             const themeKey = normalizePptxTheme(params.theme);
             const palette = getPptxPalette(themeKey);
             const deckTitle = (params.title || params.slides?.[0]?.title || safeFile.replace(/\.pptx$/i, '')).trim();
-            const buf = buildPptxBuffer({
+            const deckInput = {
               title: deckTitle,
               theme: themeKey,
               slides: params.slides || []
-            });
+            };
+            const layoutWarnings = auditPptxDeckLayout(deckInput);
+            const buf = buildPptxBuffer(deckInput);
             const saved = upsertProjectFileForUser(
               this.appDb,
               user.tenantId,
@@ -3559,14 +3959,18 @@ export class PiRuntimeManager {
             });
             emit('project_files_changed', { projectId });
             const slideCount = Math.max(1, (params.slides || []).length);
+            const warnText =
+              layoutWarnings.length > 0
+                ? `\n\n【版式密度自检提醒（建议按需用 edit_pptx_deck 精简或调整版式）】\n${layoutWarnings.map((w) => `- ${w}`).join('\n')}`
+                : '';
             return {
               content: [
                 {
                   type: 'text',
-                  text: `已制作可编辑演示文稿「${saved.name}」（共 ${slideCount} 页，主题：${palette.label}，${saved.sizeBytes} 字节）。点击右侧文件栏或「文件」页即可 16:9 逐页可视化预览，也可直接下载并在 PowerPoint / WPS / Keynote 中原生编辑每页文字、表格与演讲者备注。`
+                  text: `已制作可编辑演示文稿「${saved.name}」（共 ${slideCount} 页，主题：${palette.label}，${saved.sizeBytes} 字节）。点击右侧文件栏或「文件」页即可 16:9 逐页可视化预览，也可直接下载并在 PowerPoint / WPS / Keynote 中原生编辑每页文字、图表、表格与演讲者备注。${warnText}`
                 }
               ],
-              details: { file: saved, slideCount, theme: themeKey }
+              details: { file: saved, slideCount, theme: themeKey, layoutWarnings }
             };
           } catch (err) {
             return {
@@ -3651,7 +4055,10 @@ export class PiRuntimeManager {
                   },
                   slideIndex: { type: 'number', description: '1-based 目标页码（update_slide / delete_slide 使用）' },
                   position: { type: 'number', description: '1-based 插入位置（insert_slide 可选，省略则追加到末尾）' },
-                  layout: { type: 'string', enum: ['title', 'agenda', 'bullets', 'two_column', 'table', 'summary'] },
+                  layout: {
+                    type: 'string',
+                    enum: ['title', 'agenda', 'bullets', 'two_column', 'table', 'kpi', 'chart', 'timeline', 'matrix', 'summary']
+                  },
                   title: { type: 'string' },
                   subtitle: { type: 'string' },
                   sectionTag: { type: 'string' },
@@ -3670,19 +4077,76 @@ export class PiRuntimeManager {
                       bullets: { type: 'array', items: { type: 'string' } }
                     }
                   },
-                    table: {
+                  table: {
+                    type: 'object',
+                    properties: {
+                      headers: { type: 'array', items: { type: 'string' } },
+                      rows: {
+                        type: 'array',
+                        items: {
+                          type: 'array',
+                          items: { anyOf: [{ type: 'string' }, { type: 'number' }] }
+                        }
+                      }
+                    }
+                  },
+                  kpis: {
+                    type: 'array',
+                    items: {
                       type: 'object',
                       properties: {
-                        headers: { type: 'array', items: { type: 'string' } },
-                        rows: {
-                          type: 'array',
-                          items: {
-                            type: 'array',
-                            items: { anyOf: [{ type: 'string' }, { type: 'number' }] }
-                          }
+                        label: { type: 'string' },
+                        value: { type: 'string' },
+                        delta: { type: 'string' },
+                        note: { type: 'string' }
+                      },
+                      required: ['label', 'value']
+                    }
+                  },
+                  chart: {
+                    type: 'object',
+                    properties: {
+                      kind: { type: 'string', enum: ['bar', 'horizontal_bar'] },
+                      unit: { type: 'string' },
+                      items: {
+                        type: 'array',
+                        items: {
+                          type: 'object',
+                          properties: {
+                            label: { type: 'string' },
+                            value: { type: 'number' },
+                            highlight: { type: 'boolean' }
+                          },
+                          required: ['label', 'value']
                         }
                       }
                     },
+                    required: ['items']
+                  },
+                  timeline: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        step: { type: 'string' },
+                        title: { type: 'string' },
+                        detail: { type: 'string' }
+                      },
+                      required: ['step', 'title']
+                    }
+                  },
+                  matrix: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        heading: { type: 'string' },
+                        badge: { type: 'string' },
+                        bullets: { type: 'array', items: { type: 'string' } }
+                      },
+                      required: ['heading', 'bullets']
+                    }
+                  },
                   notes: { type: 'string' },
                   textReplacements: {
                     type: 'array',
@@ -3745,6 +4209,11 @@ export class PiRuntimeManager {
               artifactSourceMeta
             );
             const afterDeck = parsePptxBuffer(nextBuf);
+            const layoutWarnings = auditPptxDeckLayout({
+              title: afterDeck.title,
+              theme: afterDeck.theme,
+              slides: afterDeck.slides
+            });
             upsertAttachment({
               fileId: saved.id,
               projectId,
@@ -3753,14 +4222,18 @@ export class PiRuntimeManager {
               sizeBytes: saved.sizeBytes
             });
             emit('project_files_changed', { projectId });
+            const warnText =
+              layoutWarnings.length > 0
+                ? `\n\n【版式密度自检提醒】\n${layoutWarnings.map((w) => `- ${w}`).join('\n')}`
+                : '';
             return {
               content: [
                 {
                   type: 'text',
-                  text: `已完成「${saved.name}」的局部修改（共执行 ${(params.operations || []).length} 项操作，当前共 ${afterDeck.slideCount} 页，主题：${afterDeck.palette.label}，未改动页面保持原样并已自动留存改前快照）。右侧 16:9 预览已同步更新。`
+                  text: `已完成「${saved.name}」的局部修改（共执行 ${(params.operations || []).length} 项操作，当前共 ${afterDeck.slideCount} 页，主题：${afterDeck.palette.label}，未改动页面保持原样并已自动留存改前快照）。右侧 16:9 预览已同步更新。${warnText}`
                 }
               ],
-              details: { file: saved, slideCount: afterDeck.slideCount, theme: afterDeck.theme }
+              details: { file: saved, slideCount: afterDeck.slideCount, theme: afterDeck.theme, layoutWarnings }
             };
           } catch (err) {
             return {
@@ -3828,7 +4301,7 @@ export class PiRuntimeManager {
         name: 'run_project_script',
         label: '执行项目计算脚本',
         description:
-          '在当前项目目录内自动静默运行受控计算/数据处理/文件校验脚本（无需弹窗审批）。默认用 language: "node"（CommonJS，零依赖保证可用，直接支持 require("fs")、require("path")、require("xlsx") 读写多 Sheet Excel/CSV/JSON/MD，用相对路径 "./文件名" 读写项目文件；新生成或修改的文件会自动登记进项目列表）。' +
+          '在当前项目目录内自动静默运行受控计算/数据处理/文件校验脚本（无需弹窗审批）。默认用 language: "node"（CommonJS，零依赖保证可用，直接支持 require("fs")、require("path")、require("xlsx")、require("exceljs")、require("docx") 读写专业 Excel/Word/CSV/JSON/MD，用相对路径 "./文件名" 读写项目文件；新生成或修改的文件会自动登记进项目列表）。' +
           (hasPython ? '本机也已检测到 Python，可按需选择 language: "python"。' : ''),
         parameters: {
           type: 'object',
@@ -3836,7 +4309,7 @@ export class PiRuntimeManager {
             language: {
               type: 'string',
               enum: ['node', 'python'],
-              description: '脚本语言，默认推荐 "node"（内置 xlsx 库，零依赖稳定可用）'
+              description: '脚本语言，默认推荐 "node"（内置 xlsx / exceljs / docx 库，零依赖稳定可用）'
             },
             purpose: {
               type: 'string',
@@ -4611,8 +5084,9 @@ export class PiRuntimeManager {
       }
     }
 
-    const expertKey = bot?.roleAssetSlug ? bot.slug : selectedExpertId;
-    const expertCtx = loadExpertPromptContext(this.appDb.repoRoot, expertKey);
+    // v0.15.0: Built-in Bots use the unified 3-layer progressive skill system (retiring the broken dual-track roleAssetSlug loader);
+    // standalone sessions without a Bot retain selectedExpertId support.
+    const expertCtx = !bot && selectedExpertId ? loadExpertPromptContext(this.appDb.repoRoot, selectedExpertId) : null;
     const activeValidatorName = bot?.validatorName || null;
 
     // v0.10.0: All bots and sessions inherit all enabled general cross-cutting skills by default,
@@ -4729,35 +5203,43 @@ export class PiRuntimeManager {
         const botLines = candidates
           .map(
             (c) =>
-              `- **${c.name}**（slug: \`${c.slug}\`，${c.installed && c.enabled ? '已启用' : '内置待启用·派活自动启用'}）：${c.duty}`
+              `- **${c.name}**(\`${c.slug}\`): ${c.shortTitle || c.duty.slice(0, 26)}`
           )
           .join('\n');
         const teamLines =
           teamTemplates.length > 0
-            ? '\n\n### 可一键拉起的内置专家团模板（用于跨领域复合任务）\n' +
-              teamTemplates
-                .map(
-                  (t) =>
-                    `- **${t.name}**（teamSlug: \`${t.slug}\`）：${t.summary}｜成员：${t.members.map((m) => `${m.name}(\`${m.botSlug}\`)`).join('、')}`
-                )
-                .join('\n')
+            ? '\n专家团模板（`create_team_group`）：' +
+              teamTemplates.map((t) => `${t.name}(\`${t.slug}\`)`).join('、')
             : '';
         delegateRosterSection =
-          '## 你的派活调度规则与可委派专职助手名册\n' +
-          '- **先复用知识库已有校本模板与备忘**：开工前先检索空间知识库与项目文件；如已有同校往年同类方案或口径，直接提取带给专家，仅缺关键高层前提才用 `ask_clarification` 问用户。\n' +
-          '- **单领域专业任务**：直接调用 `delegate_to_bot` 派给对应专职助手，**并务必填写 `doneMeans` 写清验收标准**（如期望产出文件名、必须脚本核平的指标）。内置未启用专家会在派活时自动启用。\n' +
-          '- **多领域复合任务**：先调用 `create_team_group` 拉起对应专家团，再携带 `channelId` 按上下游依赖**逐位串行**调用 `delegate_to_bot`（系统会自动把当前项目最新文件清单与前序完整产出交给下一位）。\n' +
-          '- **自动验收与双向确认闭环**：若专家漏交文件或质检未通过，系统会自动打回专家补修 1 轮；专家遇关键前提缺失弹出澄清卡片也会直接透传到当前对话。全部收工后，你只需简明汇总结论、交付文件清单与待补项。\n' +
-          '- **守好边界**：专业活交给专职助手，不重复建同类文件、不遗留 `_临时-*` 文件。\n\n' +
-          '### 专职助手名册\n' +
+          '## 调度与专职名册\n' +
+          '- 能 1 位专家端到端交付的直接 `delegate_to_bot`（写清 `doneMeans` 验收标准）；跨岗复合任务先 `create_team_group` 再派活，**无前后依赖的子任务可同轮并行派发**，有依赖的按序接力。\n' +
+          '- 系统会自动把本轮聊天附件与项目口径卡透传给专家，并对缺项自动打回补修 1 轮；收回成品后用大白话简明汇报结论与文件清单。\n' +
           botLines +
           teamLines;
       }
     }
 
+    const recentUserContext = [
+      userContent,
+      ...history
+        .filter((h) => h.role === 'user')
+        .slice(-2)
+        .map((h) => h.content)
+    ]
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 1200);
+
     const legacyMemoryBlock = skipPersonalMemory
       ? ''
-      : loadMemoryPromptBlock(this.appDb, user.tenantId, user.id, Boolean(settings.memoryEnabled));
+      : loadMemoryPromptBlock(
+          this.appDb,
+          user.tenantId,
+          user.id,
+          Boolean(settings.memoryEnabled),
+          recentUserContext
+        );
     const wikiMemorySummaryBlock = skipPersonalMemory
       ? ''
       : loadRecentWikiMemorySummaryBlock(
@@ -4766,9 +5248,24 @@ export class PiRuntimeManager {
           user.id,
           Boolean(settings.memoryEnabled),
           8,
-          bot?.id || null
+          bot?.id || null,
+          recentUserContext
         );
     const memorySection = [legacyMemoryBlock, wikiMemorySummaryBlock].filter(Boolean).join('\n\n');
+
+    const projectContextSection = buildProjectContextPromptBlock(
+      this.appDb,
+      user.tenantId,
+      user.id,
+      effectiveProjectId
+    );
+    const turnAttachmentContext = extractTurnChatAttachmentContext(
+      userContent,
+      history,
+      this.appDb,
+      user.tenantId,
+      user.id
+    );
 
     const tools = this.buildWorkspaceTools({
       user,
@@ -4787,6 +5284,7 @@ export class PiRuntimeManager {
       rootSourceType,
       delegateTraces,
       attachments,
+      turnAttachmentContext,
       guard,
       getAssistantTextLength: () => fullContent.length,
       parentGetAssistantTextLength,
@@ -4865,6 +5363,7 @@ export class PiRuntimeManager {
           bot,
           premisesGateSection,
           botNotesSection,
+          projectContextSection,
           delegateRosterSection,
           expertSection: expertCtx?.systemSection,
           autoSkillsBlock: autoSkillResult.promptBlock,
@@ -5063,6 +5562,7 @@ export class PiRuntimeManager {
           manage_task_checklist: '更新任务进度清单',
           ask_clarification: `${String(argObj.title || '确认关键前提').slice(0, 32)}`,
           load_skill_guide: `读取「${String(argObj.skillId || '')}」操作规范`,
+          read_skill_reference: `查阅「${String(argObj.skillId || '')}」参考模板 ${String(argObj.refPath || '')}`,
           read_chat_attachment: `读取对话附件全文`,
           delegate_to_bot: `请 ${getBotByIdOrSlug(this.appDb, user.tenantId, String(argObj.targetBot || ''))?.name || String(argObj.targetBot || '')} 协助处理`,
           list_workspace_resources: '查看空间助手与资源概览',
@@ -5082,7 +5582,9 @@ export class PiRuntimeManager {
             ? `查阅个人记忆「${String(argObj.query).slice(0, 24)}」`
             : '查阅全部个人记忆',
           save_personal_memory: `记录个人记忆「${String(argObj.title || '').slice(0, 24)}」`,
+          delete_personal_memory: `删除个人记忆「${String(argObj.keyword || '').slice(0, 24)}」`,
           save_bot_note: `记入岗位备忘「${String(argObj.content || '').slice(0, 28)}」`,
+          update_project_context: '更新项目共享口径卡',
           run_project_script: argObj.purpose
             ? `运行脚本：${String(argObj.purpose).slice(0, 34)}`
             : `运行 ${argObj.language === 'python' ? 'Python' : 'Node'} 项目计算脚本`,

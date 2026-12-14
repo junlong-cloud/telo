@@ -53,6 +53,10 @@ export interface TeloDesktopBridge {
   getDesktopInfo: () => Promise<DesktopRuntimeInfo>;
   setRemoteServerUrl: (url: string) => Promise<{ ok: boolean; error?: string }>;
   openDataDir: () => Promise<{ ok: boolean; error?: string }>;
+  setTheme?: (
+    resolvedTheme: 'light' | 'dark',
+    themeMode?: 'light' | 'dark' | 'system'
+  ) => Promise<{ ok: boolean; error?: string }>;
   getUpdateState?: () => Promise<DesktopUpdateState>;
   getUpdateConfig?: () => Promise<DesktopUpdateConfig>;
   setUpdateConfig?: (patch: {
@@ -126,6 +130,19 @@ export async function openDesktopDataDir(): Promise<boolean> {
   if (!window.teloDesktop) return false;
   const res = await window.teloDesktop.openDataDir();
   return Boolean(res?.ok);
+}
+
+export async function setDesktopTheme(
+  resolvedTheme: 'light' | 'dark',
+  themeMode?: 'light' | 'dark' | 'system'
+): Promise<boolean> {
+  if (!window.teloDesktop?.setTheme) return false;
+  try {
+    const res = await window.teloDesktop.setTheme(resolvedTheme, themeMode);
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
 }
 
 export async function getDesktopUpdateState(): Promise<DesktopUpdateState | null> {

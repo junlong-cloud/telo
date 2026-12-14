@@ -13,7 +13,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/Electron-40-47848F.svg" alt="Electron 40" />
-  <a href="https://github.com/junlong-cloud/telo/releases/latest"><img src="https://img.shields.io/badge/Release-v0.12.5-f5c842.svg" alt="Release v0.12.5" /></a>
+  <a href="https://github.com/junlong-cloud/telo/releases/latest"><img src="https://img.shields.io/badge/Release-v0.15.0-f5c842.svg" alt="Release v0.15.0" /></a>
 </p>
 
 ---
@@ -35,17 +35,17 @@
 ## 核心特性
 
 ### 1. 14 位内置专职助手 + 8 套专家团（支持自定义与一句话新建）
-- **总管调度**：`Telo Bot` 统一接活、动态启用所需专家、串行委派并做交付质检与自动返工；专家执行中遇阻时，结构化**澄清卡片**与**权限确认卡片**自动回传主窗口，点选即续跑。
+- **总管调度与并行协作**：`Telo Bot` 轻装专注编排，统一接活、动态启用所需专家、支持无依赖任务并行扇出与有依赖任务按序接力，并按 `doneMeans` 验收标准自动核验与打回返工；全项目共享口径卡（`project-context.md`）与对话附件自动透传，专家遇阻时澄清卡与权限确认卡自动回传主窗口。
 - **开箱即用主力助手**：文档助手、表格助手、演示助手（支持 16:9 逐页预览与导出 `.pptx`）、网页助手、调研助手、审核助手、教研专家（课程大纲/讲义/组卷/批改）、科研专家、成长顾问、**产品研发**。
 - **助手市场双口径扩展**（按需一键添加，不挤占左栏）：**标书助手**（拆招标/对位写标/废标终检）、**法务**（高/中/低风险合同审查与替换条款）、**财务**（脚本精准记账对账 + 联动定时任务设报税/经费关账提醒），以及 **8 套专家团**（含「商务合规与招投标团」「教研课程建设团」「产品研发与数字工具团」等）。
-- **轻量模型极致提效脚手架**：35 项中文 SOP 技能按意图自动预注入、开工必查前提（`requiredPremises`）与完工验收标准（`doneMeans`）门禁、助手独立岗位备忘（`规矩 / 教训 / 背景`）与用户纠错自动沉淀。
+- **轻量模型极致提效脚手架**：34 项纯中文三层渐进技能按岗位精准收敛与自动预注入（支持 `read_skill_reference` 按需精读配套模板与范例）、风险分级主动权、助手独立岗位备忘（`规矩 / 教训 / 背景`）与用户纠错自动沉淀。
 
-### 2. 静默脚本沙箱 + 真实办公成品导出
-- 内置 `run_project_script` 静默计算沙箱：直接复用内嵌 Node.js 与离线 `xlsx` 库（零外装开箱即可跑统计、清洗、核对与批量生成带公式 Excel），并自动探测本机 Python，严格剥离环境变量密钥与危险系统调用。
-- 原生导出 **Word（`.docx` 真表格与样式）**、**Excel（`.xlsx`）**、**PPT（`.pptx`）** 与离线单文件 HTML，产出自动同步至右侧项目文件栏。
+### 2. 静默脚本沙箱 + 专业级 Office 三件套引擎
+- 内置 `run_project_script` 静默计算沙箱：直接复用内嵌 Node.js 与离线 **`xlsx` / `exceljs` / `docx`** 三套办公库（零外装开箱即可跑统计、清洗、核对与批量生成专业文档表格），并自动探测本机 Python，严格剥离环境变量密钥与危险系统调用。
+- 原生专业导出：**Word（`.docx` 封面/目录/页眉页码/自适应真表格/本地插图与真实红头母版套版）**、**Excel（`.xlsx` 多 Sheet/真实公式与缓存预计算/异常标红）**、**PPT（`.pptx` 10 套视觉版式含指标卡/条形图/时间线/四象限矩阵与版式密度自检）** 与离线单文件 HTML，产出自动同步至右侧项目文件栏。
 
-### 3. 本地混合向量知识库与精准原文溯源
-- 基于 Node.js 原生 `node:sqlite` 内建混合检索（关键词 + Embedding 语义向量 + 可选 Rerank + 扫描件 PDF 视觉模型识别），支持公网 API 与校内免密钥本地算力盒子。
+### 3. 卡片网格混合向量知识库、极简记忆与精准溯源
+- 全宽卡片网格知识库总览 + 文档详情页，基于 Node.js 原生 `node:sqlite` + FTS5 内建混合检索（关键词 + Embedding 语义向量 + 可选 Rerank + 扫描件 PDF 视觉模型识别），支持公网 API 与校内免密钥本地算力盒子；极简「设置 → 个人记忆」支持按当前话题相关度召回与 1 跳扩展。
 - 完整支持 `.pdf`（含中文文字与扫描件）、`.docx`/`.doc`、`.xlsx`/`.xls`、`.pptx`、`.csv`/`.txt`/`.md`/`.html` 全格式解析；支持连续章节无重叠精读（`read_knowledge_base_file`），回答底部附可点击「参考来源」芯片，点击直达右侧原文高亮段落，并自动过滤低相关噪声文档。
 
 ### 4. MCP 连接器中心、高速联网与 IM 通道
@@ -65,7 +65,7 @@
 
 ### 方式一：直接安装 Windows 桌面端（推荐）
 
-前往 [**Releases 页面**](https://github.com/junlong-cloud/telo/releases/latest) 下载最新的 `Telo-Setup-x.y.z.exe` 双击安装即可（内嵌 Node.js 24、SQLite 与离线 `xlsx`，无需安装任何运行环境）。
+前往 [**Releases 页面**](https://github.com/junlong-cloud/telo/releases/latest) 下载最新的 `Telo-Setup-x.y.z.exe` 双击安装即可（内嵌 Node.js 24、SQLite 与离线 `xlsx / exceljs / docx`，无需安装任何运行环境）。
 
 首次打开支持本机个人模式开箱使用，内置默认管理员账号：`admin` / `admin123`（可在设置中修改或注册新账号）。在 **「设置 → 模型」** 中填入任意 OpenAI 兼容 / Anthropic / DeepSeek / 通义千问 / 硅基流动等模型密钥即可开始使用。
 
@@ -97,7 +97,7 @@ docker compose up -d --build
 
 ```bash
 npm run build
-npm --workspace=@teachcub/desktop run dist:win
+npm --workspace=@telo/desktop run dist:win
 ```
 
 ---

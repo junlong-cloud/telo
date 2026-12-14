@@ -499,15 +499,30 @@ test('Suite 51: Telo v0.13.0 Security Hardening (KB Auth, Engine Key Isolation, 
 
     // ------------------------------------------------------------------
     // 7. L-03: Channel honors settings.defaultPermission === 'ask' (no silent writes!)
+    // (Use a specialist DM such as 文档助手 since v0.15.0 slimmed telo-bot to orchestration-only tools.)
     // ------------------------------------------------------------------
+    const botsForAsk = (await reqJson(baseUrl, 'GET', '/api/bots', teacherCookie)).data.bots as Array<{
+      id: string;
+      slug: string;
+    }>;
+    const docWriterBot = botsForAsk.find((b) => b.slug === 'doc-writer');
+    assert.ok(docWriterBot, 'doc-writer specialist bot must exist');
+    const createDmRes = await reqJson(baseUrl, 'POST', '/api/channels', teacherCookie, {
+      name: '权限审批验证通道',
+      memberBotIds: [docWriterBot.id],
+      projectId: teacherProjId
+    });
+    assert.ok(createDmRes.status === 200 || createDmRes.status === 201, `Create doc-writer DM failed: ${createDmRes.status}`);
+    const writerDm = createDmRes.data.channel as { id: string };
+
     assert.equal(
       (await reqJson(baseUrl, 'PATCH', '/api/settings', teacherCookie, { defaultPermission: 'ask' })).status,
       200
     );
-    // Bind teacher's project to the DM channel
+    // Bind teacher's project to the specialist DM channel
     assert.equal(
       (
-        await reqJson(baseUrl, 'PATCH', `/api/channels/${teloDm.id}`, teacherCookie, {
+        await reqJson(baseUrl, 'PATCH', `/api/channels/${writerDm.id}`, teacherCookie, {
           projectId: teacherProjId
         })
       ).status,
@@ -515,7 +530,7 @@ test('Suite 51: Telo v0.13.0 Security Hardening (KB Auth, Engine Key Isolation, 
     );
 
     // Send prompt WITHOUT explicit permission field -> must pause and emit approval_required!
-    const askStreamPromise = fetch(`${baseUrl}/api/channels/${teloDm.id}/messages`, {
+    const askStreamPromise = fetch(`${baseUrl}/api/channels/${writerDm.id}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: teacherCookie },
       body: JSON.stringify({ content: 'TRIGGER_WRITE_TOOL 请帮我写一个文件' })

@@ -14,10 +14,13 @@ import type {
   ScanProviderModelsResponse,
   StorageInfoDTO,
   ThinkingLevel,
-  UserSettingsDTO
+  UserSettingsDTO,
+  WikiConflictDTO,
+  WikiPageDTO
 } from '@teachcub/shared';
 import {
   Activity,
+  AlertTriangle,
   BookMarked,
   BookOpen,
   Brain,
@@ -28,6 +31,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileText,
   FolderOpen,
   HelpCircle,
   Info,
@@ -40,6 +44,7 @@ import {
   RefreshCw,
   RotateCcw,
   ScanSearch,
+  Search,
   Sparkles,
   Trash2,
   X,
@@ -83,6 +88,7 @@ export type SettingsTab =
   | 'im'
   | 'kb-engine'
   | 'instructions'
+  | 'memory'
   | 'about';
 
 interface SettingsModalProps {
@@ -95,6 +101,9 @@ interface SettingsModalProps {
   knowledgeBases: KnowledgeBaseDTO[];
   kbEngine: KbEngineStatusDTO | null;
   projects: ProjectDTO[];
+  wikiPages?: WikiPageDTO[];
+  pendingConflicts?: WikiConflictDTO[];
+  onRefreshWiki?: () => Promise<void>;
   onClose: () => void;
   onUpdateSettings: (patch: Partial<UserSettingsDTO>) => Promise<void>;
   onReplaceSettings: (next: UserSettingsDTO) => void;
@@ -153,6 +162,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   knowledgeBases,
   kbEngine,
   projects,
+  wikiPages = [],
+  pendingConflicts = [],
+  onRefreshWiki,
   onClose,
   onUpdateSettings,
   onReplaceSettings,
@@ -169,13 +181,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [confirmResetInst, setConfirmResetInst] = useState(false);
   const [resettingInstructions, setResettingInstructions] = useState(false);
 
-  // Explicit memories state (never render backend implicit items)
+  // Unified minimalist personal memories state (v0.14.0)
   const [explicitMemories, setExplicitMemories] = useState<MemoryItemDTO[]>([]);
   const [loadingMemories, setLoadingMemories] = useState(false);
+  const [memorySearch, setMemorySearch] = useState('');
   const [addingMemory, setAddingMemory] = useState(false);
   const [newMemoryText, setNewMemoryText] = useState('');
   const [savingMemory, setSavingMemory] = useState(false);
   const [deletingMemoryId, setDeletingMemoryId] = useState<string | null>(null);
+  const [confirmClearAllMemories, setConfirmClearAllMemories] = useState(false);
+  const [clearingAllMemories, setClearingAllMemories] = useState(false);
+  const [resolvingConflictId, setResolvingConflictId] = useState<string | null>(null);
 
   // KB Engine config state
   const [localEngine, setLocalEngine] = useState<KbEngineStatusDTO | null>(kbEngine);
@@ -328,9 +344,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!open || tab !== 'instructions') return;
+    if (!open || (tab !== 'memory' && tab !== 'instructions')) return;
     void loadMemories();
-  }, [open, tab, loadMemories]);
+    void onRefreshWiki?.();
+  }, [open, tab, loadMemories, onRefreshWiki]);
 
   useEffect(() => {
     if (!open || tab !== 'kb-engine') return;
@@ -577,6 +594,56 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onNotify(err instanceof ApiError ? err.message : '删除记忆失败', 'error');
     } finally {
       setDeletingMemoryId(null);
+    }
+  };
+
+  const handleDeleteWikiMemory = async (page: WikiPageDTO) => {
+    setDeletingMemoryId(page.id);
+    try {
+      await api.deleteWikiPage(page.id);
+      await onRefreshWiki?.();
+      onNotify(`已删除记忆「${page.title}」`);
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : '删除记忆失败', 'error');
+    } finally {
+      setDeletingMemoryId(null);
+    }
+  };
+
+  const handleClearAllMemories = async () => {
+    setClearingAllMemories(true);
+    try {
+      const res = await api.clearAllMemories();
+      setExplicitMemories([]);
+      setConfirmClearAllMemories(false);
+      await onRefreshWiki?.();
+      onNotify(`已清空 ${res.clearedCount} 条个人记忆`);
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : '清空记忆失败', 'error');
+    } finally {
+      setClearingAllMemories(false);
+    }
+  };
+
+  const handleResolveMemoryConflict = async (
+    conflict: WikiConflictDTO,
+    action: 'replace' | 'keep' | 'outdated'
+  ) => {
+    setResolvingConflictId(conflict.id);
+    try {
+      await api.resolveWikiConflict(conflict.id, { action });
+      await onRefreshWiki?.();
+      onNotify(
+        action === 'replace'
+          ? '已采用新口径更新记忆'
+          : action === 'keep'
+            ? '已保留原记忆口径'
+            : '已标记旧口径过时并更新'
+      );
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : '处理记忆冲突失败', 'error');
+    } finally {
+      setResolvingConflictId(null);
     }
   };
 
@@ -864,7 +931,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'connectors', label: '连接器', icon: <Plug size={15} /> },
     { id: 'im', label: 'IM 通信', icon: <MessageSquare size={15} /> },
     { id: 'kb-engine', label: '知识库检索模型', icon: <Database size={15} /> },
-    { id: 'instructions', label: '全局指令与记忆', icon: <Brain size={15} /> },
+    { id: 'instructions', label: '全局指令', icon: <FileText size={15} /> },
+    { id: 'memory', label: '个人记忆', icon: <Brain size={15} /> },
     { id: 'about', label: '应用与更新', icon: <Info size={15} /> }
   ];
 
@@ -892,6 +960,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             >
               {item.icon}
               <span>{item.label}</span>
+              {item.id === 'memory' && pendingConflicts.length > 0 && (
+                <span
+                  aria-label={`${pendingConflicts.length} 项待确认记忆冲突`}
+                  className="telo-nav-badge"
+                  style={{ marginLeft: 'auto' }}
+                >
+                  {pendingConflicts.length}
+                </span>
+              )}
               {item.id === 'about' && hasAvailableUpdate && (
                 <span
                   aria-label="有可用新版本"
@@ -2221,85 +2298,215 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 </div>
               </div>
+            </>
+          )}
 
-              {/* Prototype-Style Dual White Card Memory Module */}
-              <div className="memory-panel-surface">
-                {/* Card 1: Memory Switch + Explanation */}
-                <div className="memory-card-white">
-                  <div className="memory-head-row">
-                    <span className="memory-brain-icon">
-                      <Brain size={20} />
-                    </span>
-                    <button
-                      type="button"
-                      className={`switch blue ${settings.memoryEnabled ? 'on' : ''}`}
-                      role="switch"
-                      aria-checked={settings.memoryEnabled}
-                      aria-label="开启或关闭个人记忆"
-                      onClick={() =>
-                        void onUpdateSettings({ memoryEnabled: !settings.memoryEnabled })
-                      }
-                    />
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 15.5,
-                      fontWeight: 650,
-                      color: 'var(--ds-text-primary)',
-                      marginTop: 2
-                    }}
-                  >
-                    记忆
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 12.6,
-                      lineHeight: 1.65,
-                      color: 'var(--ds-text-muted)'
-                    }}
-                  >
-                    开启后，Telo 会保存你要求记住的信息，并自动从对话中提取内容以在后续对话中提供更个性化的体验，以下是你主动要求记忆的内容。
-                  </div>
+          {tab === 'memory' && (() => {
+            const globalWikiMemories = wikiPages.filter((w) => !w.botId);
+            const q = memorySearch.trim().toLowerCase();
+            type UnifiedMemRow =
+              | { kind: 'explicit'; id: string; title: string; body: string; updatedAt: string; raw: MemoryItemDTO }
+              | { kind: 'distilled'; id: string; title: string; body: string; tags: string[]; updatedAt: string; raw: WikiPageDTO };
+            const combinedRows: UnifiedMemRow[] = [
+              ...explicitMemories.map((m) => ({
+                kind: 'explicit' as const,
+                id: m.id,
+                title: '',
+                body: m.content,
+                updatedAt: m.updatedAt || m.createdAt,
+                raw: m
+              })),
+              ...globalWikiMemories.map((w) => ({
+                kind: 'distilled' as const,
+                id: w.id,
+                title: w.title,
+                body: (w.summary || w.content || '').replace(/[#>*`]+/g, '').trim().slice(0, 220),
+                tags: w.tags || [],
+                updatedAt: w.updatedAt || w.createdAt,
+                raw: w
+              }))
+            ].sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+
+            const filteredRows = q
+              ? combinedRows.filter(
+                  (r) =>
+                    r.title.toLowerCase().includes(q) ||
+                    r.body.toLowerCase().includes(q) ||
+                    (r.kind === 'distilled' && r.tags.some((t) => t.toLowerCase().includes(q)))
+                )
+              : combinedRows;
+
+            return (
+              <>
+                <div className="settings-section-head">
+                  <h2>个人记忆</h2>
+                  <p>
+                    记录你的岗位、课程、格式偏好与已确认口径。平时安静在后台按对话主题精准召回，不占用独立主界面；对话中也可以直接让助手记住、修改或忘掉某条信息。
+                  </p>
                 </div>
 
-                {/* Card 2: Explicit User Memories List / Clean Empty Guide */}
-                {loadingMemories && explicitMemories.length === 0 ? (
-                  <div
-                    className="memory-empty-card"
-                    style={{ opacity: settings.memoryEnabled ? 1 : 0.55 }}
-                  >
-                    <Loader2 size={18} className="spin" color="var(--brand)" />
-                    <div style={{ fontSize: 12.5, color: 'var(--ds-text-muted)' }}>
-                      正在加载你主动要求记忆的内容...
+                <div className="memory-panel-surface">
+                  {/* Card 1: Minimal Switch Header */}
+                  <div className="memory-card-white">
+                    <div className="memory-head-row">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                        <span className="memory-brain-icon">
+                          <Brain size={18} />
+                        </span>
+                        <div>
+                          <div style={{ fontSize: 14.5, fontWeight: 620, color: 'var(--ds-text-primary)' }}>
+                            启用个人记忆
+                          </div>
+                          <div style={{ fontSize: 12.2, color: 'var(--ds-text-muted)', marginTop: 2 }}>
+                            当前共 {combinedRows.length} 条记忆 · 仅你本人可见，按当前话题相关性自动匹配
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className={`switch blue ${settings.memoryEnabled ? 'on' : ''}`}
+                        role="switch"
+                        aria-checked={settings.memoryEnabled}
+                        aria-label="开启或关闭个人记忆"
+                        onClick={() =>
+                          void onUpdateSettings({ memoryEnabled: !settings.memoryEnabled })
+                        }
+                      />
                     </div>
                   </div>
-                ) : explicitMemories.length > 0 || addingMemory ? (
+
+                  {/* Optional Pending Conflicts Card (only visible when real conflicts exist) */}
+                  {pendingConflicts.length > 0 && (
+                    <div className="memory-card-white" style={{ borderColor: 'var(--brand-border)' }}>
+                      <div className="settings-card-head">
+                        <span className="settings-card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <AlertTriangle size={14} color="var(--brand-text)" />
+                          待确认的口径变化 ({pendingConflicts.length})
+                        </span>
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                        {pendingConflicts.map((c) => {
+                          const busy = resolvingConflictId === c.id;
+                          return (
+                            <div key={c.id} className="memory-item-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+                              <div style={{ fontSize: 12.8, fontWeight: 600, color: 'var(--ds-text-primary)' }}>
+                                {c.pageTitle} · {c.fieldLabel}
+                              </div>
+                              <div style={{ fontSize: 12.2, color: 'var(--ds-text-secondary)', display: 'flex', flexDirection: 'column', gap: 3 }}>
+                                <span>原记录：{c.oldValue}</span>
+                                <span style={{ color: 'var(--brand-text)', fontWeight: 550 }}>新提及：{c.suggestedValue}</span>
+                              </div>
+                              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                <button
+                                  type="button"
+                                  className="btn xs primary"
+                                  disabled={busy}
+                                  onClick={() => void handleResolveMemoryConflict(c, 'replace')}
+                                >
+                                  采用新值
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn xs"
+                                  disabled={busy}
+                                  onClick={() => void handleResolveMemoryConflict(c, 'keep')}
+                                >
+                                  保留原值
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn xs ghost"
+                                  disabled={busy}
+                                  onClick={() => void handleResolveMemoryConflict(c, 'outdated')}
+                                >
+                                  旧版已过时
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Card 2: Unified Minimalist List with Search, Add, Single Delete & Clear All */}
                   <div
                     className="memory-card-white"
                     style={{ opacity: settings.memoryEnabled ? 1 : 0.55 }}
                   >
-                    <div className="settings-card-head">
-                      <span className="settings-card-title">
-                        你主动要求记忆的内容 ({explicitMemories.length})
-                      </span>
-                      {!addingMemory && (
-                        <button
-                          type="button"
-                          className="btn sm"
-                          onClick={() => setAddingMemory(true)}
-                        >
-                          <Plus size={13} />
-                          添加记忆
-                        </button>
-                      )}
+                    <div className="settings-card-head" style={{ gap: 8, flexWrap: 'wrap' }}>
+                      <div style={{ position: 'relative', flex: '1 1 200px', minWidth: 160 }}>
+                        <Search
+                          size={13}
+                          style={{
+                            position: 'absolute',
+                            left: 10,
+                            top: '50%',
+                            transform: 'translateY(-50%)',
+                            color: 'var(--ds-text-faint)'
+                          }}
+                        />
+                        <input
+                          type="text"
+                          className="field-input"
+                          style={{ paddingLeft: 30, height: 32, fontSize: 12.5 }}
+                          placeholder="搜索个人记忆..."
+                          value={memorySearch}
+                          onChange={(e) => setMemorySearch(e.target.value)}
+                        />
+                      </div>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        {!addingMemory && (
+                          <button
+                            type="button"
+                            className="btn sm primary"
+                            onClick={() => setAddingMemory(true)}
+                          >
+                            <Plus size={13} />
+                            添加记忆
+                          </button>
+                        )}
+                        {combinedRows.length > 0 && (
+                          confirmClearAllMemories ? (
+                            <>
+                              <button
+                                type="button"
+                                className="btn sm danger"
+                                disabled={clearingAllMemories}
+                                onClick={() => void handleClearAllMemories()}
+                              >
+                                {clearingAllMemories && <Loader2 size={12} className="spin" />}
+                                确认清空
+                              </button>
+                              <button
+                                type="button"
+                                className="btn sm"
+                                disabled={clearingAllMemories}
+                                onClick={() => setConfirmClearAllMemories(false)}
+                              >
+                                取消
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn sm"
+                              onClick={() => setConfirmClearAllMemories(true)}
+                            >
+                              <Trash2 size={13} />
+                              清空全部
+                            </button>
+                          )
+                        )}
+                      </div>
                     </div>
 
                     {addingMemory && (
-                      <form className="memory-add-form" onSubmit={handleCreateMemory}>
+                      <form className="memory-add-form" onSubmit={handleCreateMemory} style={{ marginBottom: 10 }}>
                         <textarea
                           className="field-textarea"
                           style={{ minHeight: 68 }}
-                          placeholder="输入希望 Telo 长期记住的内容，例如：我主讲《数据结构与算法》，平时偏好表格与分点输出…"
+                          placeholder="输入希望 Telo 长期记住的内容，例如：我主讲《人工智能技术应用》，偏好先给结论再用分点列出依据…"
                           value={newMemoryText}
                           onChange={(e) => setNewMemoryText(e.target.value)}
                           autoFocus
@@ -2329,34 +2536,57 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </form>
                     )}
 
-                    {explicitMemories.length > 0 && (
+                    {loadingMemories && combinedRows.length === 0 ? (
+                      <div style={{ padding: '26px 12px', textAlign: 'center', color: 'var(--ds-text-muted)', fontSize: 12.6 }}>
+                        <Loader2 size={16} className="spin" color="var(--brand)" style={{ marginBottom: 6 }} />
+                        <div>正在加载个人记忆...</div>
+                      </div>
+                    ) : filteredRows.length === 0 ? (
+                      <div style={{ padding: '28px 14px', textAlign: 'center', color: 'var(--ds-text-muted)' }}>
+                        <BookMarked size={20} style={{ opacity: 0.6, marginBottom: 6 }} />
+                        <div style={{ fontSize: 13, fontWeight: 560, color: 'var(--ds-text-primary)' }}>
+                          {q ? `没有找到包含「${memorySearch}」的记忆` : '还没有个人记忆'}
+                        </div>
+                        <div style={{ fontSize: 12.2, marginTop: 4 }}>
+                          {q
+                            ? '试试换个关键词，或清空搜索查看全部记忆。'
+                            : '点击右上角「添加记忆」，或在对话里直接说“记住我主讲某某课程”即可自动沉淀。'}
+                        </div>
+                      </div>
+                    ) : (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                        {explicitMemories.map((m) => (
-                          <div key={m.id} className="memory-item-row">
+                        {filteredRows.map((row) => (
+                          <div key={`${row.kind}-${row.id}`} className="memory-item-row">
                             <div style={{ minWidth: 0, flex: 1 }}>
-                              <div style={{ color: 'var(--ds-text-primary)', whiteSpace: 'pre-wrap' }}>
-                                {m.content}
+                              {row.title && (
+                                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--ds-text-primary)', marginBottom: 2 }}>
+                                  {row.title}
+                                </div>
+                              )}
+                              <div style={{ color: row.title ? 'var(--ds-text-secondary)' : 'var(--ds-text-primary)', whiteSpace: 'pre-wrap', fontSize: 12.8, lineHeight: 1.55 }}>
+                                {row.body}
                               </div>
-                              <div
-                                style={{
-                                  fontSize: 11,
-                                  color: 'var(--ds-text-faint)',
-                                  marginTop: 3
-                                }}
-                              >
-                                {formatRelativeTime(m.updatedAt || m.createdAt) || '刚刚'}
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 5, fontSize: 11.2, color: 'var(--ds-text-faint)', flexWrap: 'wrap' }}>
+                                <span className="badge" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                                  {row.kind === 'explicit' ? '手动添加' : '自动提取'}
+                                </span>
+                                <span>{formatRelativeTime(row.updatedAt) || '刚刚'}</span>
                               </div>
                             </div>
                             <button
                               type="button"
                               className="icon-btn danger"
-                              style={{ width: 24, height: 24 }}
-                              disabled={deletingMemoryId === m.id}
-                              onClick={() => void handleDeleteMemory(m)}
+                              style={{ width: 26, height: 26, flexShrink: 0 }}
+                              disabled={deletingMemoryId === row.id}
+                              onClick={() =>
+                                void (row.kind === 'explicit'
+                                  ? handleDeleteMemory(row.raw)
+                                  : handleDeleteWikiMemory(row.raw))
+                              }
                               title="删除这条记忆"
                               aria-label="删除这条记忆"
                             >
-                              {deletingMemoryId === m.id ? (
+                              {deletingMemoryId === row.id ? (
                                 <Loader2 size={12} className="spin" />
                               ) : (
                                 <Trash2 size={13} />
@@ -2367,49 +2597,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                     )}
                   </div>
-                ) : (
-                  <div
-                    className="memory-empty-card"
-                    style={{ opacity: settings.memoryEnabled ? 1 : 0.55 }}
-                  >
-                    <span className="memory-empty-icon">
-                      <BookMarked size={22} />
-                    </span>
-                    <div
-                      style={{
-                        fontSize: 13.5,
-                        fontWeight: 580,
-                        color: 'var(--ds-text-primary)'
-                      }}
-                    >
-                      你主动要求记忆的内容 (0)
-                    </div>
-                    <div
-                      style={{
-                        fontSize: 12.6,
-                        lineHeight: 1.65,
-                        color: 'var(--ds-text-muted)',
-                        maxWidth: 380
-                      }}
-                    >
-                      Telo 会自动从对话中提取内容优化回复，
-                      <br />
-                      你主动要求记忆的内容会展示在这里。
-                    </div>
-                    <button
-                      type="button"
-                      className="btn sm"
-                      style={{ marginTop: 4 }}
-                      onClick={() => setAddingMemory(true)}
-                    >
-                      <Plus size={13} />
-                      添加记忆
-                    </button>
-                  </div>
-                )}
-              </div>
-            </>
-          )}
+                </div>
+              </>
+            );
+          })()}
 
           {tab === 'skills' && (
             <>
@@ -2460,7 +2651,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ? `v${desktopInfo.version.replace(/^v/i, '')}`
                     : health?.version
                       ? `v${health.version.replace(/^v/i, '')}`
-                      : 'v0.13.0'}
+                      : 'v0.15.0'}
                 </span>
               </div>
 
@@ -2471,7 +2662,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="settings-row">
                     <div className="settings-row-info">
                       <div className="settings-row-label">
-                        当前桌面端版本：v{desktopInfo?.version || '0.13.0'}
+                        当前桌面端版本：v{desktopInfo?.version || '0.15.0'}
                       </div>
                       <div className="storage-path-sub">
                         {updateState?.message ||

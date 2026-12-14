@@ -73,11 +73,49 @@ export function createMemoryForUser(
   return mapMemoryRow(created);
 }
 
+const TRANSIENT_MEMORY_NOISE_RE =
+  /\[测试\]|【测试】|测试一下|测试用|单元测试|压测|演练|假装你是|假设你是|角色扮演|扮演成|cosplay|示例\s*demo/i;
+
+export function tokenizeMemoryQuery(raw: string): string[] {
+  const clean = (raw || '').toLowerCase().trim();
+  if (!clean) return [];
+  const tokens = new Set<string>();
+  // Alphanumeric words >= 2 chars
+  const latin = clean.match(/[a-z0-9_.-]{2,}/g) || [];
+  for (const w of latin) tokens.add(w);
+  // CJK segments -> whole segment + sliding 2-gram & 3-gram for accurate Chinese topic matching
+  const cjkSegs = clean.match(/[\u4e00-\u9fa5]{2,}/g) || [];
+  for (const seg of cjkSegs) {
+    if (seg.length <= 6) tokens.add(seg);
+    const maxLen = Math.min(seg.length, 24);
+    for (let i = 0; i <= maxLen - 2; i += 1) {
+      tokens.add(seg.slice(i, i + 2));
+      if (i + 3 <= maxLen) tokens.add(seg.slice(i, i + 3));
+    }
+  }
+  return Array.from(tokens).slice(0, 64);
+}
+
+export function scoreTextByMemoryTokens(text: string, tokens: string[]): number {
+  if (!text || tokens.length === 0) return 0;
+  const lower = text.toLowerCase();
+  let score = 0;
+  let hits = 0;
+  for (const tok of tokens) {
+    if (lower.includes(tok)) {
+      hits += 1;
+      score += tok.length >= 3 ? 2.4 : 1.1;
+    }
+  }
+  return hits > 0 ? score : 0;
+}
+
 export function loadMemoryPromptBlock(
   appDb: AppDatabase,
   tenantId: string,
   userId: string,
-  memoryEnabled: boolean
+  memoryEnabled: boolean,
+  queryContext?: string
 ): string {
   if (!memoryEnabled) return '';
 
@@ -86,22 +124,42 @@ export function loadMemoryPromptBlock(
       `SELECT * FROM user_memories
        WHERE tenant_id = ? AND user_id = ?
        ORDER BY CASE WHEN kind = 'explicit' THEN 0 ELSE 1 END, updated_at DESC
-       LIMIT 25`
+       LIMIT 100`
     )
     .all(tenantId, userId) as unknown as MemoryRow[];
 
   if (rows.length === 0) return '';
 
-  const explicit = rows.filter(r => r.kind === 'explicit');
-  const implicit = rows.filter(r => r.kind === 'implicit');
+  const tokens = queryContext ? tokenizeMemoryQuery(queryContext) : [];
+  const rankRows = (list: MemoryRow[], cap: number): MemoryRow[] => {
+    if (tokens.length === 0 || list.length <= cap) return list.slice(0, cap);
+    const scored = list.map((row, idx) => {
+      const rel = scoreTextByMemoryTokens(row.content, tokens);
+      // Small recency tie-breaker (list is already sorted newest-first)
+      const recencyBonus = Math.max(0, 0.5 - idx * 0.01);
+      return { row, score: rel + recencyBonus, rel };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, cap).map((s) => s.row);
+  };
+
+  const explicit = rankRows(
+    rows.filter((r) => r.kind === 'explicit'),
+    12
+  );
+  const implicit = rankRows(
+    rows.filter((r) => r.kind === 'implicit'),
+    6
+  );
+
   const lines: string[] = ['## 用户个人长期记忆（仅用于个性化配合当前用户）'];
   if (explicit.length > 0) {
     lines.push('用户主动要求记住的内容：');
-    explicit.forEach(m => lines.push(`- ${m.content}`));
+    explicit.forEach((m) => lines.push(`- ${m.content}`));
   }
   if (implicit.length > 0) {
-    lines.push('历史对话中自动提取的背景偏好：');
-    implicit.slice(0, 10).forEach(m => lines.push(`- ${m.content}`));
+    lines.push('与当前话题相关的背景偏好：');
+    implicit.forEach((m) => lines.push(`- ${m.content}`));
   }
   return lines.join('\n');
 }
@@ -117,6 +175,7 @@ export function extractMemoriesFromTurn(
   if (!memoryEnabled) return [];
   const text = userContent.trim();
   if (!text) return [];
+  if (TRANSIENT_MEMORY_NOISE_RE.test(text)) return [];
 
   const saved: MemoryItemDTO[] = [];
 
@@ -185,6 +244,29 @@ export function createMemoriesRouter(appDb: AppDatabase): Router {
       return;
     }
     res.status(201).json({ memory: created });
+  });
+
+  router.delete('/memories', (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const memInfo = appDb.db
+      .prepare('DELETE FROM user_memories WHERE tenant_id = ? AND user_id = ?')
+      .run(user.tenantId, user.id);
+    // Also clear global auto-extracted personal memory entries (preserving bot-scoped specialist experience notes)
+    const globalPages = appDb.db
+      .prepare(
+        `SELECT id FROM wiki_pages WHERE tenant_id = ? AND user_id = ? AND (bot_id IS NULL OR bot_id = '')`
+      )
+      .all(user.tenantId, user.id) as Array<{ id: string }>;
+    for (const pg of globalPages) {
+      appDb.db.prepare('DELETE FROM wiki_sources WHERE page_id = ? AND tenant_id = ?').run(pg.id, user.tenantId);
+      appDb.db.prepare('DELETE FROM wiki_conflicts WHERE page_id = ? AND tenant_id = ?').run(pg.id, user.tenantId);
+      appDb.db.prepare('DELETE FROM wiki_revisions WHERE page_id = ? AND tenant_id = ?').run(pg.id, user.tenantId);
+      appDb.db.prepare('DELETE FROM wiki_pages WHERE id = ? AND tenant_id = ?').run(pg.id, user.tenantId);
+    }
+    res.json({
+      ok: true,
+      clearedCount: Number(memInfo.changes || 0) + globalPages.length
+    });
   });
 
   router.delete('/memories/:id', (req: AuthedRequest, res) => {

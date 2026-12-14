@@ -295,7 +295,15 @@ function scoreChunk(content: string, query: string, terms: string[], fileName = 
   let contentHits = 0;
   const trimmedQ = query.trim().toLowerCase();
   if (trimmedQ.length >= 2 && lc.includes(trimmedQ)) {
-    score += 8;
+    let freq = 0;
+    let pos = 0;
+    while (freq < 6) {
+      const idx = lc.indexOf(trimmedQ, pos);
+      if (idx === -1) break;
+      freq += 1;
+      pos = idx + trimmedQ.length;
+    }
+    score += 8 + Math.min(3.2, Math.max(0, freq - 1) * 0.8);
     contentHits += 2;
   }
   for (const t of terms) {

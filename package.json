@@ -1,6 +1,6 @@
 {
   "name": "teachcub-web",
-  "version": "0.13.0",
+  "version": "0.15.0",
   "private": true,
   "type": "module",
   "workspaces": [
@@ -15,6 +15,7 @@
     "build": "npm --workspace=@teachcub/shared run build && npm --workspace=@teachcub/server run build && npm --workspace=@teachcub/web run build",
     "typecheck": "npm --workspace=@teachcub/shared run typecheck && npm --workspace=@teachcub/server run typecheck && npm --workspace=@teachcub/web run typecheck",
     "test": "npm --workspace=@teachcub/server run test",
+    "test:e2e": "node scripts/e2e-regression.mjs",
     "eval": "npm --workspace=@teachcub/server run eval"
   },
   "devDependencies": {

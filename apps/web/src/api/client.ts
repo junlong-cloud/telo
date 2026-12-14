@@ -605,6 +605,10 @@ export const api = {
     requestJson<{ ok: true }>(`/api/memories/${encodeURIComponent(id)}`, {
       method: 'DELETE'
     }),
+  clearAllMemories: () =>
+    requestJson<{ ok: true; clearedCount: number }>('/api/memories', {
+      method: 'DELETE'
+    }),
 
   // v0.3.0: Multimodal Preview, Annotations & Snapshots
   getProjectFilePreview: (projectId: string, fileId: string) =>

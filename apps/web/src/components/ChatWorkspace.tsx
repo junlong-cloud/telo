@@ -225,6 +225,8 @@ const TOOL_LABELS: Record<string, string> = {
   manage_task_checklist: '任务进度',
   ask_clarification: '补充确认',
   load_skill_guide: '启用技能',
+  read_skill_reference: '读取参考模板',
+  update_project_context: '更新项目口径卡',
   read_skill: '启用技能',
   read_chat_attachment: '读取对话附件',
   delegate_to_bot: '协同分工',

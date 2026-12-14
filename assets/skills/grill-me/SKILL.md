@@ -1,118 +1,25 @@
 ---
-name: 方案拷问
-description: "Use when 用户要动笔写方案、申报书、评估材料之前，先被逐轮追问到没有含糊地带。"
-tags: [对抗质询, 方案打磨, 申报预审, 追问漏洞, 决策澄清]
-version: 2.0.0
-author: "Rafael Zendron (rafaumeu) + Matt Pocock (mattpocock/skills, grilling) + Hermes Agent"
-license: MIT
-platforms: [linux, macos, windows]
-metadata:
-  hermes:
-    tags: [planning, adversarial, interview, decision-tree, pre-implementation, review, alignment]
-    related_skills: [requesting-code-review, subagent-driven-development, test-driven-development]
+name: grill-me
+label: 方案压力追问与漏洞挑刺
+description: 以挑剔评委、甲方或一线落地负责人的视角对方案、申报书、产品规划或商业计划进行结构化压力测试，直击隐藏假设、逻辑漏洞与落地风险。
 ---
 
-# Grill Me
+# 方案压力追问与漏洞挑刺
 
-Stress-tests a plan through structured adversarial questioning before any
-code is written. Models the plan as a **design tree** — every decision
-branches into the decisions that hang off it — and interviews the user in
-rounds until every branch is resolved and nothing is silently assumed.
+目标：在方案交出去或砸资源开工之前，先把评委、领导或甲方一定会问倒你的软肋提前挖出来并给补救方案。
 
-Combines the phase discipline of the original with the frontier-rounds
-mechanic from mattpocock/skills' `grilling`.
+## 1. 挑刺前先读全原稿
+- 优先完整通读项目文件或上传的附件（不凭标题和前两段泛泛而谈）；
+- 明确本轮是「立项前防翻车追问」还是「送审前红队挑刺」。
 
-## When to Use
+## 2. 五维压力测试框架（抓真问题，不凑字数）
+1. **前提与目标脆弱点**：方案成立依赖哪些没验证的假设？如果关键前提不成立，整套方案会不会塌？
+2. **闭环与极端场景**：正常流程顺不顺、异常/缺数据/人员不配合/经费缩水时怎么兜底？
+3. **证据与数字自洽**：目标指标、预算、周期、人手之间算不算得平？有没有“拍脑袋拍出来的数字”？
+4. **边界与不做项**：范围是不是摊得太宽？有没有和现有系统/制度打架的地方？
+5. **评委/对手最狠的三问**：模拟现场答辩或高层质询，写出对方最可能追问的 3 个尖锐问题。
 
-- User says "grill me", "interview my plan", "stress test this idea"
-- Before complex work: auth flows, schema changes, migrations, payments
-- A plan has unresolved decisions or seems vague
-- Before `subagent-driven-development` decomposition
-
-Do NOT use for existing code (use `requesting-code-review`) or simple one-off
-tasks.
-
-## Prerequisites
-
-None. The skill works on any plan or raw idea.
-
-## Core Mechanic: Frontier Rounds
-
-Map the plan as a design tree. The **frontier** is every decision whose
-prerequisites are already settled — the questions you can ask NOW without
-guessing at answers you haven't heard yet.
-
-Work in **rounds**: ask the whole current frontier in one message, numbered,
-each question carrying your recommended answer. Then wait. A question whose
-answer depends on another question still open in this round belongs to a
-LATER round, not this one.
-
-Format each round like so:
-
-```
-❓ Q1 — <question title>: <question body, options if relevant>
-➡️ Recommendation: <your recommended answer + one-line why>
-
-❓ Q2 — <question title>: <question body>
-➡️ Recommendation: <...>
-```
-
-Each answer reshapes the tree: settled decisions push the frontier outward
-and unblock dependent questions. Recompute the frontier and ask the next
-round.
-
-**Facts are your job; decisions are the user's.** When a frontier question
-needs a fact from the environment (codebase, filesystem, config, docs), find
-it yourself with `search_files` / `read_file` / `terminal` — or dispatch a
-subagent via `delegate_task` for a heavy exploration. Never ask the user for
-anything you could look up. Don't block on an exploration: only the questions
-downstream of it wait; ask the rest of the frontier now.
-
-## Question Coverage (work these branches into the tree)
-
-**Understanding** — the real goal and boundaries:
-- What is the ACTUAL objective? What is explicitly IN and OUT of scope?
-- What are the constraints (time, tech, team, budget)? Who are the users?
-
-**Technical decisions** — for each architectural choice:
-- "Why this approach and not X?" / "What happens if Y fails?"
-- "What's the worst case?" / "How would you roll back?"
-- Cross-reference the existing codebase; if the project already has a
-  pattern for this, call it out.
-
-**Edge cases:**
-- "What happens if the user does Z?" / "What if dependency X goes down?"
-- "What if volume is 100x expected?" / "What are the security implications?"
-
-## Synthesis (when the frontier is empty)
-
-1. Summarize ALL decisions in bullet points
-2. List anything left open, and what is explicitly OUT of scope
-3. Ask: "Aligned? Should I start implementing, or adjust anything?"
-
-Do not act on the plan until the user confirms shared understanding.
-
-## Pitfalls
-
-1. **Asking questions out of dependency order.** A question that depends on
-   an unanswered question is a guess wearing a question mark. Keep it for a
-   later round.
-2. **Skipping the codebase.** Find facts in code with Hermes tools instead of
-   asking the user.
-3. **Accepting "I don't know" as final.** Suggest options, explain
-   trade-offs, make a recommendation.
-4. **Writing code during the interrogation.** Alignment only — code after the
-   explicit green light.
-5. **Being too agreeable.** Your job is to find problems. If everything looks
-   fine, look harder.
-6. **Not adapting to the user's language.** Interview in whatever language
-   the user speaks.
-
-## Verification
-
-- [ ] Every question in a round had all its prerequisites already settled
-- [ ] Provided a recommendation with each question
-- [ ] Explored the codebase for facts instead of asking the user
-- [ ] Frontier empty (no branch silently assumed) before synthesizing
-- [ ] Produced a clear summary of all decisions and open items
-- [ ] Confirmed user alignment before stopping
+## 3. 输出方式（克制、犀利、可落地）
+- **宁缺毋滥**：聚焦 3–6 个真正致命或高影响的问题，绝不为了显专业挑标点错字或凑 20 条无关意见；
+- 每条按「**问题定位 → 真出事会怎样 → 推荐补救/决策选项**」三句话讲透；
+- 若用户希望逐条讨论定调，一次只抛 1–2 个最核心的抉择问题并给推荐项，不一次甩一长串审讯清单。

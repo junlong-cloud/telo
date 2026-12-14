@@ -70,7 +70,7 @@ test('Suite 40: Desktop local folder mount, bidirectional sync, native path & we
     delete process.env.TELO_RUNTIME_TARGET;
     const webHealth = await apiReq<any>(baseUrl, '', 'GET', '/api/health');
     assert.equal(webHealth.status, 200);
-    assert.equal(webHealth.data.version, '0.13.0');
+    assert.equal(webHealth.data.version, '0.15.0');
     assert.equal(webHealth.data.runtimeTarget, 'web');
     assert.equal(webHealth.data.capabilities.localFolderMount, false);
     assert.equal(webHealth.data.capabilities.nativeOfficeOpen, false);
@@ -600,7 +600,12 @@ test('Suite 41 (v0.11.2): Desktop In-App Auto-Updater (semver, local folder, HTT
       const mgr = new WeChatILinkManager(wxBundle.appDb, fakeRuntime);
       mgr.startPoller(fakeBotId);
       const waitEnd = Date.now() + 5000;
-      while (sentPayloads.length === 0 && Date.now() < waitEnd) {
+      let okLog: { status: string; reply: string } | undefined;
+      while (Date.now() < waitEnd) {
+        okLog = wxBundle.appDb.db
+          .prepare('SELECT status, reply FROM im_message_logs WHERE bot_id = ? ORDER BY created_at DESC LIMIT 1')
+          .get(fakeBotId) as { status: string; reply: string } | undefined;
+        if (sentPayloads.length > 0 && okLog?.status === 'ok') break;
         await new Promise((r) => setTimeout(r, 80));
       }
       mgr.stopAll();
@@ -611,9 +616,6 @@ test('Suite 41 (v0.11.2): Desktop In-App Auto-Updater (semver, local folder, HTT
       assert.ok(
         String(sentPayloads[0]?.msg?.item_list?.[0]?.text_item?.text || '').includes('Telo 微信助手')
       );
-      const okLog = wxBundle.appDb.db
-        .prepare('SELECT status, reply FROM im_message_logs WHERE bot_id = ? ORDER BY created_at DESC LIMIT 1')
-        .get(fakeBotId) as { status: string; reply: string } | undefined;
       assert.equal(okLog?.status, 'ok');
     } finally {
       await new Promise<void>((resolve) => mockILink.close(() => resolve()));

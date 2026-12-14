@@ -4,6 +4,57 @@
 
 ---
 
+## [v0.15.0] — 2026-12-14（一线办公能力底座与 Office 三件套专业引擎大跃升：纯中文三层渐进技能 + 轻量化 SOUL 与总管解耦 + 并行多助手协作与共享口径卡 + 专业 Word/Excel/PPT 引擎）
+
+### 纯中文三层渐进技能体系（3-Layer Progressive Skills）
+- **清理冗余英文上游技能并纯中文化重整（`assets/skills/`、`assets/roles/`、`catalog.ts`、`THIRD_PARTY_NOTICES.md`）**：移除 12 项重复或偏工程化的上游英文技能，保留并精炼重整为 34 项纯中文可用技能（单篇 `SKILL.md` 全部控制在 1,850 字以内，清零全部不可执行的外部 `python scripts/` 假命令）。
+- **盘活配套规范与范例（`read_skill_reference`、`bot-intelligence.ts`、`pi-runtime.ts`、`ChatWorkspace.tsx`）**：新增 `read_skill_reference` 工具（严格防路径穿越并遵循租户禁用治理），让助手按需精读各技能 `references/` 目录中的体例、范例与校验清单；L1 摘要按助手岗位技能精准收敛，移除 1,550 字破坏性截断，并将内置助手统一归口至三层渐进技能体系（退役失效的 `roleAssetSlug` 双轨加载）。
+
+### 轻量化 SOUL、风险分级主动权与总管解耦（Bot Architecture Upgrade）
+- **14 位内置助手 SOUL 瘦身与风险分级主动权（`bots.ts`、`bot-intelligence.ts`）**：升级 `BUILTIN_PROMPT_VERSION = 15`，重写全部 14 位内置助手指令为 200–300 字高密度 `SOUL`（职责 + 品味与底线），并将原高摩擦硬门禁升级为「风险分级主动权」（简单可逆任务先直接交付，仅遇方向分岔或高风险修改才发问）。
+- **`Telo Bot` 编排解耦与 Office 能力全员下沉（`bots.ts`、`pi-runtime.ts`、`telo-chief-tools.ts`）**：为 `Telo Bot` 剥离 14 项重执行/写文件/Office/浏览器工具（收敛至 17 项轻量化只读与调度管理工具），专注拆活、并行派活、验收与汇总；将 Word/Excel/PPT 与脚本计算能力开放给全部业务专职助手，并平滑迁移存量库（完整保留用户自定义名称、模型与岗位备忘）。
+
+### 多助手并行协作、共享口径卡与真验收闭环（Multi-Bot Collaboration）
+- **项目共享口径卡（`project-context.md`、`project-context.ts`、`pi-runtime.ts`）**：新增 `update_project_context` 工具与四段式共享口径卡（已确认口径 / 核心数字与红线 / 基线文件索引 / 关键拍板记录），所有进入该项目的助手自动注入共享口径，且用户确认的澄清卡自动回写同步，避免跨助手重复发问或口径打架。
+- **并行扇出 + 对话附件透传 + 结构化交接 + 真 `doneMeans` 验收门（`pi-runtime.ts`、`bot-intelligence.ts`）**：`delegate_to_bot` 支持 `parallel: true` 受控并发扇出（上限 3 路，未指定则保持严格串行）；用户随消息上传的 `chat_attachments` 自动携带元数据与正文预览透传给被委派专家；群聊前序上下文升级为结构化交接包；`assessDelegationQuality` 升级为按 `doneMeans` 真实核验交付文件后缀、脚本实算与出处链接，未达标自动静默打回补修 1 轮。
+
+### Office 三件套专业引擎与桌面离线打包（Pro Office 3-Suite）
+- **专业 Word `.docx` 引擎与真母版套版（`office-engine.ts`、`pi-runtime.ts`）**：接入 `docx`，支持独立封面、自动目录提纲、页眉与「第 X 页 / 共 Y 页」页脚、固定比例列宽与防跨页断行真 Word 表格、引用/代码块、项目内本地插图，以及**真实 `.docx` 红头母版注入**（`templateFileName` 原样保留模板红头、页眉页脚与样式，自动替换 `{{TITLE}}`/`{{ORG}}`/`{{CONTENT}}` 等占位符，兼容 Word 拆分 runs）。
+- **专业 Excel `.xlsx` 引擎（`office-engine.ts`）**：接入 `exceljs`，支持多 Sheet 工作簿、真实 Excel 公式（`=` 开头自动写入公式并预计算缓存结果）、冻结首行与自动筛选、中文自适应列宽、百分比与数值格式、汇总行加粗与异常值自动标红/标黄。
+- **富视觉 PPT `.pptx` 引擎、密度自检与 16:9 预览同步升级（`pptx-studio.ts`、`packages/shared`、`PptxPreviewPane.tsx`、`global.css`）**：在原有 6 套版式基础上新增 **`kpi`（指标卡）、`chart`（原生条形/柱状图）、`timeline`（阶段时间线）、`matrix`（2×2 四象限矩阵）** 4 大视觉版式（支持完整解析/局部改页/大纲输出与 Web 日/夜间 16:9 预览），并新增 `auditPptxDeckLayout` 自动识别标题过长、要点溢出与连续 4 页纯文字并提醒优化。
+- **桌面端离线内置三套办公脚本库（`apps/desktop/scripts/prepare-build.mjs`、`project-sandbox.ts`）**：单文件离线打包 `xlsx`（`1.19 MB`）、`exceljs`（`1.13 MB`）、`docx`（`0.28 MB`）进桌面运行包 `sandbox-libs`，用户电脑零外装即可由助手静默运行专业表格与文档脚本。
+
+### 已核验范围（Verified）
+- 全仓 `typecheck`、生产构建、**26/26 服务端与桌面端集成测试（含新增 Suite 53A–53D 覆盖三层技能、`telo-bot` 解耦与迁移、共享口径卡/并行扇出/附件透传/真验收门、Word 套版/Excel 公式/PPT 四新版式与密度自检）**、**6/6 Harness 评测**、`npm run test:e2e` **10/10 自动化回归门禁**、新增 PPT 四大视觉版式 Playwright 实机检验与双轮独立视觉复核（**5/5 张日/夜间截图 0 P0 / 0 P1 / 0 P2**）、Windows 桌面端 `Telo-Setup-0.15.0.exe`（86.40 MB，`7za t` 418 文件校验通过、打包态离线三库实测通过、解包 `Telo.exe --smoke-test` `EXIT=0` / 服务 `983ms` 就绪 / `rendererErrors: []`）全部通过。
+
+---
+
+## [v0.14.0] — 2026-12-13（界面减法与大屏跃升：卡片网格知识库 + 极简个人记忆与相关度召回 + 全站宽屏治理 + 桌面端暗色零白闪秒开 + 自动化 E2E 门禁）
+
+### 知识库卡片网格重做（Card-Grid Knowledge Base）
+- **去掉二级侧栏与知识图谱，升级为全宽卡片网格总览（`LibraryPage.tsx`、`App.tsx`、`global.css`）**：点击左侧「知识库」后直接呈现全宽响应式卡片网格（1440px/1920px 自动排布 3–4 列），每张卡片直观展示范围标签（`官方内置 / 团队共享 / 个人库`）、文档数、更新时间、向量检索状态与 `···` 快捷菜单（支持「对话中选用 / 编辑名称与简介 / 重建语义向量 / 删除」）；点任意卡片平滑进入全宽文档详情页，顶部带「← 返回知识库」面包屑与独立文档搜索；完整保留引用原文芯片直达与「免费领取检索模型指南」跳转。
+
+### 个人记忆极简化与相关度召回（Minimalist Memory & Relevance Recall）
+- **个人记忆归位「设置 → 个人记忆」（`SettingsModal.tsx`、`App.tsx`、`SearchModal.tsx`）**：将原混在知识库二级栏的个人记忆/知识图谱入口彻底移除，统一收口为设置内的极简「开关 + 待确认口径冲突卡片 + 搜索 + 添加 + 单删 + 清空全部」面板，并清理全局搜索中的「Wiki」技术词。
+- **按当前对话主题相关度精准召回 + 1 跳关联扩展 + 防污染（`memories.ts`、`library.ts`、`pi-runtime.ts`、`telo-chief-tools.ts`）**：
+  - `loadMemoryPromptBlock` 与 `loadRecentWikiMemorySummaryBlock` 升级为结合当前问题与近 2 轮对话关键词计算主题相关度排序，强命中自动扩展 1 跳关联记忆页，解决旧记忆被近期闲聊挤掉的问题。
+  - 新增测试/角色扮演/演练类提示词防污染守卫，避免临时测试句污染长期记忆。
+  - 新增 `DELETE /api/memories` 一键清空全局个人记忆（严格保留专职助手内部备忘），并新增对话内口头删除工具 `delete_personal_memory`。
+
+### 全站宽屏留白治理与桌面端冷启动提速（Widescreen & Zero-Flash Fast Start）
+- **放宽全站过窄内容上限（`global.css`）**：在保持阅读行宽舒适的前提下，系统放宽对话主栏（`--chat-max-width: 920px`）、成员/文件容器（`1360px` 且卡片网格自适应 3–4 列）、助手配置页（`1080px`）、在线文档阅读/编辑页（`1060px`）、PPT 预览舞台（`1160px`）及定时任务/管理后台（`1360px`），消灭 1440px/1920px 宽屏大块死留白。
+- **桌面端暗色零白闪 + 并行冷启动提速（`apps/desktop/main.mjs`、`preload.cjs`、`utils/desktop.ts`、`apps/web/index.html`、`App.tsx`）**：
+  - `index.html` 注入首帧前预绘主题脚本，桌面端通过 `telo:set-theme` 持久化上次主题并在创建 `BrowserWindow` 时立即匹配 `#181613`（夜间暖炭）或 `#f8f6f2`（日间纸白）背景色。
+  - 桌面端改为先并行拉起内置服务与预建带主题启动页的主窗口，并将健康检查轮询由 `200ms` 缩至 `50ms`，大幅缩短冷启动体感等待并杜绝暗色启动白闪。
+
+### 自动化发版门禁（Automated Regression Gate）
+- **固化 Playwright 端到端回归脚本（`scripts/e2e-regression.mjs`、`package.json`）**：新增 `npm run test:e2e`，在隔离临时库上自动走完登录冷启动、无密钥提示、卡片网格知识库全链路、极简个人记忆增搜清空、`Ctrl+K` 全局搜索、1920/1440 宽屏利用率、暗色模式切换、1024/390 零横向溢出与退出清草稿全流程。
+
+### 已核验范围（Verified）
+- 全仓 `typecheck`、生产构建、**22/22 服务端与桌面端集成测试（含新增 Suite 52 记忆相关度召回/1 跳扩展/防污染/清空与口头删除回归）**、**6/6 Harness 评测**、`npm run test:e2e` 自动化回归门禁、多视口双主题独立视觉评审（`0 P0 / 0 P1`）及 Windows 桌面端 `Telo-Setup-0.14.0.exe` 打包与实机冒烟测试全绿通过。
+
+---
+
 ## [v0.13.0] — 2026-12-13（安全与权限全面加固 + SQLite/FTS5 检索百倍提速 + 静态压缩 + 全局搜索升级 + 双主题与窄屏响应式清零）
 
 ### 安全与权限加固（Security & Governance）
@@ -723,7 +774,7 @@
 ## [v0.1.0] — 2026-12-04（已验收正式封板）
 
 ### 新增功能（Added）
-- **独立工程与多租户底座**：在 `DXZN/TeachCub-Web` 建立干净的 `MIT` 协议 TypeScript 全栈工程（`packages/shared` + `apps/server` + `apps/web`），使用零配置 SQLite 存储并全表预埋 `tenant_id` / `user_id` 多租户隔离。
+- **独立工程与多租户底座**：在 `Telo` 建立干净的 `MIT` 协议 TypeScript 全栈工程（`packages/shared` + `apps/server` + `apps/web`），使用零配置 SQLite 存储并全表预埋 `tenant_id` / `user_id` 多租户隔离。
 - **独立账号认证与校园单点预留**：支持独立账号注册、登录、退出、会话刷新保持及跨用户数据隔离；首次启动自动初始化默认管理员账号（`admin` / `TeachCub2026!`），底层抽象 `AuthProvider` 接口预留高校 CAS / OAuth2 / OIDC 接入能力。
 - **浅色三栏高校工作台**：对齐新版 TeachCub 2.0 浅色视觉规范与官方标识，支持左侧可折叠导航、最近会话、全局搜索（`Ctrl+K`）、快捷键折叠（`Ctrl+B` / `Ctrl+\`）、及多页签设置弹窗（常规、模型与服务商、全局指令等）。
 - **真实 `Pi` 流式对话与提示词增强**：直接集成 `@earendil-works/pi-agent-core` 与 `@earendil-works/pi-ai`（兼容 DeepSeek 与本机算力盒子 OpenAI 接口），支持 SSE 逐字流式输出、思考过程折叠、随时中止生成、以及发送键旁的「增强提示词 + 撤销增强」。

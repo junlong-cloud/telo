@@ -1632,7 +1632,7 @@ test('TeachCub Server v0.1.0 full integration: auth, isolation, projects, Pi str
       const adminUser32 = meRes32.json.user;
       assert.ok(adminUser32?.tenantId);
 
-      // 32.2 Verify Telo Bot default chief tools + maxTurns=18 + safe idempotent upgrade of legacy DB row
+      // 32.2 Verify Telo Bot lean chief tools (v0.15.0 slimmed coordinator) + maxTurns=28 + safe idempotent upgrade
       const expectedChiefTools = [
         'list_workspace_resources',
         'create_or_update_bot',
@@ -1640,10 +1640,7 @@ test('TeachCub Server v0.1.0 full integration: auth, isolation, projects, Pi str
         'manage_scheduled_task',
         'search_personal_memory',
         'save_personal_memory',
-        'write_project_file',
-        'edit_project_file',
-        'rename_project_file',
-        'export_office_document',
+        'delegate_to_bot',
         'ask_clarification'
       ];
       const teloNow = getBotByIdOrSlug(bundle.appDb, adminUser32.tenantId, 'telo-bot')!;
@@ -1653,6 +1650,8 @@ test('TeachCub Server v0.1.0 full integration: auth, isolation, projects, Pi str
       for (const toolId of expectedChiefTools) {
         assert.ok(teloNow.toolIds.includes(toolId), `Telo Bot default tools must include ${toolId}`);
       }
+      assert.ok(!teloNow.toolIds.includes('export_office_document'), 'v0.15.0 slimmed Telo Bot must NOT carry heavy export_office_document');
+      assert.ok(!teloNow.toolIds.includes('browser_navigate'), 'v0.15.0 slimmed Telo Bot must NOT carry browser_navigate');
 
       // Simulate legacy v0.7.5 DB row with custom name/model/avatar & only old 8 tools
       const legacy8Tools = [
@@ -2730,8 +2729,9 @@ test('TeachCub Server v0.1.0 full integration: auth, isolation, projects, Pi str
       const upgradedChief = getBotByIdOrSlug(bundle.appDb, adminUser35.tenantId, 'telo-bot')!;
       for (const t of ['create_pptx_deck', 'read_pptx_deck', 'edit_pptx_deck']) {
         assert.ok(upgradedSlide.toolIds.includes(t), `Upgraded slide-designer must contain ${t}`);
-        assert.ok(upgradedChief.toolIds.includes(t), `Upgraded telo-bot must contain ${t}`);
       }
+      assert.ok(upgradedChief.toolIds.includes('delegate_to_bot'), 'Upgraded telo-bot must retain delegate_to_bot');
+      assert.ok(!upgradedChief.toolIds.includes('create_pptx_deck'), 'v0.15.0 slimmed telo-bot must not add heavy PPTX tools');
       assert.ok(upgradedSlide.duty.includes('.pptx'), 'Upgraded slide-designer duty must mention .pptx');
       assert.equal(upgradedSlide.name, '我的课件定制助手', 'Migration must NOT overwrite custom name');
       assert.equal(upgradedSlide.model, 'custom-slide-model', 'Migration must NOT overwrite custom model');

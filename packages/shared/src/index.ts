@@ -419,6 +419,7 @@ export interface SkillDTO {
 export interface SkillDetailResponse {
   skill: SkillDTO;
   skillMd: string;
+  references?: string[];
 }
 
 export type KbScope = 'personal' | 'shared';
@@ -1572,7 +1573,17 @@ export interface ApiErrorResponse {
 
 export type PptxThemeKey = 'academic-navy' | 'banana-paper' | 'pine-green' | 'slate-modern';
 
-export type PptxSlideLayout = 'title' | 'agenda' | 'bullets' | 'two_column' | 'table' | 'summary';
+export type PptxSlideLayout =
+  | 'title'
+  | 'agenda'
+  | 'bullets'
+  | 'two_column'
+  | 'table'
+  | 'kpi'
+  | 'chart'
+  | 'timeline'
+  | 'matrix'
+  | 'summary';
 
 export interface PptxColumnContent {
   heading?: string;
@@ -1584,6 +1595,37 @@ export interface PptxTableData {
   rows: Array<Array<string | number>>;
 }
 
+export interface PptxKpiItem {
+  label: string;
+  value: string;
+  delta?: string;
+  note?: string;
+}
+
+export interface PptxChartItem {
+  label: string;
+  value: number;
+  highlight?: boolean;
+}
+
+export interface PptxChartData {
+  kind?: 'bar' | 'horizontal_bar';
+  unit?: string;
+  items: PptxChartItem[];
+}
+
+export interface PptxTimelineItem {
+  step: string;
+  title: string;
+  detail?: string;
+}
+
+export interface PptxMatrixCard {
+  heading: string;
+  bullets: string[];
+  badge?: string;
+}
+
 export interface PptxSlideInput {
   layout?: PptxSlideLayout;
   title: string;
@@ -1593,6 +1635,10 @@ export interface PptxSlideInput {
   leftColumn?: PptxColumnContent;
   rightColumn?: PptxColumnContent;
   table?: PptxTableData;
+  kpis?: PptxKpiItem[];
+  chart?: PptxChartData;
+  timeline?: PptxTimelineItem[];
+  matrix?: PptxMatrixCard[];
   notes?: string;
 }
 
@@ -1630,6 +1676,10 @@ export interface PptxSlidePreviewDTO {
     headers: string[];
     rows: string[][];
   };
+  kpis?: PptxKpiItem[];
+  chart?: PptxChartData;
+  timeline?: PptxTimelineItem[];
+  matrix?: PptxMatrixCard[];
   notes: string;
 }
 

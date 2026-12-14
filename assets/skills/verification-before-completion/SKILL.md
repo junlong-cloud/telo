@@ -1,121 +1,19 @@
 ---
-name: 完工校验
-description: "Use when 交付前要逐条对验收标准核对，避免「看起来做完了」。"
-tags: [交付验收, 验收清单, 逐项核对, 质量把关, 完工确认]
+name: verification-before-completion
+label: 交付前证据核验
+description: 在宣称任务完成、问题已修复或文档/数据可交付之前，强制基于真实工具输出、脚本校验和文件回读核实结果，严禁凭记忆或猜测宣称通过。
 ---
 
-# Verification Before Completion
+# 交付前证据核验
 
-## Overview
+核心铁律：**没有亲眼看到本轮真实核验结果，就绝不宣称“已完成 / 已算平 / 已通过”。**
 
-**Core principle:** Evidence before claims, always.
+## 1. 四类交付必查证据
+- **数字与表格类交付**：必须经 `run_project_script` 或 Excel 公式重算并打印关键汇总/差异结果，确认正文摘要、表格小计、总计三处口径一致，零 `NaN`/错行/公式错误。
+- **文档与演示成品**：确认目标 `.docx` / `.xlsx` / `.pptx` / `.html` 已真实写入项目目录且文件非空；PPT 检查防溢出告警归零；缺失外部事实的地方清晰标 `【待补充】`，绝不伪造文号或数据。
+- **代码与电脑排障**：改完代码或执行修复命令后，必须重跑对应的构建、测试或只读诊断命令并核对退出码为 0 / 症状消失，才算修复完成。
+- **多专家汇总交付**：逐项对照用户原始需求与每份产出文件，确认没有遗漏子任务，也没有把“打算做”写成“已落盘”。
 
-**Violating the letter of this rule is violating the spirit of this rule.**
-
-## The Iron Law
-
-```
-NO COMPLETION CLAIMS WITHOUT FRESH VERIFICATION EVIDENCE
-```
-
-If you haven't run the verification command in this message, you cannot claim it passes.
-
-## The Gate Function
-
-```
-BEFORE claiming any status or expressing satisfaction:
-
-1. IDENTIFY: What command proves this claim?
-2. RUN: Execute the FULL command (fresh, complete)
-3. READ: Full output, check exit code, count failures
-4. VERIFY: Does output confirm the claim?
-   - If NO: State actual status with evidence
-   - If YES: State claim WITH evidence
-5. ONLY THEN: Make the claim
-
-Skip any step = lying, not verifying
-```
-
-## Common Failures
-
-| Claim | Requires | Not Sufficient |
-|-------|----------|----------------|
-| Tests pass | Test command output: 0 failures | Previous run, "should pass" |
-| Linter clean | Linter output: 0 errors | Partial check, extrapolation |
-| Build succeeds | Build command: exit 0 | Linter passing, logs look good |
-| Bug fixed | Test original symptom: passes | Code changed, assumed fixed |
-| Regression test works | Red-green cycle verified | Test passes once |
-| Agent completed | VCS diff shows changes | Agent reports "success" |
-| Requirements met | Line-by-line checklist | Tests passing |
-
-## Red Flags - STOP
-
-- Using "should", "probably", "seems to"
-- Expressing satisfaction before verification ("Great!", "Perfect!", "Done!", etc.)
-- About to commit/push/PR without verification
-- Trusting agent success reports
-- Relying on partial verification
-- Thinking "just this once"
-- Tired and wanting work over
-- **ANY wording implying success without having run verification**
-
-## Rationalization Prevention
-
-| Excuse | Reality |
-|--------|---------|
-| "Should work now" | RUN the verification |
-| "I'm confident" | Confidence ≠ evidence |
-| "Just this once" | No exceptions |
-| "Linter passed" | Linter ≠ compiler |
-| "Agent said success" | Verify independently |
-| "I'm tired" | Exhaustion ≠ excuse |
-| "Partial check is enough" | Partial proves nothing |
-| "Different words so rule doesn't apply" | Spirit over letter |
-
-## Key Patterns
-
-**Tests:**
-```
-✅ [Run test command] [See: 34/34 pass] "All tests pass"
-❌ "Should pass now" / "Looks correct"
-```
-
-**Regression tests (TDD Red-Green):**
-```
-✅ Write → Run (pass) → Revert fix → Run (MUST FAIL) → Restore → Run (pass)
-❌ "I've written a regression test" (without red-green verification)
-```
-
-**Build:**
-```
-✅ [Run build] [See: exit 0] "Build passes"
-❌ "Linter passed" (linter doesn't check compilation)
-```
-
-**Requirements:**
-```
-✅ Re-read plan → Create checklist → Verify each → Report gaps or completion
-❌ "Tests pass, phase complete"
-```
-
-**Agent delegation:**
-```
-✅ Agent reports success → Check VCS diff → Verify changes → Report actual state
-❌ Trust agent report
-```
-
-## When To Apply
-
-**ALWAYS before:**
-- ANY variation of success/completion claims
-- ANY expression of satisfaction
-- ANY positive statement about work state
-- Committing, PR creation, task completion
-- Moving to next task
-- Delegating to agents
-
-**Rule applies to:**
-- Exact phrases
-- Paraphrases and synonyms
-- Implications of success
-- ANY communication suggesting completion/correctness
+## 2. 如实汇报边界
+- 区分「**已实际核验**」与「**未核验/推断**」；
+- 遇到环境限制、缺原始资料或校验仍有告警时，直接把具体缺口、影响和下一步动作告诉用户，绝不用“已全面完善”“100% 准确”粉饰遮盖。

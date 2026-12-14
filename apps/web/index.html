@@ -5,6 +5,20 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Telo — 高校 AI 工作伙伴</title>
     <link rel="icon" type="image/svg+xml" href="/telo-logo.svg" />
+    <script>
+      (function () {
+        try {
+          var m = localStorage.getItem('telo-theme-mode');
+          var dark =
+            m === 'dark' ||
+            (m === 'system' &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+          document.documentElement.style.backgroundColor = dark ? '#181613' : '#f8f6f2';
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

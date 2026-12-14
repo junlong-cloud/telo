@@ -697,7 +697,7 @@ export function buildTeloChiefTools(opts: BuildTeloChiefToolsOptions): AgentTool
           teamSlug: {
             type: 'string',
             description:
-              '可选：内置专家团模板 slug（teaching-team / research-team / office-dept / student-dept / deep-report-team / brand-campaign-team），传入后自动拉入该团全部专家'
+              '可选：内置专家团模板 slug（teaching-team / research-team / office-dept / student-dept / deep-report-team / brand-campaign-team / product-dev-team / commerce-compliance-team），传入后自动拉入该团全部专家'
           },
           memberBotIdsOrSlugs: {
             type: 'array',
@@ -1622,6 +1622,77 @@ export function buildTeloChiefTools(opts: BuildTeloChiefToolsOptions): AgentTool
             factCount: uniqueFacts.length,
             sourceId: srcId
           }
+        };
+      }
+    });
+
+    // 7. delete_personal_memory (verbal memory deletion from chat)
+    tools.push({
+      name: 'delete_personal_memory',
+      label: '删除个人记忆',
+      description:
+        '当用户明确要求「忘掉 / 删除 / 清除」某条个人记忆或旧偏好时调用，按关键词同时清理用户个人记忆与记忆页。',
+      parameters: {
+        type: 'object',
+        properties: {
+          keyword: { type: 'string', description: '要删除的个人记忆主题词或内容片段（至少 2 个字）' }
+        },
+        required: ['keyword'],
+        additionalProperties: false
+      },
+      execute: async (_id, params: { keyword: string }) => {
+        const kw = String(params.keyword || '').trim().toLowerCase();
+        if (kw.length < 2) {
+          return {
+            content: [{ type: 'text', text: '请提供至少 2 个字的关键词以定位需要删除的个人记忆。' }],
+            details: { ok: false },
+            isError: true
+          };
+        }
+        const memRows = appDb.db
+          .prepare('SELECT id, content FROM user_memories WHERE tenant_id = ? AND user_id = ?')
+          .all(user.tenantId, user.id) as Array<{ id: string; content: string }>;
+        const deletedLabels: string[] = [];
+        for (const m of memRows) {
+          if (m.content.toLowerCase().includes(kw)) {
+            appDb.db.prepare('DELETE FROM user_memories WHERE id = ? AND tenant_id = ?').run(m.id, user.tenantId);
+            deletedLabels.push(m.content.slice(0, 40));
+          }
+        }
+        const wikiRows = appDb.db
+          .prepare(
+            `SELECT id, title, summary, content FROM wiki_pages
+             WHERE tenant_id = ? AND user_id = ? AND (bot_id IS NULL OR bot_id = '')`
+          )
+          .all(user.tenantId, user.id) as Array<{ id: string; title: string; summary: string; content: string }>;
+        for (const w of wikiRows) {
+          if (
+            w.title.toLowerCase().includes(kw) ||
+            (w.summary || '').toLowerCase().includes(kw) ||
+            (w.content || '').toLowerCase().includes(kw)
+          ) {
+            appDb.db.prepare('DELETE FROM wiki_sources WHERE page_id = ? AND tenant_id = ?').run(w.id, user.tenantId);
+            appDb.db.prepare('DELETE FROM wiki_conflicts WHERE page_id = ? AND tenant_id = ?').run(w.id, user.tenantId);
+            appDb.db.prepare('DELETE FROM wiki_revisions WHERE page_id = ? AND tenant_id = ?').run(w.id, user.tenantId);
+            appDb.db.prepare('DELETE FROM wiki_pages WHERE id = ? AND tenant_id = ?').run(w.id, user.tenantId);
+            deletedLabels.push(`「${w.title}」`);
+          }
+        }
+        if (deletedLabels.length === 0) {
+          return {
+            content: [{ type: 'text', text: `未找到包含「${params.keyword}」的个人记忆条目。` }],
+            details: { deletedCount: 0 }
+          };
+        }
+        emitWorkspaceUpdated(emit, ['wiki'], { action: 'memory_deleted', keyword: params.keyword });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `已为你删除 ${deletedLabels.length} 条包含「${params.keyword}」的个人记忆：${deletedLabels.slice(0, 6).join('、')}。`
+            }
+          ],
+          details: { deletedCount: deletedLabels.length, deletedLabels }
         };
       }
     });

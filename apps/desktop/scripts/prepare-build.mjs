@@ -1,5 +1,5 @@
 /**
- * Telo Desktop Build Preparation Script (v0.13.0 — Fast Single-File Server Bundle + Sandbox Libs)
+ * Telo Desktop Build Preparation Script (v0.15.0 — Fast Single-File Server Bundle + Sandbox Libs)
  *
  * 1. Renders official brand icon `apps/web/public/telo-logo.svg` into multi-size
  *    Windows `apps/desktop/build/icon.ico` + `apps/desktop/build/icon.png` (256x256).
@@ -144,7 +144,7 @@ async function stageTeloRuntime() {
     JSON.stringify(
       {
         name: 'telo-desktop-runtime',
-        version: '0.13.0',
+        version: '0.15.0',
         private: true,
         type: 'module'
       },
@@ -187,25 +187,34 @@ async function stageTeloRuntime() {
   const bundleSizeMb = (fs.statSync(serverBundleOut).size / 1024 / 1024).toFixed(2);
   console.log(`[prepare-build] Bundled single-file server runtime: ${bundleSizeMb} MB -> ${serverBundleOut}`);
 
-  // 1b. Bundle single-file `xlsx` helper into sandbox-libs/node_modules/xlsx so packaged run_project_script can require('xlsx') offline
-  const sandboxXlsxDir = path.join(stagingRoot, 'sandbox-libs', 'node_modules', 'xlsx');
-  fs.mkdirSync(sandboxXlsxDir, { recursive: true });
-  await esbuild.build({
-    entryPoints: [path.join(repoRoot, 'node_modules', 'xlsx', 'xlsx.js')],
-    outfile: path.join(sandboxXlsxDir, 'index.js'),
-    bundle: true,
-    platform: 'node',
-    format: 'cjs',
-    target: 'node22',
-    minify: true,
-    sourcemap: false
-  });
-  fs.writeFileSync(
-    path.join(sandboxXlsxDir, 'package.json'),
-    JSON.stringify({ name: 'xlsx', main: 'index.js' }),
-    'utf8'
-  );
-  console.log(`[prepare-build] Bundled offline sandbox xlsx lib -> ${sandboxXlsxDir}`);
+  // 1b. Bundle single-file offline Office helper libs (`xlsx`, `exceljs`, `docx`) into sandbox-libs/node_modules
+  // so packaged desktop run_project_script can require() them 100% offline with zero global installs.
+  const sandboxLibSpecs = [
+    { name: 'xlsx', entry: path.join(repoRoot, 'node_modules', 'xlsx', 'xlsx.js') },
+    { name: 'exceljs', entry: path.join(repoRoot, 'node_modules', 'exceljs', 'excel.js') },
+    { name: 'docx', entry: path.join(repoRoot, 'node_modules', 'docx', 'dist', 'index.cjs') }
+  ];
+  for (const lib of sandboxLibSpecs) {
+    const outDir = path.join(stagingRoot, 'sandbox-libs', 'node_modules', lib.name);
+    fs.mkdirSync(outDir, { recursive: true });
+    await esbuild.build({
+      entryPoints: [lib.entry],
+      outfile: path.join(outDir, 'index.js'),
+      bundle: true,
+      platform: 'node',
+      format: 'cjs',
+      target: 'node22',
+      minify: true,
+      sourcemap: false
+    });
+    fs.writeFileSync(
+      path.join(outDir, 'package.json'),
+      JSON.stringify({ name: lib.name, main: 'index.js' }),
+      'utf8'
+    );
+    const libMb = (fs.statSync(path.join(outDir, 'index.js')).size / 1024 / 1024).toFixed(2);
+    console.log(`[prepare-build] Bundled offline sandbox ${lib.name} lib (${libMb} MB) -> ${outDir}`);
+  }
 
   // 2. Copy compiled Web frontend & repo assets (templates, skills, role validators)
   copyDirClean(path.join(repoRoot, 'apps', 'web', 'dist'), path.join(stagingRoot, 'apps', 'web', 'dist'));
@@ -236,7 +245,7 @@ async function stageTeloRuntime() {
     JSON.stringify(
       {
         name: 'telo-desktop',
-        version: desktopPkg.version || '0.13.0',
+        version: desktopPkg.version || '0.15.0',
         private: true,
         type: 'module',
         main: 'main.mjs',

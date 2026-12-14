@@ -1,93 +1,25 @@
 ---
-name: Word 文档
-description: "Use when 用户要新建、修改、排版 Word 文档，套学校公文模板、加批注或改样式。"
-tags: [Word文档, 公文排版, 模板套用, 样式修改, 批注修订]
-license: Complete terms in LICENSE.txt
+name: docx
+label: Word 规范精排与母版交付
+description: 使用 Telo 专业 Word 引擎或本地 Node.js docx 库生成、排版与套版交付 .docx 正式文档（支持封面、目录、页眉页脚、固定列宽表格、行不跨页、引用框与校级/单位母版注入）。
 ---
 
-# DOCX creation, editing, and analysis
+# Word 规范精排与母版交付
 
-A `.docx` is a ZIP archive of XML files. Choose your approach by task:
+目标：交付打开就能直接打印或上报的正式 `.docx` 文档，告别纯文本堆砌和散架表格。
 
-| Task | Approach |
-|---|---|
-| **Create** a new document | Write a `docx` (npm) script — see gotchas below |
-| **Edit** an existing document | unpack → edit `word/document.xml` → `zip` (docx-js cannot open existing files) |
-| **Read** content | `pandoc -t markdown file.docx` |
+## 1. 首选工具路径（100% 对齐 Telo 运行时）
+- **常规正式文稿（推荐）**：先将结构化 Markdown 落盘或组织完毕，直接调用 `export_office_document(format="docx", ...)`；新引擎原生支持封面元数据、自动目录、页眉页脚与页码、固定列宽原生 Word 表格（含表头跨页重复与行不跨页）、高亮引用框与重点样式。
+- **用户提供了学校/单位 `.docx` 母版**：调用 `export_office_document(format="docx", templatePath="<项目内母版.docx>", ...)`，直接复用母版的页眉、页脚、红头与基础样式注入正文，绝不另起白板丢掉单位版式。
+- **高度定制复杂排版**：可调用 `run_project_script`（Node.js 内置 `docx` 库，`require('docx')`）精确控制合并单元格、多级编号、横竖混排与图片插入。
+- **禁止行为**：绝不调用不存在的 `pandoc`、`soffice.py` 或 `pdftoppm` 外部命令。
 
-> Script paths below are relative to this skill's directory.
+## 2. 排版品味与结构准则
+- **层次分明**：封面/主标题 → 核心摘要或目录 → 规范分级标题（一级「一、」、二级「（一）」、三级「1.」）→ 结论与附表，段落之间留白呼吸感清晰。
+- **表格必用真表**：课程表、评分表、对比矩阵、预算明细必须用标准 Markdown 表格或 `docx` 表格对象渲染，列宽合理、数字右对齐、表头带浅底加粗且跨页自动重复，绝不把竖线 `|` 纯文本塞进正文。
+- **数据与正文同源**：涉及合计、占比、学时学分或报价汇总，先经脚本算平再写入文档，确保正文摘要与附表数字 100% 一致。
 
-## Creating with docx-js — gotchas
-
-`docx` is preinstalled — do not run `npm install` first; write the script and `require('docx')` directly. Only if that require fails: `npm install docx`. The model knows the API; these are the footguns:
-
-- **Page size defaults to A4.** For US Letter set `page: { size: { width: 12240, height: 15840 } }` (DXA; 1440 = 1″).
-- **Landscape:** pass portrait dimensions and `orientation: PageOrientation.LANDSCAPE` — docx-js swaps width/height internally.
-- **Tables need dual widths:** set `columnWidths` on the table AND `width` on every cell, both in `WidthType.DXA` (PERCENTAGE breaks in Google Docs). Column widths must sum to the table width.
-- **Table shading:** use `ShadingType.CLEAR`, never `SOLID` (renders black).
-- **Lists:** never insert `•` literally; use a `numbering` config with `LevelFormat.BULLET`.
-- **`ImageRun` requires `type:`** (`"png"`, `"jpg"`, …).
-- **`PageBreak` must be inside a `Paragraph`.**
-- **Never use `\n`** — use separate `Paragraph` elements.
-- **Headings:** style every level you use (`title`, `heading1`, `heading2`…) in `styles.default`: `heading1: { run: { font: "Arial", size: 32, bold: true }, paragraph: { spacing: { before: 240, after: 120 }, keepNext: true } }`. Every level needs its own font (even with a document default), `before` and `after` (even if 0) and `keepNext`: the built-in styles set none of them.
-- **TOC:** headings must use built-in `HeadingLevel.*`; custom heading styles need `outlineLevel` set or they won't appear.
-- **Don't use a table as a horizontal rule** — use a paragraph bottom border instead.
-- **Dot-leader / right-aligned-on-same-line:** use `PositionalTab` (`alignment: PositionalTabAlignment.RIGHT`, `leader: PositionalTabLeader.DOT`) inside a `TextRun`, not literal `.` or space padding.
-
-## Verify the output
-
-After writing a `.docx`, render it and look at it:
-
-```bash
-zip -d output.docx '*/' >/dev/null || true   # drop the ZIP's folder entries: Word has refused a file that has them when opened through a cloud co-editing service
-python scripts/office/soffice.py --headless --convert-to pdf output.docx
-pdftoppm -jpeg -r 100 output.pdf page
-ls page-*.jpg   # then Read the images
-```
-
-`pdftoppm` zero-pads page numbers to the width of the page count (`page-01.jpg`…`page-12.jpg`).
-
-## Editing existing documents
-
-Legacy `.doc` files must be converted first: `python scripts/office/soffice.py --headless --convert-to docx file.doc`.
-
-```bash
-python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall('unpacked')" doc.docx   # not unzip, which restores symlinks — docx from external parties is untrusted
-python scripts/merge_runs.py unpacked/   # coalesce fragmented runs so text is findable
-# edit unpacked/word/document.xml in place — do NOT reformat or pretty-print
-(cd unpacked && rm -f ../out.docx && zip -XrDy ../out.docx .)
-python scripts/office/validate.py out.docx --original doc.docx   # XSD checks; --auto-repair fixes common issues
-# redlining? add --author "<the name you redlined under>" to check every edit is tracked
-```
-
-Word splits text across many `<w:r>` runs (revision ids, spell-check markers), so a phrase you can see in the document often doesn't exist as a contiguous string in the XML. `merge_runs.py` merges adjacent identically-formatted runs in `word/document.xml` without changing content or rendering; it also accepts a `.docx` directly (`python scripts/merge_runs.py doc.docx -o merged.docx`).
-
-**Tracked changes:** when redlining, validate with `--author "<the name you redlined under>"` (needs `--original`) — it reports any text you changed without a `<w:ins>`/`<w:del>` around it, which is easy to do by accident and invisible in the accepted view. Wrap runs in `<w:ins>`/`<w:del>` with `w:id`, `w:author`, `w:date` attributes. Inside `<w:del>`, the text element is `<w:delText>`, not `<w:t>`. A deleted paragraph mark (`<w:pPr><w:rPr><w:del w:id=".." w:author=".." w:date=".."/></w:rPr></w:pPr>`) means "merge this paragraph into the next" — so deleting a paragraph outright is that plus a `<w:del>` around every run. The `<w:del/>` must come before the rPr's other children; their order is schema-enforced.
-
-To produce a clean copy with all tracked changes accepted: `python scripts/accept_changes.py in.docx out.docx`.
-
-Accepting a deleted paragraph mark should join that paragraph to the one below it, so a paragraph whose runs are *all* deleted vanishes. Word does this; `accept_changes.py` and `pandoc --track-changes=accept` don't always. Both fail the same way — they strip the deleted text but leave the emptied paragraph behind, which reads as a stray empty bullet when it was auto-numbered:
-
-- `pandoc --track-changes=accept` never joins the paragraphs.
-- `accept_changes.py` (LibreOffice) joins them correctly, except when the deleted paragraph is followed by an empty spacer paragraph.
-
-An empty bullet in either view is an artifact of that view, not a defect in the document. Check paragraph deletions in the XML.
-
-## Comments
-
-Comments require six cross-linked files. Use the helper — directory mode when you'll also be editing `document.xml` (saves an unzip/rezip cycle), `.docx`-direct mode otherwise:
-
-```bash
-# Against an already-unpacked directory (preferred when also placing markers)
-python scripts/comment.py unpacked/ "Fees & expenses cap is too low"
-python scripts/comment.py unpacked/ "Agreed" --parent 0
-
-# Against a .docx directly
-python scripts/comment.py contract.docx "This cap is too low" -o annotated.docx
-```
-
-The script writes `comments.xml`, `commentsExtended.xml`, `commentsIds.xml`, `commentsExtensible.xml`, the relationships, and the content-type overrides. Comment IDs are auto-assigned. It then prints the `<w:commentRangeStart>`/`<w:commentRangeEnd>`/`<w:commentReference>` snippet to add to `word/document.xml` so the comment anchors to specific text — until you place those markers, the comment exists but is not visible.
-
-## Dependencies
-
-`docx` (npm, preinstalled — install only if `require('docx')` fails) · `pandoc` · LibreOffice (`soffice`) · `pdftoppm` (Poppler)
+## 3. 交付前自检
+- 核对文件已实际落盘到项目目录且扩展名为 `.docx`；
+- 核对所有缺失事实/数据均明确标 `【待补充】`，不编造文号、日期或单位数据；
+- 交付回复简明写清：产出文件名、包含模块、套用了哪份母版（如有）及需用户补充的待办项。

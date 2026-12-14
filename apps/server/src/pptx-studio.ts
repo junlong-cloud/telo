@@ -1,13 +1,17 @@
 import zlib from 'node:zlib';
 import type {
+  PptxChartData,
   PptxColumnContent,
   PptxDeckInput,
+  PptxKpiItem,
+  PptxMatrixCard,
   PptxSlideInput,
   PptxSlideLayout,
   PptxSlidePreviewDTO,
   PptxTableData,
   PptxThemeKey,
-  PptxThemePaletteDTO
+  PptxThemePaletteDTO,
+  PptxTimelineItem
 } from '@teachcub/shared';
 
 // ============================================================================
@@ -92,6 +96,10 @@ export const VALID_PPTX_LAYOUTS: PptxSlideLayout[] = [
   'bullets',
   'two_column',
   'table',
+  'kpi',
+  'chart',
+  'timeline',
+  'matrix',
   'summary'
 ];
 
@@ -129,6 +137,10 @@ export type PptxEditOperation =
       leftColumn?: PptxColumnContent;
       rightColumn?: PptxColumnContent;
       table?: PptxTableData;
+      kpis?: PptxKpiItem[];
+      chart?: PptxChartData;
+      timeline?: PptxTimelineItem[];
+      matrix?: PptxMatrixCard[];
       notes?: string;
       textReplacements?: Array<{ find: string; replace: string }>;
     }
@@ -157,6 +169,10 @@ interface TeloDeckMeta {
   slides: Array<{
     layout: PptxSlideLayout;
     sectionTag?: string;
+    kpis?: PptxKpiItem[];
+    chart?: PptxChartData;
+    timeline?: PptxTimelineItem[];
+    matrix?: PptxMatrixCard[];
   }>;
 }
 
@@ -529,6 +545,18 @@ function buildRectShapeXml(opts: {
 function inferSlideLayout(slide: PptxSlideInput, indexZeroBased: number, totalSlides: number): PptxSlideLayout {
   if (slide.layout && (VALID_PPTX_LAYOUTS as string[]).includes(slide.layout)) {
     return slide.layout;
+  }
+  if (slide.kpis && slide.kpis.length > 0) {
+    return 'kpi';
+  }
+  if (slide.chart && Array.isArray(slide.chart.items) && slide.chart.items.length > 0) {
+    return 'chart';
+  }
+  if (slide.timeline && slide.timeline.length > 0) {
+    return 'timeline';
+  }
+  if (slide.matrix && slide.matrix.length > 0) {
+    return 'matrix';
   }
   if (slide.table && (slide.table.headers.length > 0 || slide.table.rows.length > 0)) {
     return 'table';
@@ -1249,6 +1277,534 @@ function buildSlideXml(opts: {
 
       renderCol(left, 685800, palette.primaryHex, 'TeloLeftHeading', 'TeloLeftBody');
       renderCol(right, 685800 + colW + colGap, palette.accentHex, 'TeloRightHeading', 'TeloRightBody');
+    } else if (layout === 'kpi') {
+      const kpis: PptxKpiItem[] =
+        Array.isArray(slide.kpis) && slide.kpis.length > 0
+          ? slide.kpis.slice(0, 4)
+          : bullets.slice(0, 4).map((b, idx) => ({
+              label: `核心指标 ${idx + 1}`,
+              value: b
+            }));
+      const count = Math.max(1, kpis.length);
+      const hasFooterStrip = bullets.length > 0 && Array.isArray(slide.kpis) && slide.kpis.length > 0;
+      const gap = count >= 4 ? 220000 : 300000;
+      const totalW = 10820400;
+      const cardW = Math.floor((totalW - gap * (count - 1)) / count);
+      const cardTopY = bodyTopY + 120000;
+      const cardH = hasFooterStrip ? Math.max(2200000, bodyH - 1220000) : Math.max(2600000, bodyH - 220000);
+      const valPt = count >= 4 ? 30 : count === 3 ? 34 : 40;
+
+      kpis.forEach((item, idx) => {
+        const cx0 = 685800 + idx * (cardW + gap);
+        const stripFill = idx % 2 === 0 ? palette.primaryHex : palette.accentHex;
+        shapes.push(
+          buildRectShapeXml({
+            id: nextId(),
+            name: `TeloKpiBar_${idx}`,
+            x: cx0,
+            y: cardTopY,
+            cx: cardW,
+            cy: 90000,
+            fillHex: stripFill
+          })
+        );
+        const cardParas: string[] = [
+          buildParagraphXml(item.label || `指标 ${idx + 1}`, {
+            sizePt: 13.5,
+            colorHex: palette.mutedHex,
+            bold: true,
+            spaceAfterPt: 14
+          }),
+          buildParagraphXml(String(item.value ?? ''), {
+            sizePt: valPt,
+            colorHex: stripFill,
+            bold: true,
+            spaceAfterPt: 10
+          })
+        ];
+        if (item.delta) {
+          cardParas.push(
+            buildParagraphXml(item.delta, {
+              sizePt: 13,
+              colorHex: palette.accentHex,
+              bold: true,
+              spaceAfterPt: 8
+            })
+          );
+        }
+        if (item.note) {
+          cardParas.push(
+            buildParagraphXml(item.note, {
+              sizePt: 12.5,
+              colorHex: palette.textHex,
+              lineSpacingPct: 128
+            })
+          );
+        }
+        shapes.push(
+          buildRectShapeXml({
+            id: nextId(),
+            name: `TeloKpiCard_${idx}`,
+            x: cx0,
+            y: cardTopY + 90000,
+            cx: cardW,
+            cy: cardH - 90000,
+            fillHex: palette.surfaceHex,
+            borderHex: palette.borderHex,
+            borderPt: 0.75,
+            padL: 180000,
+            padR: 180000,
+            padT: 200000,
+            padB: 160000,
+            autofit: true,
+            paragraphs: cardParas
+          })
+        );
+      });
+
+      if (hasFooterStrip) {
+        const stripY = cardTopY + cardH + 180000;
+        const stripH = Math.max(660000, bodyTopY + bodyH - stripY - 60000);
+        shapes.push(
+          buildRectShapeXml({
+            id: nextId(),
+            name: 'TeloBodyAccent',
+            x: 685800,
+            y: stripY,
+            cx: 76000,
+            cy: stripH,
+            fillHex: palette.accentHex
+          })
+        );
+        shapes.push(
+          buildRectShapeXml({
+            id: nextId(),
+            name: 'TeloBody',
+            x: 761800,
+            y: stripY,
+            cx: 10744400,
+            cy: stripH,
+            fillHex: palette.surfaceHex,
+            borderHex: palette.borderHex,
+            borderPt: 0.75,
+            anchor: 'ctr',
+            padL: 200000,
+            padR: 180000,
+            autofit: true,
+            paragraphs: bullets.slice(0, 2).map((b) =>
+              buildParagraphXml(b, {
+                sizePt: 14,
+                colorHex: palette.textHex,
+                bulletChar: '•',
+                bulletColorHex: palette.accentHex,
+                marL: 220000,
+                indent: -180000,
+                spaceAfterPt: 4
+              })
+            )
+          })
+        );
+      }
+    } else if (layout === 'chart') {
+      const chartData: PptxChartData =
+        slide.chart && Array.isArray(slide.chart.items) && slide.chart.items.length > 0
+          ? slide.chart
+          : {
+              kind: 'horizontal_bar',
+              unit: '',
+              items:
+                bullets.length > 0
+                  ? bullets.slice(0, 6).map((b, i) => ({ label: b, value: Math.max(10, 100 - i * 15) }))
+                  : [
+                      { label: '核心维度一', value: 85, highlight: true },
+                      { label: '核心维度二', value: 65 },
+                      { label: '核心维度三', value: 50 }
+                    ]
+            };
+      const items = chartData.items.slice(0, 8);
+      const unit = chartData.unit || '';
+      const maxVal = Math.max(1, ...items.map((it) => Math.abs(Number(it.value) || 0)));
+      const useHorizontal =
+        chartData.kind === 'horizontal_bar' ||
+        (chartData.kind !== 'bar' && (items.length > 5 || items.some((it) => it.label.length > 8)));
+
+      // Soft container card
+      shapes.push(
+        buildRectShapeXml({
+          id: nextId(),
+          name: 'TeloChartBg',
+          x: 685800,
+          y: bodyTopY + 70000,
+          cx: 10820400,
+          cy: bodyH - 110000,
+          fillHex: palette.surfaceHex,
+          borderHex: palette.borderHex,
+          borderPt: 0.75,
+          rounded: true,
+          roundAdj: 2500
+        })
+      );
+
+      if (useHorizontal) {
+        const innerTop = bodyTopY + 220000;
+        const innerH = bodyH - 420000;
+        const rowSlot = Math.floor(innerH / Math.max(1, items.length));
+        const barH = Math.min(340000, Math.max(190000, Math.floor(rowSlot * 0.56)));
+        const labelX = 880000;
+        const labelW = 2650000;
+        const barX = labelX + labelW + 180000;
+        const barMaxW = 6050000;
+        const valX = barX + barMaxW + 140000;
+        const valW = 1400000;
+
+        items.forEach((it, idx) => {
+          const rowY = innerTop + idx * rowSlot + Math.floor((rowSlot - barH) / 2);
+          const ratio = Math.max(0.04, Math.min(1, Math.abs(Number(it.value) || 0) / maxVal));
+          const fillHex = it.highlight || idx === 0 ? palette.accentHex : palette.primaryHex;
+          shapes.push(
+            buildRectShapeXml({
+              id: nextId(),
+              name: `TeloChartLabel_${idx}`,
+              x: labelX,
+              y: rowY - 30000,
+              cx: labelW,
+              cy: barH + 60000,
+              anchor: 'ctr',
+              padL: 0,
+              padR: 60000,
+              autofit: true,
+              paragraphs: [
+                buildParagraphXml(it.label, {
+                  sizePt: items.length >= 7 ? 12.5 : 14,
+                  colorHex: palette.textHex,
+                  bold: Boolean(it.highlight),
+                  align: 'r'
+                })
+              ]
+            })
+          );
+          shapes.push(
+            buildRectShapeXml({
+              id: nextId(),
+              name: `TeloChartTrack_${idx}`,
+              x: barX,
+              y: rowY,
+              cx: barMaxW,
+              cy: barH,
+              fillHex: palette.bgHex,
+              borderHex: palette.borderHex,
+              borderPt: 0.5,
+              rounded: true,
+              roundAdj: 12000
+            })
+          );
+          shapes.push(
+            buildRectShapeXml({
+              id: nextId(),
+              name: `TeloChartBar_${idx}`,
+              x: barX,
+              y: rowY,
+              cx: Math.max(160000, Math.round(barMaxW * ratio)),
+              cy: barH,
+              fillHex,
+              rounded: true,
+              roundAdj: 12000
+            })
+          );
+          shapes.push(
+            buildRectShapeXml({
+              id: nextId(),
+              name: `TeloChartVal_${idx}`,
+              x: valX,
+              y: rowY - 30000,
+              cx: valW,
+              cy: barH + 60000,
+              anchor: 'ctr',
+              padL: 0,
+              paragraphs: [
+                buildParagraphXml(`${it.value}${unit}`, {
+                  sizePt: items.length >= 7 ? 12.5 : 14,
+                  colorHex: fillHex,
+                  bold: true
+                })
+              ]
+            })
+          );
+        });
+      } else {
+        // Vertical bar chart
+        const chartLeft = 1020000;
+        const chartW = 10150000;
+        const baseLineY = bodyTopY + bodyH - 720000;
+        const maxBarH = Math.max(1400000, baseLineY - (bodyTopY + 620000));
+        const slotW = Math.floor(chartW / Math.max(1, items.length));
+        const barW = Math.min(1150000, Math.max(420000, Math.floor(slotW * 0.52)));
+
+        // Axis baseline
+        shapes.push(
+          buildRectShapeXml({
+            id: nextId(),
+            name: 'TeloChartAxis',
+            x: chartLeft,
+            y: baseLineY,
+            cx: chartW,
+            cy: 19050,
+            fillHex: palette.borderHex
+          })
+        );
+
+        items.forEach((it, idx) => {
+          const ratio = Math.max(0.06, Math.min(1, Math.abs(Number(it.value) || 0) / maxVal));
+          const h = Math.max(160000, Math.round(maxBarH * ratio));
+          const xCenter = chartLeft + idx * slotW + Math.floor(slotW / 2);
+          const bx = xCenter - Math.floor(barW / 2);
+          const by = baseLineY - h;
+          const fillHex = it.highlight || idx === 0 ? palette.accentHex : palette.primaryHex;
+
+          shapes.push(
+            buildRectShapeXml({
+              id: nextId(),
+              name: `TeloChartVal_${idx}`,
+              x: bx - 120000,
+              y: by - 360000,
+              cx: barW + 240000,
+              cy: 340000,
+              anchor: 'b',
+              padL: 0,
+              padR: 0,
+              paragraphs: [
+                buildParagraphXml(`${it.value}${unit}`, {
+                  sizePt: 13.5,
+                  colorHex: fillHex,
+                  bold: true,
+                  align: 'ctr'
+                })
+              ]
+            })
+          );
+          shapes.push(
+            buildRectShapeXml({
+              id: nextId(),
+              name: `TeloChartBar_${idx}`,
+              x: bx,
+              y: by,
+              cx: barW,
+              cy: h,
+              fillHex,
+              rounded: true,
+              roundAdj: 4000
+            })
+          );
+          shapes.push(
+            buildRectShapeXml({
+              id: nextId(),
+              name: `TeloChartLabel_${idx}`,
+              x: chartLeft + idx * slotW + 40000,
+              y: baseLineY + 70000,
+              cx: slotW - 80000,
+              cy: 520000,
+              padL: 20000,
+              padR: 20000,
+              autofit: true,
+              paragraphs: [
+                buildParagraphXml(it.label, {
+                  sizePt: 13,
+                  colorHex: palette.textHex,
+                  bold: Boolean(it.highlight),
+                  align: 'ctr'
+                })
+              ]
+            })
+          );
+        });
+      }
+    } else if (layout === 'timeline') {
+      const steps: PptxTimelineItem[] =
+        Array.isArray(slide.timeline) && slide.timeline.length > 0
+          ? slide.timeline.slice(0, 5)
+          : (bullets.length > 0 ? bullets.slice(0, 5) : ['启动调研', '方案制定', '评审落地']).map((b, i) => ({
+              step: `0${i + 1}`,
+              title: b
+            }));
+      const count = Math.max(1, steps.length);
+      const gap = count >= 5 ? 160000 : 240000;
+      const totalW = 10820400;
+      const colW = Math.floor((totalW - gap * (count - 1)) / count);
+      const badgeY = bodyTopY + 260000;
+      const badgeH = 480000;
+      const lineY = badgeY + Math.floor(badgeH / 2) - 12700;
+
+      // Connecting track line across timeline badges
+      if (count > 1) {
+        shapes.push(
+          buildRectShapeXml({
+            id: nextId(),
+            name: 'TeloTimelineTrack',
+            x: 685800 + Math.floor(colW / 2),
+            y: lineY,
+            cx: totalW - colW,
+            cy: 25400,
+            fillHex: palette.borderHex
+          })
+        );
+      }
+
+      const cardY = badgeY + badgeH + 220000;
+      const cardH = Math.max(1800000, bodyTopY + bodyH - cardY - 120000);
+      steps.forEach((st, idx) => {
+        const cx0 = 685800 + idx * (colW + gap);
+        const badgeFill = idx % 2 === 0 ? palette.primaryHex : palette.accentHex;
+        const badgeW = Math.min(colW, 1380000);
+        const badgeX = cx0 + Math.floor((colW - badgeW) / 2);
+
+        shapes.push(
+          buildRectShapeXml({
+            id: nextId(),
+            name: `TeloTimelineBadge_${idx}`,
+            x: badgeX,
+            y: badgeY,
+            cx: badgeW,
+            cy: badgeH,
+            fillHex: badgeFill,
+            rounded: true,
+            roundAdj: 24000,
+            anchor: 'ctr',
+            autofit: true,
+            paragraphs: [
+              buildParagraphXml(st.step || `0${idx + 1}`, {
+                sizePt: 13.5,
+                colorHex: 'FFFFFF',
+                bold: true,
+                align: 'ctr'
+              })
+            ]
+          })
+        );
+
+        const cardParas: string[] = [
+          buildParagraphXml(st.title || `阶段 ${idx + 1}`, {
+            sizePt: count >= 5 ? 14 : 16,
+            colorHex: palette.primaryHex,
+            bold: true,
+            spaceAfterPt: 10
+          })
+        ];
+        if (st.detail) {
+          cardParas.push(
+            buildParagraphXml(st.detail, {
+              sizePt: count >= 5 ? 12 : 13.5,
+              colorHex: palette.textHex,
+              lineSpacingPct: 132
+            })
+          );
+        }
+        shapes.push(
+          buildRectShapeXml({
+            id: nextId(),
+            name: `TeloTimelineCard_${idx}`,
+            x: cx0,
+            y: cardY,
+            cx: colW,
+            cy: cardH,
+            fillHex: palette.surfaceHex,
+            borderHex: palette.borderHex,
+            borderPt: 0.75,
+            rounded: true,
+            roundAdj: 4500,
+            padL: 160000,
+            padR: 160000,
+            padT: 180000,
+            padB: 160000,
+            autofit: true,
+            paragraphs: cardParas
+          })
+        );
+      });
+    } else if (layout === 'matrix') {
+      const cards: PptxMatrixCard[] =
+        Array.isArray(slide.matrix) && slide.matrix.length > 0
+          ? slide.matrix.slice(0, 4)
+          : (bullets.length > 0 ? bullets.slice(0, 4) : ['象限一', '象限二', '象限三', '象限四']).map((b, i) => ({
+              heading: `维度 0${i + 1}`,
+              bullets: [b]
+            }));
+      const cols = 2;
+      const rows = Math.ceil(cards.length / 2);
+      const colGap = 280000;
+      const rowGap = 220000;
+      const totalW = 10820400;
+      const cardW = Math.floor((totalW - colGap) / cols);
+      const availH = bodyH - 120000;
+      const cardH = Math.floor((availH - rowGap * Math.max(0, rows - 1)) / Math.max(1, rows));
+      const headH = 440000;
+
+      cards.forEach((card, idx) => {
+        const c = idx % 2;
+        const r = Math.floor(idx / 2);
+        const cx0 = 685800 + c * (cardW + colGap);
+        const cy0 = bodyTopY + 70000 + r * (cardH + rowGap);
+        const headFill = idx % 2 === 0 ? palette.primaryHex : palette.accentHex;
+        const headingLabel = card.badge ? `${card.heading}  ·  ${card.badge}` : card.heading;
+
+        shapes.push(
+          buildRectShapeXml({
+            id: nextId(),
+            name: `TeloMatrixHead_${idx}`,
+            x: cx0,
+            y: cy0,
+            cx: cardW,
+            cy: headH,
+            fillHex: headFill,
+            anchor: 'ctr',
+            padL: 160000,
+            padR: 140000,
+            autofit: true,
+            paragraphs: [
+              buildParagraphXml(headingLabel || `板块 ${idx + 1}`, {
+                sizePt: 14.5,
+                colorHex: 'FFFFFF',
+                bold: true
+              })
+            ]
+          })
+        );
+
+        const cBullets = (card.bullets || []).map((b) => String(b || '').trim()).filter(Boolean);
+        const bPt = calcBulletFontPt(cBullets, rows >= 2 ? 14 : 15.5);
+        shapes.push(
+          buildRectShapeXml({
+            id: nextId(),
+            name: `TeloMatrixCard_${idx}`,
+            x: cx0,
+            y: cy0 + headH,
+            cx: cardW,
+            cy: cardH - headH,
+            fillHex: palette.surfaceHex,
+            borderHex: palette.borderHex,
+            borderPt: 0.75,
+            padL: 180000,
+            padR: 160000,
+            padT: 120000,
+            padB: 120000,
+            autofit: true,
+            paragraphs:
+              cBullets.length > 0
+                ? cBullets.slice(0, 5).map((b) =>
+                    buildParagraphXml(b, {
+                      sizePt: bPt,
+                      colorHex: palette.textHex,
+                      bulletChar: '•',
+                      bulletColorHex: headFill,
+                      marL: 220000,
+                      indent: -175000,
+                      spaceAfterPt: 6,
+                      lineSpacingPct: 128
+                    })
+                  )
+                : [buildParagraphXml('（待补充要点）', { sizePt: 13, colorHex: palette.mutedHex })]
+          })
+        );
+      });
     } else if (layout === 'table') {
       const tblData: PptxTableData = slide.table || {
         headers: ['维度', '现状/指标', '说明'],
@@ -1780,12 +2336,16 @@ export function buildPptxBuffer(deck: PptxDeckInput): Buffer {
 </Relationships>`;
 
   const meta: TeloDeckMeta = {
-    v: 1,
+    v: 2,
     title: deckTitle,
     theme,
     slides: slidesInput.map((s, idx) => ({
       layout: resolvedLayouts[idx]!,
-      sectionTag: s.sectionTag?.trim() || undefined
+      sectionTag: s.sectionTag?.trim() || undefined,
+      kpis: s.kpis && s.kpis.length > 0 ? s.kpis : undefined,
+      chart: s.chart && s.chart.items && s.chart.items.length > 0 ? s.chart : undefined,
+      timeline: s.timeline && s.timeline.length > 0 ? s.timeline : undefined,
+      matrix: s.matrix && s.matrix.length > 0 ? s.matrix : undefined
     }))
   };
 
@@ -2061,7 +2621,7 @@ function parseSingleSlide(
   slideIndex: number,
   totalSlides: number,
   widthEmu: number,
-  metaHint?: { layout: PptxSlideLayout; sectionTag?: string }
+  metaHint?: TeloDeckMeta['slides'][number]
 ): PptxSlidePreviewDTO {
   const shapes = parseSlideShapes(slideXml);
   const table = parseSlideTable(slideXml);
@@ -2069,7 +2629,14 @@ function parseSingleSlide(
 
   const byName = new Map(shapes.map((s) => [s.name, s]));
   const isTeloSlide =
-    byName.has('TeloTitle') || byName.has('TeloBody') || byName.has('TeloLeftBody') || byName.has('TeloTable');
+    byName.has('TeloTitle') ||
+    byName.has('TeloBody') ||
+    byName.has('TeloLeftBody') ||
+    byName.has('TeloTable') ||
+    byName.has('TeloKpiCard_0') ||
+    byName.has('TeloChartBg') ||
+    byName.has('TeloTimelineCard_0') ||
+    byName.has('TeloMatrixCard_0');
 
   if (isTeloSlide) {
     const title = byName.get('TeloTitle')?.paragraphs.join(' ') || `第 ${slideIndex} 页`;
@@ -2115,9 +2682,58 @@ function parseSingleSlide(
       bullets = byName.get('TeloBody')!.paragraphs;
     }
 
+    // Parse v0.15 visual layouts (prefer lossless metaHint, fallback to named shapes)
+    let kpis = metaHint?.kpis;
+    if (!kpis) {
+      const kpiShapes = shapes
+        .filter((s) => /^TeloKpiCard_\d+$/.test(s.name))
+        .sort((a, b) => Number(a.name.split('_')[1]) - Number(b.name.split('_')[1]));
+      if (kpiShapes.length > 0) {
+        kpis = kpiShapes.map((s) => ({
+          label: s.paragraphs[0] || '',
+          value: s.paragraphs[1] || '',
+          delta: s.paragraphs.length >= 4 ? s.paragraphs[2] : undefined,
+          note: s.paragraphs.length >= 4 ? s.paragraphs.slice(3).join(' ') : s.paragraphs[2]
+        }));
+      }
+    }
+
+    const chart = metaHint?.chart;
+
+    let timeline = metaHint?.timeline;
+    if (!timeline) {
+      const tlCards = shapes
+        .filter((s) => /^TeloTimelineCard_\d+$/.test(s.name))
+        .sort((a, b) => Number(a.name.split('_')[1]) - Number(b.name.split('_')[1]));
+      if (tlCards.length > 0) {
+        timeline = tlCards.map((s, idx) => ({
+          step: byName.get(`TeloTimelineBadge_${idx}`)?.paragraphs.join(' ') || `0${idx + 1}`,
+          title: s.paragraphs[0] || '',
+          detail: s.paragraphs.slice(1).join(' ') || undefined
+        }));
+      }
+    }
+
+    let matrix = metaHint?.matrix;
+    if (!matrix) {
+      const mxCards = shapes
+        .filter((s) => /^TeloMatrixCard_\d+$/.test(s.name))
+        .sort((a, b) => Number(a.name.split('_')[1]) - Number(b.name.split('_')[1]));
+      if (mxCards.length > 0) {
+        matrix = mxCards.map((s, idx) => ({
+          heading: byName.get(`TeloMatrixHead_${idx}`)?.paragraphs.join(' ') || `板块 ${idx + 1}`,
+          bullets: s.paragraphs
+        }));
+      }
+    }
+
     let layout: PptxSlideLayout = metaHint?.layout || 'bullets';
     if (!metaHint) {
-      if (table) layout = 'table';
+      if (kpis && kpis.length > 0) layout = 'kpi';
+      else if (chart || byName.has('TeloChartBg')) layout = 'chart';
+      else if (timeline && timeline.length > 0) layout = 'timeline';
+      else if (matrix && matrix.length > 0) layout = 'matrix';
+      else if (table) layout = 'table';
       else if (leftColumn || rightColumn) layout = 'two_column';
       else if (agendaShapes.length > 0) layout = 'agenda';
       else if (summaryCardShapes.length > 0) layout = 'summary';
@@ -2136,6 +2752,10 @@ function parseSingleSlide(
       leftColumn,
       rightColumn,
       table,
+      kpis,
+      chart,
+      timeline,
+      matrix,
       notes
     };
   }
@@ -2451,6 +3071,10 @@ export function editPptxBuffer(buffer: Buffer, operations: PptxEditOperation[]):
         table: pSlide.table
           ? { headers: [...pSlide.table.headers], rows: pSlide.table.rows.map((r) => [...r]) }
           : undefined,
+        kpis: pSlide.kpis ? pSlide.kpis.map((k) => ({ ...k })) : undefined,
+        chart: pSlide.chart ? { ...pSlide.chart, items: pSlide.chart.items.map((it) => ({ ...it })) } : undefined,
+        timeline: pSlide.timeline ? pSlide.timeline.map((t) => ({ ...t })) : undefined,
+        matrix: pSlide.matrix ? pSlide.matrix.map((m) => ({ ...m, bullets: [...m.bullets] })) : undefined,
         notes: pSlide.notes || ''
       }
     };
@@ -2487,6 +3111,10 @@ export function editPptxBuffer(buffer: Buffer, operations: PptxEditOperation[]):
       if (op.leftColumn !== undefined) slot.data.leftColumn = op.leftColumn;
       if (op.rightColumn !== undefined) slot.data.rightColumn = op.rightColumn;
       if (op.table !== undefined) slot.data.table = op.table;
+      if (op.kpis !== undefined) slot.data.kpis = op.kpis;
+      if (op.chart !== undefined) slot.data.chart = op.chart;
+      if (op.timeline !== undefined) slot.data.timeline = op.timeline;
+      if (op.matrix !== undefined) slot.data.matrix = op.matrix;
       if (op.notes !== undefined) {
         slot.data.notes = op.notes;
         slot.notesModified = true;
@@ -2515,7 +3143,11 @@ export function editPptxBuffer(buffer: Buffer, operations: PptxEditOperation[]):
         (op.layout !== undefined && op.layout !== prevLayout) ||
         op.table !== undefined ||
         op.leftColumn !== undefined ||
-        op.rightColumn !== undefined;
+        op.rightColumn !== undefined ||
+        op.kpis !== undefined ||
+        op.chart !== undefined ||
+        op.timeline !== undefined ||
+        op.matrix !== undefined;
 
       if (!isTeloNative && slot.kind === 'preserved' && slot.origSlideXml && !structuralChange) {
         // Safe in-place XML patch for external .pptx slides — preserves images, fonts, animations & all other slides
@@ -2872,12 +3504,16 @@ export function editPptxBuffer(buffer: Buffer, operations: PptxEditOperation[]):
 
   if (isTeloNative) {
     const nextMeta: TeloDeckMeta = {
-      v: 1,
+      v: 2,
       title: deckTitle,
       theme: activeTheme,
       slides: slots.map((s) => ({
         layout: s.layout,
-        sectionTag: s.data.sectionTag?.trim() || undefined
+        sectionTag: s.data.sectionTag?.trim() || undefined,
+        kpis: s.data.kpis && s.data.kpis.length > 0 ? s.data.kpis : undefined,
+        chart: s.data.chart && s.data.chart.items && s.data.chart.items.length > 0 ? s.data.chart : undefined,
+        timeline: s.data.timeline && s.data.timeline.length > 0 ? s.data.timeline : undefined,
+        matrix: s.data.matrix && s.data.matrix.length > 0 ? s.data.matrix : undefined
       }))
     };
     outEntries.set('docProps/custom.xml', Buffer.from(buildCustomPropsXml(nextMeta), 'utf8'));
@@ -2921,10 +3557,100 @@ export function formatPptxOutlineText(deck: ParsedPptxDeck): string {
         lines.push(`| ${r.join(' | ')} |`);
       }
     }
+    if (s.kpis && s.kpis.length > 0) {
+      for (const k of s.kpis) {
+        lines.push(`- [KPI] ${k.label}：${k.value}${k.delta ? `（${k.delta}）` : ''}${k.note ? ` — ${k.note}` : ''}`);
+      }
+    }
+    if (s.chart && s.chart.items.length > 0) {
+      const unit = s.chart.unit || '';
+      lines.push(`【图表：${s.chart.kind === 'bar' ? '柱状图' : '条形图'}】`);
+      for (const it of s.chart.items) {
+        lines.push(`  - ${it.label}：${it.value}${unit}`);
+      }
+    }
+    if (s.timeline && s.timeline.length > 0) {
+      for (const t of s.timeline) {
+        lines.push(`- [${t.step}] ${t.title}${t.detail ? `：${t.detail}` : ''}`);
+      }
+    }
+    if (s.matrix && s.matrix.length > 0) {
+      for (const m of s.matrix) {
+        lines.push(`【${m.heading}${m.badge ? ` · ${m.badge}` : ''}】`);
+        for (const b of m.bullets) lines.push(`  - ${b}`);
+      }
+    }
     if (s.notes) {
       lines.push(`备注：${s.notes}`);
     }
     lines.push('');
   }
   return lines.join('\n').trim();
+}
+
+// ============================================================================
+// v0.15.0: Visual Density & Layout Overflow Audit (Lightweight Pure-Node Gate)
+// ============================================================================
+
+export function auditPptxDeckLayout(deck: PptxDeckInput): string[] {
+  const warnings: string[] = [];
+  const slides = Array.isArray(deck.slides) ? deck.slides : [];
+  const total = slides.length;
+  let consecutiveBullets = 0;
+
+  for (let i = 0; i < total; i++) {
+    const s = slides[i]!;
+    const page = i + 1;
+    const layout = inferSlideLayout(s, i, total);
+    const title = (s.title || '').trim();
+    if (title.length > 34) {
+      warnings.push(`第 ${page} 页标题过长（${title.length} 字），建议精简到 28 字以内避免折行挤占正文。`);
+    }
+
+    if (layout === 'bullets') {
+      consecutiveBullets++;
+      const bullets = (s.bullets || []).map((b) => String(b || '').trim()).filter(Boolean);
+      const totalChars = bullets.reduce((acc, b) => acc + b.length, 0);
+      const longest = bullets.reduce((acc, b) => Math.max(acc, b.length), 0);
+      if (bullets.length > 6) {
+        warnings.push(`第 ${page} 页要点过多（${bullets.length} 条），建议拆分为两页或改用 two_column / matrix 版式。`);
+      }
+      if (longest > 55) {
+        warnings.push(`第 ${page} 页存在超长单条要点（${longest} 字），建议压缩为核心短句并把展开讲解放入演讲者备注。`);
+      }
+      if (totalChars > 260) {
+        warnings.push(`第 ${page} 页正文总字数偏高（${totalChars} 字），画面较拥挤，建议精简文字或拆分页面。`);
+      }
+    } else {
+      consecutiveBullets = 0;
+    }
+
+    if (consecutiveBullets === 4) {
+      warnings.push(`第 ${page - 3}–${page} 页连续 4 页使用纯文字 bullets 版式，建议穿插 kpi / chart / timeline / matrix / two_column 提升视觉节奏。`);
+    }
+
+    if (layout === 'table' && s.table) {
+      if (s.table.rows.length > 10) {
+        warnings.push(`第 ${page} 页表格有 ${s.table.rows.length} 行，建议保留前 8–10 行核心数据或分两页展示。`);
+      }
+      if (s.table.headers.length > 7) {
+        warnings.push(`第 ${page} 页表格有 ${s.table.headers.length} 列，字号会被迫缩小，建议精简至 5–6 列以内。`);
+      }
+    }
+
+    if (layout === 'kpi' && s.kpis && s.kpis.length > 4) {
+      warnings.push(`第 ${page} 页 KPI 卡片超过 4 个（当前 ${s.kpis.length} 个），超出部分将被截断，请精选最核心的 3–4 项指标。`);
+    }
+    if (layout === 'timeline' && s.timeline && s.timeline.length > 5) {
+      warnings.push(`第 ${page} 页时间线超过 5 个节点（当前 ${s.timeline.length} 个），建议合并为 3–5 个关键阶段。`);
+    }
+    if (layout === 'chart' && s.chart && s.chart.items.length > 8) {
+      warnings.push(`第 ${page} 页图表条目超过 8 项（当前 ${s.chart.items.length} 项），建议只保留 Top 6–8 项。`);
+    }
+    if (layout === 'matrix' && s.matrix && s.matrix.length > 4) {
+      warnings.push(`第 ${page} 页矩阵卡片超过 4 块（当前 ${s.matrix.length} 块），建议控制在 2×2 四象限以内。`);
+    }
+  }
+
+  return warnings;
 }

@@ -245,7 +245,7 @@ export async function runProjectScriptForUser(opts: {
     const py = detectPythonRuntime();
     if (!py) {
       const msg =
-        '当前电脑未检测到本机 Python 环境，请立即改用 language: "node" 重写该脚本（Telo 内置完整 Node.js 与 xlsx 表格库，可 100% 离线运行）。';
+        '当前电脑未检测到本机 Python 环境，请立即改用 language: "node" 重写该脚本（Telo 内置完整 Node.js 与 xlsx / exceljs / docx 办公库，可 100% 离线运行）。';
       return {
         ok: false,
         runtime: 'python',

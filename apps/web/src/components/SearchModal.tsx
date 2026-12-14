@@ -475,7 +475,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
               )}
               {results.wikiItems.length > 0 && (
                 <>
-                  <div className="search-group-label">个人记忆（Wiki）</div>
+                  <div className="search-group-label">个人记忆</div>
                   {results.wikiItems.map(renderItem)}
                 </>
               )}

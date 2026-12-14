@@ -1,4 +1,13 @@
-import type { BotDTO, BotNoteDTO, BotNoteKind, ChannelAttachmentDTO, CreateBotRequest, SkillDTO, UserDTO } from '@teachcub/shared';
+import type {
+  BotDTO,
+  BotNoteDTO,
+  BotNoteKind,
+  ChannelAttachmentDTO,
+  CreateBotRequest,
+  SkillDTO,
+  ToolEventDTO,
+  UserDTO
+} from '@teachcub/shared';
 import type { AppDatabase } from './db.js';
 import { newId } from './crypto.js';
 import { getSkillDetailForUser, listSkillsForUser } from './catalog.js';
@@ -238,22 +247,23 @@ export function buildPremisesGateSection(bot: BotDTO, isInteractive: boolean): s
   if (premises) {
     if (isInteractive) {
       parts.push(
-        `## 开工前硬门禁（动手前 3 秒必查）\n` +
-          `- 本岗位核心前提：${premises}\n` +
-          `- 判定规则：先检查本轮用户输入、项目文件、知识库片段与上方岗位备忘——**已有就不问，直接开工**；如果缺了会直接导致结论/口径跑偏的关键前提，**严禁蒙头乱搜乱写**，立刻先调用 \`ask_clarification\` 一次性问齐（最多 3 题，给出常见选项与推荐项），等用户点选后再执行，并顺手用 \`save_bot_note\` 把长期背景记下来。`
+        `## 风险分级主动权\n` +
+          `- 本岗位关键前提：${premises}\n` +
+          `- **简单/可逆/信息够的任务直接动手交付**，末尾用 1 句话注明默认采用的口径供微调，不要动不动弹澄清卡打断节奏。\n` +
+          `- 仅在项目口径卡、文件、知识库与备忘里都缺会**改变整体方向的关键分叉**（如学制、我方甲乙立场、查地方政策缺省份年份）或高风险操作前，才调 \`ask_clarification\` 一次性问清（≤3 题、给推荐项），确认后顺手记进备忘。`
       );
     } else {
       parts.push(
-        `## 开工前提核对\n- 本岗位核心前提：${premises}\n- 当前为非交互通道，先从项目/知识库/备忘提取前提；确实缺失的字段用合理默认口径推进并在成品中明确标注【待补充】。`
+        `## 前提核对\n- 本岗位关键前提：${premises}\n- 当前为非交互通道，先从项目口径卡、知识库与备忘提取；确实缺失的字段按合理默认口径推进并在成品中标【待补充】。`
       );
     }
   }
 
   if (doneMeans) {
     parts.push(
-      `## 完工验收标准（做到全部满足才准交差）\n` +
+      `## 完工标尺\n` +
         `- ${doneMeans}\n` +
-        `- 若涉及数字汇总、跨表核对、学时学分合计或结构化数据清洗，**优先调用 \`run_project_script\`（Node.js 内置 \`xlsx\` 库）跑代码算准并打印核对结果**，绝不靠心算估算。`
+        `- 涉及汇总、占比、跨表核对、学时学分或报价算账时，**用 \`run_project_script\`（Node.js 内置 \`exceljs\`/\`xlsx\`/\`docx\`）实算核平**，不靠心算。`
     );
   }
 
@@ -295,7 +305,8 @@ const SKILL_TRIGGER_RULES: SkillTriggerRule[] = [
   { slug: 'review-code', patterns: [/审(?:查|一下)?(?:代码|改动|\bpr\b|diff)|code\s*review|合之前.*看|代码有没有坑|看(?:看|一下)这段代码/i], boost: 6 },
   { slug: 'review-security', patterns: [/安全(?:检查|排查|审计|漏洞)|密钥.*泄露|越权|sql\s*注入|路径穿越|依赖漏洞/i], boost: 6 },
   { slug: 'review-acceptance', patterns: [/上线前验收|交付前验收|帮我验收|能上线了吗|能发版了吗|照需求核一遍/i], boost: 6 },
-  { slug: 'systematic-debugging', patterns: [/报错|异常|崩溃|闪退|traceback|stack\s*trace|exit\s*code|复现\s*bug|定位根因/i], boost: 4 },
+  { slug: 'grill-me', patterns: [/挑刺|压力测试|压力追问|找漏洞|挑战.*方案|评委.*会问|有没有硬伤/i], boost: 6 },
+  { slug: 'verification-before-completion', patterns: [/交付前核验|证据核验|确认无误再交|复核一遍/i], boost: 5 },
   { slug: 'bid-rfp-breakdown', patterns: [/拆(?:解)?[^\n。]{0,10}招标|招标文件|采购公告|评标办法|评分细则|可投性|偏离表|实质性条款|控标/i], boost: 7 },
   { slug: 'bid-proposal-drafting', patterns: [/写[^\n。]{0,8}标书|起草[^\n。]{0,8}(?:标书|投标)|投标文件|标书技术方案|商务响应|评分点响应|应标方案/i], boost: 7 },
   { slug: 'bid-disqualification-audit', patterns: [/废标|终检[^\n。]{0,6}标书|交标前|查[^\n。]{0,8}标书|投标前核对|最高限价[^\n。]{0,8}核/i], boost: 7 },
@@ -307,57 +318,19 @@ const SKILL_TRIGGER_RULES: SkillTriggerRule[] = [
 ];
 
 /**
- * Compress a SKILL.md into a crisp, high-signal executable SOP (headings + rules + checklists)
- * so low-cost models absorb every hard constraint without drowning in long prose.
+ * Strip YAML frontmatter and return the full native Chinese SKILL.md intact.
+ * v0.15.0: All built-in skills are authored under 1,800 chars, so maxChars=2400 ensures ZERO truncation
+ * while still guarding against oversized custom user skills.
  */
-export function compactSkillGuideForPrompt(rawMd: string, maxChars = 1550): string {
+export function compactSkillGuideForPrompt(rawMd: string, maxChars = 2400): string {
   const withoutFrontmatter = String(rawMd || '')
     .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
     .trim();
   if (!withoutFrontmatter) return '';
   if (withoutFrontmatter.length <= maxChars) return withoutFrontmatter;
 
-  const lines = withoutFrontmatter.split(/\r?\n/);
-  const kept: string[] = [];
-  let len = 0;
-  let inCodeBlock = false;
-  let skippedCodeLines = 0;
-
-  for (const line of lines) {
-    if (line.trim().startsWith('```')) {
-      inCodeBlock = !inCodeBlock;
-      if (!inCodeBlock && skippedCodeLines > 0) {
-        skippedCodeLines = 0;
-      }
-      continue;
-    }
-    if (inCodeBlock) {
-      skippedCodeLines++;
-      continue;
-    }
-    const trimmed = line.trim();
-    if (!trimmed) {
-      if (kept.length > 0 && kept[kept.length - 1] !== '') {
-        kept.push('');
-        len += 1;
-      }
-      continue;
-    }
-    // Prioritize headings, numbered/bullet steps, and short rule lines
-    const isPriority =
-      /^#{1,4}\s/.test(trimmed) ||
-      /^[-*•]\s/.test(trimmed) ||
-      /^\d+[.)、]\s/.test(trimmed) ||
-      /红线|停点|严禁|必须|禁忌|交付|步骤|检查|口径|格式/.test(trimmed);
-
-    const piece = trimmed.length > 180 && !isPriority ? `${trimmed.slice(0, 175)}…` : line;
-    if (len + piece.length + 1 > maxChars) break;
-    kept.push(piece);
-    len += piece.length + 1;
-  }
-
-  const out = kept.join('\n').trim();
-  return out.length < withoutFrontmatter.length ? `${out}\n（完整细节可按需调用 load_skill_guide 查看）` : out;
+  const trimmed = withoutFrontmatter.slice(0, maxChars).trimEnd();
+  return `${trimmed}\n（余下细则可按需调用 load_skill_guide 或 read_skill_reference 查看）`;
 }
 
 export interface AutoInjectedSkillResult {
@@ -428,18 +401,22 @@ export function selectAutoInjectedSkills(opts: {
 
   const blocks: string[] = [];
   const loadedSkills: SkillDTO[] = [];
-  let totalBudget = 2700;
+  let totalBudget = 3800;
 
   for (const sk of picked) {
-    if (totalBudget < 400) break;
+    if (totalBudget < 600) break;
     const detail = getSkillDetailForUser(appDb, tenantId, userId, sk.id);
     if (!detail?.skillMd) continue;
-    const perLimit = Math.min(1550, totalBudget);
-    const compact = compactSkillGuideForPrompt(detail.skillMd, perLimit);
-    if (!compact) continue;
-    blocks.push(`### 【自动载入规程】${sk.label}（${sk.id}）\n${compact}`);
+    const perLimit = Math.min(2200, totalBudget);
+    const fullGuide = compactSkillGuideForPrompt(detail.skillMd, perLimit);
+    if (!fullGuide) continue;
+    const refsHint =
+      detail.references && detail.references.length > 0
+        ? `\n> 配套参考模板（走到对应步骤再按需调用 \`read_skill_reference(skillId="${sk.slug}", refPath="...")\` 读取）：${detail.references.join('、')}`
+        : '';
+    blocks.push(`### 【已载入技能】${sk.label}（${sk.slug}）\n${fullGuide}${refsHint}`);
     loadedSkills.push(sk);
-    totalBudget -= compact.length;
+    totalBudget -= fullGuide.length + refsHint.length;
   }
 
   if (blocks.length === 0) {
@@ -449,15 +426,15 @@ export function selectAutoInjectedSkills(opts: {
   return {
     skills: loadedSkills,
     promptBlock:
-      '## 本轮自动载入的核心作业规程（系统已按任务匹配，务必逐条落实，无需重复调用 load_skill_guide）\n\n' +
+      '## 本轮匹配的方法技能（完整版已载入，按实际需求灵活落地，无需重复调用 load_skill_guide）\n\n' +
       blocks.join('\n\n')
   };
 }
 
 /**
- * Compact skill index tailored for low-cost models: keeps full description only for the bot's own
- * priority skills (not already auto-injected), and collapses other general skills into one compact line
- * so the system prompt stays sharp and high-signal.
+ * Layer 1 Progressive Disclosure skill index:
+ * When a Bot has assigned role skills, only expose its job-relevant skills (plus core Office skills)
+ * so system prompt stays ultra-lean (~300 chars) instead of dumping all 34 skills into every Bot.
  */
 export function buildCompactSkillsSummary(
   orderedSkills: SkillDTO[],
@@ -472,9 +449,9 @@ export function buildCompactSkillsSummary(
     if (alreadyLoadedIds.has(s.id) || alreadyLoadedIds.has(s.slug)) continue;
     const isPref = prefSet.has(s.id.toLowerCase()) || prefSet.has(s.slug.toLowerCase());
     if (isPref) {
-      primaryLines.push(`- ${s.label} (${s.id})：${s.desc.slice(0, 72)}`);
-    } else {
-      otherNames.push(`${s.label}(${s.id})`);
+      primaryLines.push(`- ${s.label} (${s.slug})：${s.desc.slice(0, 56)}`);
+    } else if (prefSet.size === 0) {
+      otherNames.push(`${s.label}(${s.slug})`);
     }
   }
 
@@ -482,8 +459,10 @@ export function buildCompactSkillsSummary(
   if (primaryLines.length > 0) {
     parts.push(primaryLines.join('\n'));
   }
-  if (otherNames.length > 0) {
-    parts.push(`其他可按需用 load_skill_guide 读取的技能：${otherNames.join('、')}`);
+  if (prefSet.size > 0) {
+    parts.push('（按需用 `load_skill_guide` 读完整规程、用 `read_skill_reference` 读配套模板）');
+  } else if (otherNames.length > 0) {
+    parts.push(`可按需调用 load_skill_guide 读取的技能：${otherNames.slice(0, 18).join('、')}`);
   }
   return parts.join('\n');
 }
@@ -509,38 +488,84 @@ export function assessDelegationQuality(opts: {
   attachments: ChannelAttachmentDTO[];
   validatorReport: string;
   toolErrorCount: number;
+  toolEvents?: ToolEventDTO[];
 }): DelegationQualityCheck {
-  const { targetBot, taskText, doneMeans, replyContent, attachments, validatorReport, toolErrorCount } = opts;
+  const { targetBot, taskText, doneMeans, replyContent, attachments, validatorReport, toolErrorCount, toolEvents = [] } = opts;
   const issues: string[] = [];
   const cleanReply = String(replyContent || '').trim();
-  const combinedSpec = `${taskText}\n${doneMeans || ''}`;
+  const doneSpec = String(doneMeans || '').trim();
+  const isWaitingForUser = /ask_clarification|等你确认|请先确认|请确认后继续/.test(cleanReply);
 
   // 1. Validator failed without repair
   if (validatorReport && /提示需修订|失败|error|未通过/i.test(validatorReport) && !/通过/.test(validatorReport)) {
     issues.push(`离线质检未通过（${validatorReport.slice(0, 180)}），必须按报错逐项修平后重新校验`);
   }
 
-  // 2. Deliverable file requested explicitly in user/task prompt, yet zero files were written/exported
-  // (avoid triggering full rework when user only asked for text review/advice and reply is already substantive)
+  // 2. Deliverable file requested explicitly in taskText OR doneMeans, yet missing or wrong extension
+  const noFileOverride = /仅(?:分析|回答|建议|讨论|梳理大纲|先给思路|不要生成文件|先不写文件|直接输出|直接回复)/i.test(taskText);
   const taskExplicitlyRequestsFile =
-    /(?:导出|生成|输出|制作|写一份|落盘).{0,24}(?:\.docx|\.xlsx|\.pptx|Word|Excel|PPT|文档|表格|课件|报告|台账|对账表|方案)/i.test(
-      taskText
-    ) && !/仅(?:分析|回答|建议|讨论|梳理大纲|先给思路|不要生成文件|先不写文件|直接输出|直接回复)/i.test(taskText);
-  if (
-    taskExplicitlyRequestsFile &&
-    attachments.length === 0 &&
-    targetBot.slug !== 'growth-mentor' &&
-    !/ask_clarification|等你确认|请先确认/.test(cleanReply)
-  ) {
-    issues.push('任务明确要求产出交付文件，但本轮尚未写入或导出任何文件，请直接把完整成品落盘到项目目录');
+    !noFileOverride &&
+    /(?:导出|生成|输出|制作|写一份|落盘|产出|交付).{0,24}(?:\.docx|\.xlsx|\.pptx|\.html|\.csv|Word|Excel|PPT|文档|表格|课件|报告|台账|对账表|方案)/i.test(
+      `${taskText}\n${doneSpec}`
+    );
+
+  if (taskExplicitlyRequestsFile && targetBot.slug !== 'growth-mentor' && !isWaitingForUser) {
+    if (attachments.length === 0) {
+      issues.push('任务或验收标准明确要求产出交付文件，但本轮尚未写入或导出任何文件，请直接把完整成品落盘到项目目录');
+    } else if (doneSpec) {
+      // Check specific extension explicitly demanded in doneMeans (e.g. ".xlsx", ".docx", ".pptx", ".html")
+      const extMatches = Array.from(doneSpec.matchAll(/\.(docx|xlsx|pptx|html|csv)\b/gi)).map((m) =>
+        m[1].toLowerCase()
+      );
+      const uniqueRequiredExts = Array.from(new Set(extMatches));
+      const actualExts = new Set(
+        attachments.map((a) => String(a.ext || a.name.split('.').pop() || '').replace(/^\./, '').toLowerCase())
+      );
+      const missingExts = uniqueRequiredExts.filter((ext) => !actualExts.has(ext));
+      if (missingExts.length > 0) {
+        issues.push(
+          `验收标准明确要求产出 ${missingExts.map((e) => `.${e}`).join(' / ')} 成品，但当前仅产出 ${
+            attachments.map((a) => a.name).join('、') || '无文件'
+          }，请补齐对应格式成品`
+        );
+      }
+    }
   }
 
-  // 3. Empty or near-empty stub reply with no file output
+  // 3. Explicit script/calculation verification demanded in doneMeans
+  if (
+    doneSpec &&
+    !isWaitingForUser &&
+    /(?:脚本|实算|核平|run_project_script|公式重算|验算)/i.test(doneSpec) &&
+    opts.toolEvents !== undefined
+  ) {
+    const ranScript = toolEvents.some(
+      (ev) => (ev.toolName === 'run_project_script' || ev.toolName === 'run_role_validator') && ev.status === 'done'
+    );
+    const explicitlyDemandsScript = /(?:脚本|run_project_script)/i.test(doneSpec);
+    const hasXlsx = attachments.some((a) => /\.xlsx$/i.test(a.name) || String(a.ext || '').toLowerCase() === 'xlsx');
+    if (!ranScript && (explicitlyDemandsScript || !hasXlsx)) {
+      issues.push('验收标准要求通过脚本实算核平数据，但本轮尚未调用 run_project_script 完成核算，请用脚本算准并打印核对结果');
+    }
+  }
+
+  // 4. Explicit source/citation requirement in doneMeans
+  if (
+    doneSpec &&
+    !isWaitingForUser &&
+    /(?:原文链接|真实出处|附出处|标明出处|引用来源)/i.test(doneSpec) &&
+    attachments.length === 0 &&
+    !/(?:https?:\/\/|\[出处|来源[:：]|《[^》]{2,30}》|发文|附件|知识库)/i.test(cleanReply)
+  ) {
+    issues.push('验收标准要求标明真实出处或原文链接，但当前回复缺少明确来源标注，请补充查证出处');
+  }
+
+  // 5. Empty or near-empty stub reply with no file output
   if (cleanReply.length < 12 && attachments.length === 0) {
     issues.push('本轮回复内容过短或未形成完整交付结论，请补充清晰结论、核对结果与产物说明');
   }
 
-  // 4. Multiple unrecovered tool failures with short output
+  // 6. Multiple unrecovered tool failures with short output
   if (toolErrorCount >= 2 && cleanReply.length < 180 && attachments.length === 0) {
     issues.push('本轮工具调用连续报错后未完成自愈补救，请调整工具/脚本方案完成交付');
   }

@@ -68,6 +68,7 @@ import {
 import {
   isDesktopApp,
   openNativePath,
+  setDesktopTheme,
   subscribeDesktopUpdateState
 } from './utils/desktop';
 
@@ -173,8 +174,7 @@ export const App: React.FC = () => {
   // v0.6.0: Personal Wiki, Conflicts & Clarity Interactive Cards
   const [wikiPages, setWikiPages] = useState<WikiPageDTO[]>([]);
   const [pendingWikiConflicts, setPendingWikiConflicts] = useState<WikiConflictDTO[]>([]);
-  const [focusWikiPageId, setFocusWikiPageId] = useState<string | null>(null);
-  const [focusWikiConflictId, setFocusWikiConflictId] = useState<string | null>(null);
+  const [kbHomeTick, setKbHomeTick] = useState(0);
   const [scheduledRefreshTick, setScheduledRefreshTick] = useState(0);
   const [focusReadDocName, setFocusReadDocName] = useState<string | null>(null);
   const [clarities, setClarities] = useState<ClarityRequestDTO[]>([]);
@@ -506,6 +506,8 @@ export const App: React.FC = () => {
       const next = compute();
       setResolvedTheme(next);
       document.documentElement.dataset.theme = next;
+      document.documentElement.style.backgroundColor = next === 'dark' ? '#181613' : '#f8f6f2';
+      void setDesktopTheme(next, mode);
     };
     apply();
     try {
@@ -855,8 +857,6 @@ export const App: React.FC = () => {
     setPinnedPanelProjectId(null);
     setWikiPages([]);
     setPendingWikiConflicts([]);
-    setFocusWikiPageId(null);
-    setFocusWikiConflictId(null);
     setFocusKbId(null);
     setFocusReadDocName(null);
     setClarities([]);
@@ -1887,10 +1887,10 @@ export const App: React.FC = () => {
   };
 
   const handleOpenWikiPage = useCallback(
-    (pageId: string, conflictId?: string) => {
-      setFocusWikiPageId(pageId);
-      setFocusWikiConflictId(conflictId || null);
-      setRoute('kb');
+    (_pageId: string, _conflictId?: string) => {
+      // v0.14.0: Personal memory lives minimally inside 「设置 → 个人记忆」
+      setSettingsTab('memory');
+      setSettingsOpen(true);
       void refreshWiki();
     },
     [refreshWiki]
@@ -1941,15 +1941,6 @@ export const App: React.FC = () => {
       notify(customPrompt ? `已将「${artifact.name}」修改意见填入消息输入框` : `已将「${artifact.name}」带入消息输入框`);
     },
     [loadProjectFiles, notify]
-  );
-
-  const handleInsertWikiToChat = useCallback(
-    (page: WikiPageDTO) => {
-      setChannelDraftPrompt(`请参考 @Wiki:${page.title} 的背景，帮我继续推进：`);
-      setRoute('messages');
-      notify(`已在消息输入框中引用 @Wiki:${page.title}`);
-    },
-    [notify]
   );
 
   const handleEnhancePrompt = async () => {
@@ -2296,8 +2287,10 @@ export const App: React.FC = () => {
             void refreshKnowledgeBases();
           }
           if (nextRoute === 'kb') {
+            if (route === 'kb') {
+              setKbHomeTick((n) => n + 1);
+            }
             void refreshKnowledgeBases();
-            void refreshWiki();
           }
         }}
         onOpenSettings={() => {
@@ -2591,15 +2584,10 @@ export const App: React.FC = () => {
             knowledgeBases={knowledgeBases}
             kbEngine={kbEngine}
             selectedKbIds={activeSelectedKbIds}
-            wikiPages={wikiPages}
-            pendingConflicts={pendingWikiConflicts}
-            initialWikiPageId={focusWikiPageId}
-            initialConflictId={focusWikiConflictId}
             initialKbId={focusKbId}
             initialReadDocName={focusReadDocName}
+            homeResetTick={kbHomeTick}
             onConsumeInitialTarget={() => {
-              setFocusWikiPageId(null);
-              setFocusWikiConflictId(null);
               setFocusKbId(null);
               setFocusReadDocName(null);
             }}
@@ -2614,13 +2602,10 @@ export const App: React.FC = () => {
             }}
             onDeleteKb={handleDeleteKb}
             onRefreshKbs={refreshKnowledgeBases}
-            onRefreshWiki={refreshWiki}
             onOpenKbModelSettings={() => {
               setSettingsTab('kb-engine');
               setSettingsOpen(true);
             }}
-            onJumpToSource={handleJumpToSource}
-            onInsertWikiToChat={handleInsertWikiToChat}
             onNotify={notify}
           />
         </Suspense>
@@ -2772,6 +2757,9 @@ export const App: React.FC = () => {
             knowledgeBases={knowledgeBases}
             kbEngine={kbEngine}
             projects={projects}
+            wikiPages={wikiPages}
+            pendingConflicts={pendingWikiConflicts}
+            onRefreshWiki={refreshWiki}
             onClose={() => setSettingsOpen(false)}
             onUpdateSettings={handleUpdateSettings}
             onReplaceSettings={(next) => setSettings(next)}
