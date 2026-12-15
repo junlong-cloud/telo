@@ -1,6 +1,6 @@
 {
   "name": "@teachcub/server",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,7 +9,8 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "tsx --test src/**/*.test.ts",
-    "eval": "tsx src/harness-eval.ts"
+    "eval": "tsx src/harness-eval.ts",
+    "eval:biz": "tsx src/biz-eval.ts"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "^1.8.0",

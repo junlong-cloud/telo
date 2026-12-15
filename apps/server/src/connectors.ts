@@ -3,6 +3,7 @@ import net from 'node:net';
 import { Router } from 'express';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 import type {
+  BotMcpPolicy,
   CreateMcpConnectorRequest,
   ImportMcpJsonRequest,
   ImportMcpJsonResponse,
@@ -1010,8 +1011,14 @@ function normalizeConnectorToolName(
 export function buildConnectorToolsForUser(
   appDb: AppDatabase,
   tenantId: string,
-  userId: string
+  userId: string,
+  mcpPolicy?: BotMcpPolicy
 ): AgentTool<any>[] {
+  if (mcpPolicy?.mode === 'none') {
+    return [];
+  }
+  const selectedIds =
+    mcpPolicy?.mode === 'selected' ? new Set(mcpPolicy.connectorIds.map((x) => String(x))) : null;
   const rows = appDb.db
     .prepare(
       `SELECT * FROM mcp_connectors
@@ -1024,6 +1031,7 @@ export function buildConnectorToolsForUser(
   const agentTools: AgentTool<any>[] = [];
 
   for (const row of rows) {
+    if (selectedIds && !selectedIds.has(row.id)) continue;
     const tools = parseToolsJson(row.tools_json);
     if (tools.length === 0) continue;
 

@@ -116,7 +116,7 @@ test('Suite 39: Telo v0.10.0 10-Bot Roster, 6 Teams, 11 Promoted Domain Skills, 
       '财务 must include manage_scheduled_task for tax/budget reminders'
     );
 
-    assert.equal(botsRes.json.teams.length, 8, 'Must expose 8 Campus & All-Office Expert Teams');
+    assert.equal(botsRes.json.teams.length, 9, 'Must expose 9 Campus & All-Office Expert Teams');
     const teamSlugs = (botsRes.json.teams as Array<{ slug: string }>).map((t) => t.slug);
     assert.ok(teamSlugs.includes('deep-report-team'), 'Must include 深度研究与领导汇报团');
     assert.ok(teamSlugs.includes('brand-campaign-team'), 'Must include 品牌宣发与专题策划团');

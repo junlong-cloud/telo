@@ -699,7 +699,7 @@ test('TeachCub Server v0.1.0 full integration: auth, isolation, projects, Pi str
     const botsInit = await api('/api/bots', { cookie: adminCookie });
     assert.equal(botsInit.status, 200);
     assert.ok(botsInit.json.bots.length >= 14, 'should seed Telo Bot + 13 core bots including product-dev & commerce/compliance trio');
-    assert.equal(botsInit.json.teams.length, 8, 'should expose 8 campus & all-office expert teams');
+    assert.equal(botsInit.json.teams.length, 9, 'should expose 9 campus & all-office expert teams');
     assert.ok(botsInit.json.toolCatalog.length >= 18, 'should expose full native + safe campus tool catalog');
 
     // Install 教研课程建设团 and verify reused bots (演示/调研/审核 already installed, 教研专家 newly installed!)

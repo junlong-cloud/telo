@@ -906,6 +906,123 @@ export type BotAvatarStyle =
   | 'search-lime'
   | 'pen-coral';
 
+export type CapabilityAccessMode = 'enabled' | 'on_demand' | 'disabled';
+
+export interface BotCapabilityPolicy {
+  unselectedSkills: CapabilityAccessMode;
+  officeExport: CapabilityAccessMode;
+  scriptSandbox: CapabilityAccessMode;
+  webResearch: CapabilityAccessMode;
+  browser: CapabilityAccessMode;
+  scheduled: CapabilityAccessMode;
+  localShell: CapabilityAccessMode;
+}
+
+export type BotCapabilityKey = keyof BotCapabilityPolicy;
+
+export interface BotCapabilityGroupMeta {
+  key: BotCapabilityKey;
+  label: string;
+  description: string;
+  toolIds: string[];
+  desktopOnly?: boolean;
+}
+
+export const BOT_CAPABILITY_GROUPS: BotCapabilityGroupMeta[] = [
+  {
+    key: 'unselectedSkills',
+    label: '未选技能',
+    description: '「技能」栏未单独勾选的其他技能',
+    toolIds: []
+  },
+  {
+    key: 'officeExport',
+    label: '办公文档导出',
+    description: '生成与修改 Word、Excel、PPTX 成品与母版套版',
+    toolIds: ['export_office_document', 'create_pptx_deck', 'read_pptx_deck', 'edit_pptx_deck']
+  },
+  {
+    key: 'scriptSandbox',
+    label: '代码与脚本沙箱',
+    description: '静默运行脚本核算数据、校验规范与批量处理',
+    toolIds: ['run_project_script', 'run_role_validator', 'analyze_csv_table']
+  },
+  {
+    key: 'webResearch',
+    label: '联网检索与抓页',
+    description: '多引擎搜索公开政策、论文与网页正文',
+    toolIds: ['web_search', 'fetch_webpage', 'fetch_url']
+  },
+  {
+    key: 'browser',
+    label: '操控浏览器',
+    description: '操作侧边栏内嵌浏览器浏览页面、点击与截图',
+    toolIds: ['browser_navigate', 'browser_click', 'browser_type', 'browser_read_page']
+  },
+  {
+    key: 'scheduled',
+    label: '定时任务',
+    description: '创建与管理定时自动执行的盯盘或提醒任务',
+    toolIds: ['manage_scheduled_task']
+  },
+  {
+    key: 'localShell',
+    label: '本机终端与系统排障',
+    description: '诊断本机环境与执行终端命令（仅桌面端可用）',
+    toolIds: ['run_local_command'],
+    desktopOnly: true
+  }
+];
+
+export const DEFAULT_BOT_CAPABILITY_POLICY: BotCapabilityPolicy = {
+  unselectedSkills: 'enabled',
+  officeExport: 'enabled',
+  scriptSandbox: 'enabled',
+  webResearch: 'enabled',
+  browser: 'enabled',
+  scheduled: 'enabled',
+  localShell: 'disabled'
+};
+
+export type BotMcpPolicy =
+  | { mode: 'all' }
+  | { mode: 'none' }
+  | { mode: 'selected'; connectorIds: string[] };
+
+export const DEFAULT_BOT_MCP_POLICY: BotMcpPolicy = { mode: 'all' };
+
+function normCapMode(v: unknown, fallback: CapabilityAccessMode): CapabilityAccessMode {
+  if (v === 'enabled' || v === 'on_demand' || v === 'disabled') return v;
+  return fallback;
+}
+
+export function normalizeBotCapabilityPolicy(
+  raw?: Partial<BotCapabilityPolicy> | null,
+  fallback: BotCapabilityPolicy = DEFAULT_BOT_CAPABILITY_POLICY
+): BotCapabilityPolicy {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    unselectedSkills: normCapMode(src.unselectedSkills, fallback.unselectedSkills),
+    officeExport: normCapMode(src.officeExport, fallback.officeExport),
+    scriptSandbox: normCapMode(src.scriptSandbox, fallback.scriptSandbox),
+    webResearch: normCapMode(src.webResearch, fallback.webResearch),
+    browser: normCapMode(src.browser, fallback.browser),
+    scheduled: normCapMode(src.scheduled, fallback.scheduled),
+    localShell: normCapMode(src.localShell, fallback.localShell)
+  };
+}
+
+export function normalizeBotMcpPolicy(raw?: unknown): BotMcpPolicy {
+  if (!raw || typeof raw !== 'object') return { mode: 'all' };
+  const obj = raw as { mode?: unknown; connectorIds?: unknown };
+  if (obj.mode === 'none') return { mode: 'none' };
+  if (obj.mode === 'selected') {
+    const ids = Array.isArray(obj.connectorIds) ? obj.connectorIds.map((x) => String(x)).filter(Boolean) : [];
+    return { mode: 'selected', connectorIds: Array.from(new Set(ids)) };
+  }
+  return { mode: 'all' };
+}
+
 export interface BotDTO {
   id: string;
   slug: string;
@@ -929,6 +1046,8 @@ export interface BotDTO {
   skillIds: string[];
   toolMode: 'all' | 'selected';
   toolIds: string[];
+  capabilityPolicy: BotCapabilityPolicy;
+  mcpPolicy: BotMcpPolicy;
   kbIds: string[];
   validatorName: string | null;
   roleAssetSlug: string | null;
@@ -985,6 +1104,8 @@ export interface CreateBotRequest {
   skillIds?: string[];
   toolMode?: 'all' | 'selected';
   toolIds?: string[];
+  capabilityPolicy?: Partial<BotCapabilityPolicy>;
+  mcpPolicy?: BotMcpPolicy;
   kbIds?: string[];
   validatorName?: string | null;
   maxTurns?: number;
@@ -1005,6 +1126,35 @@ export interface BotNoteDTO {
   sourceQuote: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface UpdateBotNoteRequest {
+  kind?: BotNoteKind;
+  content?: string;
+}
+
+export interface BotActivityJumpTarget {
+  kind: 'channel' | 'session';
+  id: string;
+}
+
+export interface BotActivityItemDTO {
+  runId: string;
+  title: string;
+  summary: string;
+  status: 'running' | 'done' | 'error' | 'aborted';
+  sourceType: 'dm' | 'group' | 'session' | 'delegate' | 'scheduled' | 'im';
+  sourceLabel: string;
+  jumpTarget: BotActivityJumpTarget | null;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+export interface BotActivityResponse {
+  runningCount: number;
+  completedCount: number;
+  recentSessions: BotActivityItemDTO[];
+  doneItems: BotActivityItemDTO[];
 }
 
 export interface ToolCatalogItemDTO {
@@ -1129,6 +1279,9 @@ export interface AgentRunDTO {
   sourceId: string;
   sourceTitle: string;
   taskPreview: string;
+  resultSummary?: string;
+  channelId?: string | null;
+  taskSessionId?: string | null;
   status: 'running' | 'done' | 'error' | 'aborted';
   model: string;
   stepsCount: number;

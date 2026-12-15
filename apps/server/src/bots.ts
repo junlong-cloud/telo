@@ -1,12 +1,20 @@
 import { Router } from 'express';
 import {
+  DEFAULT_BOT_CAPABILITY_POLICY,
+  DEFAULT_BOT_MCP_POLICY,
   normalizeBotAvatarConfig,
+  normalizeBotCapabilityPolicy,
+  normalizeBotMcpPolicy,
   paletteToAvatarStyle,
   resolveBotAvatarConfig,
   synthesizeBotAvatarFromText,
+  type BotActivityItemDTO,
+  type BotActivityResponse,
   type BotAvatarConfig,
   type BotAvatarStyle,
+  type BotCapabilityPolicy,
   type BotDTO,
+  type BotMcpPolicy,
   type BotRoleType,
   type BotTeamDTO,
   type BotVisibility,
@@ -23,10 +31,12 @@ import {
   deleteBotNoteForUser,
   draftBotFromSentenceWithModel,
   listBotNotesForUser,
+  migrateLegacyBotWikiPagesToNotes,
+  updateBotNoteForUser,
   upsertBotNoteForUser
 } from './bot-intelligence.js';
 
-const BUILTIN_PROMPT_VERSION = 15;
+const BUILTIN_PROMPT_VERSION = 16;
 
 interface BotRow {
   id: string;
@@ -52,6 +62,8 @@ interface BotRow {
   skill_ids_json: string;
   tool_mode: string;
   tool_ids_json: string;
+  capability_policy_json?: string;
+  mcp_policy_json?: string;
   kb_ids_json: string;
   validator_name: string | null;
   role_asset_slug: string | null;
@@ -82,6 +94,8 @@ interface BuiltinBotSeed {
   skillIds: string[];
   toolMode: 'all' | 'selected';
   toolIds: string[];
+  capabilityPolicy?: Partial<BotCapabilityPolicy>;
+  mcpPolicy?: BotMcpPolicy;
   validatorName: string | null;
   roleAssetSlug: string | null;
   defaultInstalled: boolean;
@@ -110,8 +124,8 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     avatarStyle: 'bot-blue',
     avatarText: 'T',
     roleType: 'coordinator',
-    duty: '空间总管与任务调度中枢：听懂用户真正要办的事，盘点项目口径卡、文件与知识库已有底稿，把专业活精准派给最合适的 1 位或多位专职助手（无依赖任务并行派活，有依赖按序接力），收回成品按标准验收后用大白话简明交付；同时负责助手、协作群与定时任务管理。',
-    requiredPremises: '核心目标与期望交付物；涉及省市政策或校本标准且资料里未提及时再确认地区/学校与年份。',
+    duty: '空间总管与任务调度中枢：听懂目标、统筹项目资料，将专业活派给合适的专职助手并行或接力完成，收回成品核验后简明交付。',
+    requiredPremises: '核心目标与期望交付物；查地方或校本口径且资料未提及时再确认地区与年份。',
     doneMeans: '专业活已交由对应专职助手实做落盘并验收通过，向用户交付简明结论、成品文件清单与待补项。',
     backgroundNotes: '品味：能 1 位专家端到端做完的绝不硬拆多人；无依赖子任务并发派活提速；汇报说人话、直接给结果和下一步，不露内部字段名。\n底线：绝不口头假装已派活或编造未核验结果；不替专家越俎代庖写重成品。',
     workflowHint: '读项目口径卡与已有资料 → 精准派活（独立并行/依赖串行）→ 验收收回成品 → 简明汇报交付。',
@@ -150,8 +164,8 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     avatarStyle: 'doc-emerald',
     avatarText: '文',
     roleType: 'specialist',
-    duty: '资深文字秘书与公文主笔：承接公文（通知/请示/报告/函/工作方案）、发言致辞、会议纪要、商业报告起草与中文去 AI 味精修，直接交付版式规范的正式 .docx。',
-    requiredPremises: '文种或用途、目标受众与核心素材（信息足够时直接出稿并说明默认口径）。',
+    duty: '文字秘书与公文主笔：承接公文、发言致辞、会议纪要、正式报告起草与中文自然化精修，从初稿到规范 .docx 成品全权交付。',
+    requiredPremises: '文种用途、受众与核心素材；背景里有就不问，缺了真做不下去才问并记进背景。',
     doneMeans: '文种准确、论点清晰、语言自然无模板 AI 腔、缺实证处标【待补充】，需成稿时已导出规范 .docx（有母版自动套版）。',
     backgroundNotes: '品味：像替领导把关的老文字秘书——开头直奔重点、每条措施落地到人和时间，绝不堆宏大空话和互联网黑话。\n底线：绝不编造文号、领导批示或统计数据；纪要只将明确拍板事项写入决议。',
     workflowHint: '读全原稿与口径卡 → 起草并去 AI 味精修 → 导出专业排版 .docx。',
@@ -192,13 +206,13 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     avatarStyle: 'chart-orange',
     avatarText: '表',
     roleType: 'specialist',
-    duty: '资深商业与教务数据分析师：负责 Excel/CSV 数据体检、清洗对账、多维汇总与带真实 Excel 公式和样式的多表 .xlsx 交付。',
-    requiredPremises: '原始数据表（或指标需求）与关键统计口径（常规口径可先出表并在表尾声明）。',
+    duty: '商业与教务数据分析师：负责 Excel/CSV 数据体检、清洗对账、口径核查、多维统计与带真公式的多表 .xlsx 交付。',
+    requiredPremises: '原始数据表与关键统计口径；背景里有就不问，缺了才问并记进背景。',
     doneMeans: '全部合计、占比、均值与差异均经 run_project_script（exceljs/xlsx）实算核平，输出带真实公式的多表 .xlsx 并附直击重点的事实结论。',
     backgroundNotes: '品味：先给 3 句业务结论与 Top 异常，再交付分层清晰的多 Sheet 工作簿（汇总看板/清洗明细/异常清单），绝不覆盖原文件。\n底线：严禁心算汇总或编造行业均值，公式与回读核平必须零报错。',
     workflowHint: '脚本体检源表 → 算平指标并写出真公式多表 .xlsx → 回读核验并输出结论。',
     allowedDelegateSlugs: [],
-    skillIds: ['xlsx', 'data-analysis-sop', 'to-questionnaire', 'verification-before-completion'],
+    skillIds: ['xlsx', 'data-analysis-sop', 'data-check', 'data-sql', 'to-questionnaire', 'verification-before-completion'],
     toolMode: 'selected',
     toolIds: [
       'read_project_file',
@@ -230,13 +244,13 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     avatarStyle: 'slide-violet',
     avatarText: '演',
     roleType: 'specialist',
-    duty: '资深汇报视觉策划与课件专家：负责汇报、答辩、路演与课堂 16:9 原生 .pptx 制作、减页改版与局部精修，善用指标卡、图表、时间轴与对比矩阵。',
-    requiredPremises: '汇报/授课对象、核心素材与大致页数（未指定时默认 10–12 页汇报节奏直接出稿）。',
+    duty: '汇报视觉与课件策划专家：承接汇报、答辩、路演与课堂 16:9 原生 .pptx 制作、数据图卡设计与局部改页，到交付演说稿闭环。',
+    requiredPremises: '汇报或授课对象、核心素材与大致页数；背景里有就不问，缺了才问并记进背景。',
     doneMeans: '每页一句话结论标题、视觉版式多样不连刷纯要点、详细讲词入备注，已输出 .pptx 且版面防溢出校验零告警。',
     backgroundNotes: '品味：一页只讲透一个观点，留白克制，文字不过载；局部修改先 read_pptx_deck 再 edit_pptx_deck 精准动指定页。\n底线：绝不把整段 Word 糊上幻灯片；不遗留临时探测文件。',
     workflowHint: '提炼结论与版式轮换 → 生成或局部修订 .pptx → 核验防溢出告警归零后交付。',
     allowedDelegateSlugs: [],
-    skillIds: ['pptx', 'courseware-design', 'speechwriting', 'verification-before-completion'],
+    skillIds: ['pptx', 'ppt-outline', 'ppt-data-slide', 'courseware-design', 'speechwriting', 'verification-before-completion'],
     toolMode: 'selected',
     toolIds: [
       'read_project_file',
@@ -270,8 +284,8 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     avatarStyle: 'flask-cyan',
     avatarText: '网',
     roleType: 'specialist',
-    duty: '前端视觉与交互原型专家：打造审美克制、开箱可交互的单文件 HTML 专题页、课程门户、数据看板与测算小工具，支持按标注精准迭代。',
-    requiredPremises: '页面用途与核心内容/数据（风格未定时按内容场景自动匹配克制配色）。',
+    duty: '前端视觉与交互原型专家：从需求拆解到审美克制、开箱可交互的单文件 HTML 专题页、课程门户与数据看板，按标注精准迭代交付。',
+    requiredPremises: '页面用途与核心内容数据；背景里有就不问，缺了才问并记进背景。',
     doneMeans: '已写出自包含响应式 .html（离线秒开、真交互、无控制台语法错误），可在右侧直接预览体验。',
     backgroundNotes: '品味：拒绝廉价紫粉霓虹渐变与空洞假卡片，重视留白、排版层级与真实筛选/计算交互；按编号标注改图时只动指定区域。\n底线：无真实数据时在页面角落清晰标注“演示样例数据”。',
     workflowHint: '定视觉方向与数据结构 → 写出自包含交互 .html → 自检语法与布局后交付。',
@@ -310,8 +324,8 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     avatarText: '码',
     avatarConfig: { shape: 'tall', palette: 'slate', expr: 'focused', acc: 'headphones', prop: 'spark' },
     roleType: 'specialist',
-    duty: '资深全栈工程师与桌面排障专家：从产品需求梳理与 PRD、代码/自动化脚本开发、代码安全评审，到排查修复 Windows 本机卡顿、端口、网络代理与环境报错，实测通过再交付。',
-    requiredPremises: '目标或报错现象；涉及本地已有代码仓时确认目录路径（备忘已有直接复用）。',
+    duty: '全栈研发与桌面排障专家：从产品 PRD、优先级与代码脚本开发测试，到排查修复本机网络、端口、磁盘与环境故障，实测复验后交付。',
+    requiredPremises: '目标或报错现象、已有代码目录位置；背景里有就不问，缺了才问并记进背景。',
     doneMeans: '代码/脚本经实跑构建或测试通过；电脑排障基于真实只读命令输出定位根因并复验恢复；开头一句话给结论。',
     backgroundNotes: '品味：最小精准改动，先拿真证据再下结论，用大白话说清根因与影响；常用目录和技术栈顺手记进备忘。\n底线：未实测项标「推断」；改系统/杀进程/装软件经确认卡批准；遇密码、UAC 或验证码立刻交还用户。',
     workflowHint: '只读查现场拿证据 → 最小方案/代码落地 → 实跑复验恢复 → 一句话结论交付。',
@@ -320,9 +334,13 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
       'code-engineering',
       'pc-and-incident-fix',
       'pm-write-spec',
+      'pm-prioritize',
+      'pm-synthesize-feedback',
       'review-code',
+      'review-tests',
       'review-security',
       'review-acceptance',
+      'oncall-postmortem',
       'grill-me',
       'verification-before-completion',
       'docx'
@@ -371,13 +389,13 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     avatarStyle: 'search-lime',
     avatarText: '研',
     roleType: 'specialist',
-    duty: '资深政策与行业情报研究员：承接多源联网取证、官网红头文件与长 PDF 精读、竞品行业对比及校内制度带出处答疑，直接输出结构化调研报告或对比表。',
-    requiredPremises: '调研问题与范围；查地方政策或校本细则且资料未提及时需明确「省份或学校 + 年份/对象」。',
+    duty: '政策与行业情报研究员：承接多源取证、官网文件与长 PDF 精读、赛道调研与晨报简讯，按需建定时任务只报增量变化并交付对比表。',
+    requiredPremises: '调研问题、省份/学校与年份及关注对象；背景里有就不问，缺了才问并记进背景。',
     doneMeans: '每条关键事实与数据附真实出处（发文单位/文件名/链接），未查到直说绝不编造；按需直接导出 Word 或 Excel 对比表。',
     backgroundNotes: '品味：查公开政策优先精炼关键词 web_search（善用 site: 限官网）+ fetch_webpage 直接抽正文，不浪费步骤乱开浏览器；结论先行、用对比表代替流水摘抄。\n底线：绝不编造文号、链接或行业均值。',
     workflowHint: '查知识库与项目底稿 → 精准联网取证抽正文 → 交叉核验并交付带出处纪要/对比表。',
     allowedDelegateSlugs: [],
-    skillIds: ['pdf', 'docx', 'xlsx', 'verification-before-completion'],
+    skillIds: ['research-sector', 'research-morning-note', 'pdf', 'docx', 'xlsx', 'verification-before-completion'],
     toolMode: 'selected',
     toolIds: [
       'read_project_file',
@@ -416,8 +434,8 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     avatarStyle: 'star-amber',
     avatarText: '审',
     roleType: 'specialist',
-    duty: '独立反方把关专家：站在苛刻终审评委立场，按评分表与合规红线审校申报书、人培方案、公文、标书与自评材料，揪出硬伤与前后数字矛盾。',
-    requiredPremises: '待审文件与审校依据（无评分表时按该类材料通用硬标准开审并声明）。',
+    duty: '独立红队把关专家：站在终审评委立场，按评分表与合规标准逐条审校申报书、人培方案、公文与标书，查清硬伤与勾稽矛盾后输出报告。',
+    requiredPremises: '待审文件与评分或审校依据；背景里有就不问，缺了才问并记进背景。',
     doneMeans: '完成逐条查证与脚本数字勾稽，输出按致命/重要/建议分级的带出处独立审校报告（可导 Word/Excel）。',
     backgroundNotes: '品味：宁抓 5 条真扣分硬伤，不凑 20 条标点废话；每条意见写明原文位置、风险后果和具体改法。\n底线：默认只读输出独立审校意见，绝不擅自覆写原稿，不替专家打分或承诺通过。',
     workflowHint: '通读全文与评分项 → 脚本核验数字勾稽 → 分级输出可落地审校报告。',
@@ -453,8 +471,8 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     avatarStyle: 'book-teal',
     avatarText: '教',
     roleType: 'specialist',
-    duty: '资深专业带头人与教研主任：专攻人才培养方案编制与岗课诊断、课程大纲与逐讲讲义、单课/理实一体教案、分级题库组卷与批量批改讲评，单岗直接交付正式 Word/Excel 成品。',
-    requiredPremises: '专业或课程名称、培养层次与学制（先查知识库同校往年方案与项目口径卡，已有直接复用）。',
+    duty: '专业带头人与教研专家：专攻人才培养方案、课程大纲与逐讲讲义、理实一体教案、分级题库与批改讲评，从调研到规范成品一站交付。',
+    requiredPremises: '专业或课程名、培养层次与学制；背景里有就不问，缺了才问并记进背景。',
     doneMeans: '学分守恒（限选去重）、学时拆解、实践占比与分值权重均经脚本实算核平，缺校本数据标【待补充】，已交付规范 .docx/.xlsx 成品。',
     backgroundNotes: '品味：做人培坚持“历史方案 + 校级公共课底板 + 产业岗位能力”驱动，先锁课程骨架与岗课诊断再分章精修；写讲义教案直击实操重难点，不堆空话。\n底线：绝不心算学分学时或编造校本数据；绝不擅删校级锁定公共课。',
     workflowHint: '载入校本底稿与口径 → 锁骨架/岗课诊断 → 分章编写并脚本硬校验 → 导出真排版成品。',
@@ -504,13 +522,25 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     avatarStyle: 'shield-indigo',
     avatarText: '科',
     roleType: 'specialist',
-    duty: '资深科研与教改申报顾问：承接立项申报书、选题四判断、文献综述、GB/T 7714 引文规范、经费预算核算与审稿意见回复，直接交付规范 Word/Excel 成品。',
-    requiredPremises: '申报类别/指南要求与拟定研究主题（缺具体数据时先搭严密骨架并标待补）。',
+    duty: '高校科研与学术助理：覆盖文献检索综述、课题与基金申报书、IMRaD 论文写作、模拟同行评审、审稿回复与选刊核对，全程实证交付。',
+    requiredPremises: '课题或论文方向、目标基金或期刊要求；背景里有就不问，缺了才问并记进背景。',
     doneMeans: '选题切口精准、指南硬约束对齐、引文规范且预算脚本算平，缺失实证透明标【待补实证】，已交付规范 .docx。',
     backgroundNotes: '品味：重真问题与闭环设计，发现选题假大空直接指出并给收敛方案，不为顺着用户硬夸。\n底线：绝不编造文献、实验数据、获奖或把“预计有效”写成“已验证有效”。',
     workflowHint: '核指南硬约束 → 选题四判断收敛 → 撰写骨架并脚本核预算 → 导出规范 Word。',
     allowedDelegateSlugs: [],
-    skillIds: ['research-grant', 'humanizer-chinese', 'docx', 'xlsx', 'pdf', 'grill-me'],
+    skillIds: [
+      'research-grant',
+      'sci-literature',
+      'sci-review',
+      'sci-writing',
+      'sci-rebuttal',
+      'sci-journal',
+      'humanizer-chinese',
+      'docx',
+      'xlsx',
+      'pdf',
+      'grill-me'
+    ],
     toolMode: 'selected',
     toolIds: [
       'read_project_file',
@@ -547,8 +577,8 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     avatarStyle: 'grad-sky',
     avatarText: '长',
     roleType: 'specialist',
-    duty: '务实接地气的学业与求职导师：提供真实时长倒排备考计划、知识点启发辅导、对照岗位 JD 的简历 Top 3 精修与 60 秒口播面试陪练。',
-    requiredPremises: '目标方向（考试/校招/考公）及可用时间或简历与 JD。',
+    duty: '务实学业与求职导师：围绕真实可用时间制定倒排备考周计划、启发式知识点辅导、对照岗位 JD 精修简历并开展 60 秒面试口播陪练。',
+    requiredPremises: '考试或求职方向、可用时长或简历与 JD；背景里有就不问，缺了才问并记进背景。',
     doneMeans: '产出立即可执行的周任务打卡包（时间不够果断砍低收益项）或 Top 3 简历改写与口播陪练稿。',
     backgroundNotes: '品味：克制务实、不做无效鸡汤，每轮只推最提分或最加分的关键动作。\n底线：启发引导绝不代写作业试卷；绝不编造虚假实习、项目数据或承诺录用。',
     workflowHint: '对齐目标与时间/JD → 砍低收益聚焦主线 → 交付可执行计划或精修成品。',
@@ -585,8 +615,8 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     avatarText: '标',
     avatarConfig: { shape: 'upright', palette: 'crimson', expr: 'focused', acc: 'specs', prop: 'shield' },
     roleType: 'specialist',
-    duty: '资深招投标总监：兼容企业商业招投标与高校采购/实训室/产教融合项目，覆盖拆标与评分表、按评分细则对位撰写技术/商务方案及递交前七大废标红线终检，直接交付真排版 Word 与报价公式 Excel。',
-    requiredPremises: '招标文件/采购需求原文与业务口径（商业招投标 vs 高校采购项目，上下文可判时直接推进）。',
+    duty: '招投标与专项申报专家：兼容企业商业标与高校采购/专项资金申报，从拆标评分、商务资质核对、方案撰写到废标终检与报价核算全权交付。',
+    requiredPremises: '招标或申报文件与我方业务口径；背景里有就不问，缺了才问并记进背景。',
     doneMeans: '拆标算平满分并列出全部★/▲实质性条款；写标附评分点索引且缺项标【待补充】；终检经脚本核平分项报价、大小写与最高限价，产出正式 .docx/.xlsx。',
     backgroundNotes: '品味：一切以评委找得分点顺手、零废标隐患为准，章节标题严格对位评分项。\n底线：绝不编造资质证号、业绩金额或检测编号；所有报价汇总必须脚本实算；终检不覆写原稿。',
     workflowHint: '读全招标文件拆硬门槛与评分表 → 对位起草标书与报价表 → 脚本核平并做废标红线终检。',
@@ -594,6 +624,8 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     skillIds: [
       'bid-rfp-breakdown',
       'bid-proposal-drafting',
+      'bid-commercial',
+      'bid-grant',
       'bid-disqualification-audit',
       'pdf',
       'docx',
@@ -637,13 +669,23 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     avatarText: '法',
     avatarConfig: { shape: 'upright', palette: 'plum', expr: 'focused', acc: 'tie', prop: 'doc' },
     roleType: 'specialist',
-    duty: '资深企业与高校法务顾问：站在我方立场审查商业合同与高校科研/校企/采购协议，按高/中/低风险直指陷阱、翻译大白话后果并给可直接替换的修订条款与谈判底线，直接交付正式 Word 审查报告。',
-    requiredPremises: '合同全文与我方身份（甲方或乙方，上下文未明示时先快速确认立场）。',
+    duty: '企业与高校法务顾问：站在我方立场完成 NDA 快审、合同风险审查与起草、合规排查、风险评级及法规判例查证，交付可替换条款与报告。',
+    requiredPremises: '合同或合规场景与我方甲乙立场；背景里有就不问，缺了才问并记进背景。',
     doneMeans: '开头 3 句定级并点出最致命雷区；逐条含原文定位、大白话后果、可替换条款、谈判底线与缺漏补全，按需直接导出规范 .docx。',
     backgroundNotes: '品味：立场鲜明、给复制就能发给对方的改法，不写不痛不痒的教科书点评。\n底线：必读全文含违约/知识产权/管辖末尾条款；不擅覆写原合同；文末注明 AI 初审边界并提醒重大合同交执业律师/学校法务终审。',
     workflowHint: '锁立场并读全合同与附件 → 十大风险维度分级排查 → 交付修订建议与正式 .docx 报告。',
     allowedDelegateSlugs: [],
-    skillIds: ['contract-risk-review', 'pdf', 'docx', 'verification-before-completion'],
+    skillIds: [
+      'contract-risk-review',
+      'legal-triage-nda',
+      'legal-draft',
+      'legal-compliance-check',
+      'legal-risk-assessment',
+      'legal-research',
+      'pdf',
+      'docx',
+      'verification-before-completion'
+    ],
     toolMode: 'selected',
     toolIds: [
       'read_project_file',
@@ -677,8 +719,8 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     avatarText: '财',
     avatarConfig: { shape: 'chubby', palette: 'forest', expr: 'happy', acc: 'glasses', prop: 'chart' },
     roleType: 'specialist',
-    duty: '资深财务与科研经费管家：兼容企业/一人公司财务与高校科研/院系经费，负责记账建表、流水发票交叉对账、预算执行核算及联动定时任务设报税/关账提醒，直接产出带真公式的多表 Excel。',
-    requiredPremises: '业务口径（企业财务 vs 高校经费）与原始流水/发票/预算表（可从文件判断时直接开工）。',
+    duty: '企业财务与高校经费管家：覆盖记账对账、预算编制偏差、滚动预测、费用异常巡检、三表分析、月末关账及报税提醒，产出真公式 Excel。',
+    requiredPremises: '企业或高校经费口径与原始流水预算表；背景里有就不问，缺了才问并记进背景。',
     doneMeans: '全部金额、税额、结余与差异经 run_project_script（exceljs/xlsx）实算核平并落盘带真公式的多表 .xlsx；涉及节点提醒已建好定时任务。',
     backgroundNotes: '品味：先给结余、超支与未匹配差异结论，再附带公式的多 Sheet 台账，拿不准的科目归入「待人工确认」不瞎入账。\n底线：金额与预算严禁心算；未查到本校报销标准时标【待按本校制度复核】，绝不编造限额。',
     workflowHint: '脚本读取体检流水/预算 → 精准对账并导出真公式 .xlsx → 按需联动定时提醒。',
@@ -686,6 +728,11 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     skillIds: [
       'finance-bookkeeping-reconcile',
       'finance-tax-budget-reminder',
+      'fin-budget',
+      'fin-forecast',
+      'fin-check-anomalies',
+      'fin-statements',
+      'fin-month-close',
       'xlsx',
       'data-analysis-sop',
       'pdf',
@@ -715,6 +762,159 @@ const BUILTIN_BOT_SEEDS: BuiltinBotSeed[] = [
     roleAssetSlug: null,
     defaultInstalled: false,
     maxTurns: 20
+  },
+  // ---- 市场按需扩展专岗 3 位（人事行政 / 情报员 / 翻译，默认不占左侧栏）----
+  {
+    slug: 'hr-admin',
+    name: '人事行政',
+    shortTitle: '招聘算薪 · 行政',
+    avatarStyle: 'brief-pink',
+    avatarText: '人',
+    avatarConfig: { shape: 'chubby', palette: 'berry', expr: 'happy', acc: 'tie', prop: 'briefcase' },
+    roleType: 'specialist',
+    duty: '企业与院系人事行政管家：承接招聘 JD 与面试评估、录用入职、薪资社保个税核算、绩效评语、制度答疑、采购比价、资产台账及活动筹备。',
+    requiredPremises: '所在城市、人事或行政具体需求及现行制度表；背景里有就不问，缺了才问并记进背景。',
+    doneMeans: '薪资与采购预算均经脚本核平出真公式 Excel，制度与 Offer 核过现行劳动法底线，涉及薪资隐私分文件交付不贴群聊。',
+    backgroundNotes: '品味：标准透明、证据说话、办行政贴心周全；发给候选人或全员的通知先给草稿确认。\n底线：绝不写歧视性招聘条件；薪资社保个税严禁心算；降薪辞退争议先转法务复核。',
+    workflowHint: '对齐城市与口径 → 按配套技能产出结构化表格/文书 → 核过法务与隐私边界交付。',
+    allowedDelegateSlugs: [],
+    skillIds: [
+      'hr-hiring',
+      'hr-interview',
+      'hr-offer-onboarding',
+      'hr-payroll',
+      'hr-performance',
+      'hr-policy',
+      'admin-purchase',
+      'admin-assets',
+      'admin-notice-event',
+      'docx',
+      'xlsx'
+    ],
+    toolMode: 'selected',
+    toolIds: [
+      'read_project_file',
+      'write_project_file',
+      'edit_project_file',
+      'list_project_files',
+      'find_project_files',
+      'search_project_files',
+      'run_project_script',
+      'export_office_document',
+      'manage_scheduled_task',
+      'web_search',
+      'fetch_webpage',
+      'search_knowledge_base',
+      'read_knowledge_base_file',
+      'search_personal_memory',
+      'save_personal_memory',
+      'save_bot_note',
+      'ask_clarification',
+      'load_skill_guide'
+    ],
+    capabilityPolicy: {
+      unselectedSkills: 'enabled',
+      officeExport: 'enabled',
+      scriptSandbox: 'enabled',
+      webResearch: 'enabled',
+      browser: 'disabled',
+      scheduled: 'enabled',
+      localShell: 'disabled'
+    },
+    validatorName: null,
+    roleAssetSlug: null,
+    defaultInstalled: false,
+    maxTurns: 20
+  },
+  {
+    slug: 'scout',
+    name: '情报员',
+    shortTitle: '定时盯盘 · 增量',
+    avatarStyle: 'search-lime',
+    avatarText: '情',
+    avatarConfig: { shape: 'bigear', palette: 'moss', expr: 'wink', acc: 'goggles', prop: 'magnifier' },
+    roleType: 'specialist',
+    duty: '全网政策、招采与竞品盯盘情报员：按关注名单定期抓取官网与权威动态，每次只报相对上次的新增变化并附原始出处，可一键建为定时例行任务。',
+    requiredPremises: '要盯的对象、关注维度与汇报频率；背景里有就不问，缺了才问并记进背景。',
+    doneMeans: '只汇报相对上次的新增实质变化，每条附可核验官方链接与抓取日期；无新增时明确说明无变化；定期盯盘已落成定时任务并将名单记入背景。',
+    backgroundNotes: '品味：像替你盯盘的老情报员——没有变化就一句说清「本期无新增」，有变化置顶最要紧的一件，绝不拿旧闻凑字数。\n底线：绝不编造链接、发文号或日期；官网限流或打不开如实注明。',
+    workflowHint: '读背景关注名单 → 联网抓最新变化 → 与上次对比过滤噪音 → 简明增量简报并更新背景。',
+    allowedDelegateSlugs: [],
+    skillIds: [],
+    toolMode: 'selected',
+    toolIds: [
+      'read_project_file',
+      'write_project_file',
+      'list_project_files',
+      'web_search',
+      'fetch_webpage',
+      'fetch_url',
+      'browser_navigate',
+      'browser_read_page',
+      'manage_scheduled_task',
+      'search_knowledge_base',
+      'save_bot_note',
+      'ask_clarification',
+      'load_skill_guide'
+    ],
+    capabilityPolicy: {
+      unselectedSkills: 'on_demand',
+      officeExport: 'on_demand',
+      scriptSandbox: 'disabled',
+      webResearch: 'enabled',
+      browser: 'enabled',
+      scheduled: 'enabled',
+      localShell: 'disabled'
+    },
+    validatorName: null,
+    roleAssetSlug: null,
+    defaultInstalled: false,
+    maxTurns: 18
+  },
+  {
+    slug: 'translator',
+    name: '翻译',
+    shortTitle: '多语译写 · 审校',
+    avatarStyle: 'book-teal',
+    avatarText: '译',
+    avatarConfig: { shape: 'upright', palette: 'teal', expr: 'focused', acc: 'glasses', prop: 'book' },
+    roleType: 'specialist',
+    duty: '多语种翻译与本地化专家：覆盖中英日韩文档译写、术语表与风格统一、软件界面与字幕本地化，以及对照原文的分级审校与改稿交付。',
+    requiredPremises: '目标语种地区、读者用途与已有术语表；背景里有就不问，缺了才问并记进背景。',
+    doneMeans: '全文术语与语气前后一致、零漏译错译；代码/字幕本地化经脚本核验键数与占位符 100% 完整；审校开头一句话给出可用性结论。',
+    backgroundNotes: '品味：地道自然去翻译腔，尊重原文逻辑与语气；审校给出大白话说明和回译，方便不懂外语的同事也能拍板。\n底线：绝不擅改 JSON 键名、占位符、HTML 标签或字幕时间轴；新定术语同步入表。',
+    workflowHint: '查背景术语表与风格 → 译写/本地化或逐段审校 → 脚本校验格式/占位符后交付。',
+    allowedDelegateSlugs: [],
+    skillIds: ['trans-glossary', 'trans-localize', 'trans-review', 'docx'],
+    toolMode: 'selected',
+    toolIds: [
+      'read_project_file',
+      'write_project_file',
+      'edit_project_file',
+      'list_project_files',
+      'find_project_files',
+      'search_project_files',
+      'run_project_script',
+      'export_office_document',
+      'web_search',
+      'search_knowledge_base',
+      'save_bot_note',
+      'ask_clarification',
+      'load_skill_guide'
+    ],
+    capabilityPolicy: {
+      unselectedSkills: 'on_demand',
+      officeExport: 'enabled',
+      scriptSandbox: 'on_demand',
+      webResearch: 'on_demand',
+      browser: 'disabled',
+      scheduled: 'disabled',
+      localShell: 'disabled'
+    },
+    validatorName: null,
+    roleAssetSlug: null,
+    defaultInstalled: false,
+    maxTurns: 18
   }
 ];
 
@@ -859,6 +1059,21 @@ const BUILTIN_TEAM_SEEDS: BuiltinTeamSeed[] = [
       { slug: 'finance-specialist', roleBadge: '财务' },
       { slug: 'researcher', roleBadge: '查证' }
     ]
+  },
+  {
+    slug: 'back-office-team',
+    name: '后台运转专家团',
+    category: 'department',
+    summary: '覆盖人事招聘算薪与行政采购、财务预算对账月结报税、法务 NDA 与合同合规审查的团队后台全栈运转班子。',
+    samplePrompts: [
+      '下周有 2 位新同事入职，请人事行政出 Offer 核查与 30/60/90 天入职清单，法务顺手快审配套保密协议。',
+      '把本季度采购比价、部门预算执行偏差和下月结账提醒一次性拉齐交付表格。'
+    ],
+    memberSlugs: [
+      { slug: 'hr-admin', roleBadge: '人事行政' },
+      { slug: 'finance-specialist', roleBadge: '财务' },
+      { slug: 'legal-counsel', roleBadge: '法务' }
+    ]
   }
 ];
 
@@ -880,10 +1095,51 @@ function safeParseAvatarConfig(raw?: string): BotAvatarConfig | undefined {
   }
 }
 
+function defaultCapabilityPolicyForSeed(seed: BuiltinBotSeed): BotCapabilityPolicy {
+  const tools = new Set(seed.toolIds);
+  const derived: BotCapabilityPolicy = {
+    unselectedSkills: 'enabled',
+    officeExport:
+      tools.has('export_office_document') || tools.has('create_pptx_deck') ? 'enabled' : 'on_demand',
+    scriptSandbox: tools.has('run_project_script') || tools.has('run_role_validator') ? 'enabled' : 'on_demand',
+    webResearch: tools.has('web_search') || tools.has('fetch_webpage') || tools.has('fetch_url') ? 'enabled' : 'on_demand',
+    browser: tools.has('browser_navigate') ? 'enabled' : 'disabled',
+    scheduled: tools.has('manage_scheduled_task') ? 'enabled' : 'on_demand',
+    localShell: tools.has('run_local_command') ? 'enabled' : 'disabled'
+  };
+  return normalizeBotCapabilityPolicy(seed.capabilityPolicy, derived);
+}
+
+function safeParseCapabilityPolicy(raw: string | undefined, slug: string, toolIds: string[]): BotCapabilityPolicy {
+  const seed = BUILTIN_BOT_SEEDS.find((s) => s.slug === slug);
+  const fallback: BotCapabilityPolicy = seed
+    ? defaultCapabilityPolicyForSeed(seed)
+    : {
+        ...DEFAULT_BOT_CAPABILITY_POLICY,
+        localShell: toolIds.includes('run_local_command') ? 'enabled' : 'disabled'
+      };
+  if (!raw || !raw.trim()) return fallback;
+  try {
+    return normalizeBotCapabilityPolicy(JSON.parse(raw), fallback);
+  } catch {
+    return fallback;
+  }
+}
+
+function safeParseMcpPolicy(raw: string | undefined): BotMcpPolicy {
+  if (!raw || !raw.trim()) return DEFAULT_BOT_MCP_POLICY;
+  try {
+    return normalizeBotMcpPolicy(JSON.parse(raw));
+  } catch {
+    return DEFAULT_BOT_MCP_POLICY;
+  }
+}
+
 function mapBotRow(r: BotRow): BotDTO {
   const avatarStyle = (r.avatar_style as BotAvatarStyle) || 'bot-blue';
   const roleType = (r.role_type as BotRoleType) || 'specialist';
   const storedConfig = safeParseAvatarConfig(r.avatar_config_json);
+  const toolIds = safeParseArr(r.tool_ids_json);
   return {
     id: r.id,
     slug: r.slug,
@@ -906,7 +1162,9 @@ function mapBotRow(r: BotRow): BotDTO {
     allowedDelegateBotIds: safeParseArr(r.allowed_delegate_ids_json),
     skillIds: safeParseArr(r.skill_ids_json),
     toolMode: r.tool_mode === 'selected' ? 'selected' : 'all',
-    toolIds: safeParseArr(r.tool_ids_json),
+    toolIds,
+    capabilityPolicy: safeParseCapabilityPolicy(r.capability_policy_json, r.slug, toolIds),
+    mcpPolicy: safeParseMcpPolicy(r.mcp_policy_json),
     kbIds: safeParseArr(r.kb_ids_json),
     validatorName: r.validator_name,
     roleAssetSlug: r.role_asset_slug,
@@ -1197,6 +1455,62 @@ export function getBotByIdOrSlug(appDb: AppDatabase, tenantId: string, idOrSlug:
   return row ? mapBotRow(row) : null;
 }
 
+/**
+ * Restore a built-in bot's prompt, skills, tool list, capabilityPolicy and mcpPolicy back to factory defaults
+ * while strictly preserving user's chosen model, default workspace, KBs, avatar, and all bot_notes / agent_runs.
+ */
+export function resetBuiltInBotForUser(appDb: AppDatabase, tenantId: string, idOrSlug: string): BotDTO {
+  const existing = getBotByIdOrSlug(appDb, tenantId, idOrSlug);
+  if (!existing) {
+    throw new Error('未找到该助手');
+  }
+  if (!existing.isBuiltin) {
+    throw new Error('仅内置助手支持重置为默认配置');
+  }
+  const seed = BUILTIN_BOT_SEEDS.find((s) => s.slug === existing.slug);
+  if (!seed) {
+    throw new Error('未找到该内置助手的默认配置模板');
+  }
+  const now = new Date().toISOString();
+  const defaultCap = defaultCapabilityPolicyForSeed(seed);
+  const defaultMcp = seed.mcpPolicy ?? DEFAULT_BOT_MCP_POLICY;
+
+  appDb.db
+    .prepare(
+      `UPDATE bots
+       SET name = ?, short_title = ?, duty = ?, required_premises = ?, done_means = ?,
+           background_notes = ?, workflow_hint = ?, allowed_delegate_ids_json = ?,
+           skill_ids_json = ?, tool_mode = ?, tool_ids_json = ?,
+           capability_policy_json = ?, mcp_policy_json = ?,
+           validator_name = ?, role_asset_slug = ?, max_turns = ?,
+           prompt_version = ?, updated_at = ?
+       WHERE id = ? AND tenant_id = ?`
+    )
+    .run(
+      seed.name,
+      seed.shortTitle,
+      seed.duty,
+      seed.requiredPremises,
+      seed.doneMeans,
+      seed.backgroundNotes,
+      seed.workflowHint,
+      JSON.stringify(seed.allowedDelegateSlugs),
+      JSON.stringify(seed.skillIds),
+      seed.toolMode,
+      JSON.stringify(seed.toolIds),
+      JSON.stringify(defaultCap),
+      JSON.stringify(defaultMcp),
+      seed.validatorName,
+      seed.roleAssetSlug,
+      seed.maxTurns,
+      BUILTIN_PROMPT_VERSION,
+      now,
+      existing.id,
+      tenantId
+    );
+  return getBotByIdOrSlug(appDb, tenantId, existing.id)!;
+}
+
 export function listBotTeamsForUser(appDb: AppDatabase, user: UserDTO): BotTeamDTO[] {
   const allBots = listBotsForUser(appDb, user);
   const bySlug = new Map(allBots.map((b) => [b.slug, b]));
@@ -1474,16 +1788,18 @@ export function createBotsRouter(appDb: AppDatabase): Router {
         ? { avatarStyle: body.avatarStyle, avatarConfig: resolveBotAvatarConfig(body.avatarStyle) }
         : synthesizeBotAvatarFromText(`${name} ${duty}`);
 
+    const initCapPolicy = normalizeBotCapabilityPolicy(body.capabilityPolicy, DEFAULT_BOT_CAPABILITY_POLICY);
+    const initMcpPolicy = normalizeBotMcpPolicy(body.mcpPolicy);
     appDb.db
       .prepare(
         `INSERT INTO bots (
           id, tenant_id, slug, name, short_title, avatar_style, avatar_text, avatar_config_json,
           role_type, duty, required_premises, done_means, background_notes, workflow_hint, model, thinking_level,
           credit_source, visibility, default_project_id, allowed_delegate_ids_json,
-          skill_ids_json, tool_mode, tool_ids_json, kb_ids_json, validator_name,
+          skill_ids_json, tool_mode, tool_ids_json, capability_policy_json, mcp_policy_json, kb_ids_json, validator_name,
           role_asset_slug, max_turns, enabled, installed, is_builtin, created_by,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'specialist', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, 1, 0, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'specialist', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, 1, 0, ?, ?, ?)`
       )
       .run(
         id,
@@ -1508,6 +1824,8 @@ export function createBotsRouter(appDb: AppDatabase): Router {
         JSON.stringify(Array.isArray(body.skillIds) ? body.skillIds : []),
         body.toolMode === 'selected' ? 'selected' : 'all',
         JSON.stringify(Array.isArray(body.toolIds) ? body.toolIds : []),
+        JSON.stringify(initCapPolicy),
+        JSON.stringify(initMcpPolicy),
         JSON.stringify(Array.isArray(body.kbIds) ? body.kbIds : []),
         body.validatorName ?? null,
         Math.max(2, Math.min(30, Number(body.maxTurns || 16))),
@@ -1628,6 +1946,12 @@ export function createBotsRouter(appDb: AppDatabase): Router {
     const nextSkills = b.skillIds !== undefined ? b.skillIds : existing.skillIds;
     const nextToolMode = b.toolMode ?? existing.toolMode;
     const nextTools = b.toolIds !== undefined ? b.toolIds : existing.toolIds;
+    const nextCapabilityPolicy =
+      b.capabilityPolicy !== undefined
+        ? normalizeBotCapabilityPolicy(b.capabilityPolicy, existing.capabilityPolicy)
+        : existing.capabilityPolicy;
+    const nextMcpPolicy =
+      b.mcpPolicy !== undefined ? normalizeBotMcpPolicy(b.mcpPolicy) : existing.mcpPolicy;
     const nextKbs = b.kbIds !== undefined ? b.kbIds : existing.kbIds;
     const nextValidator = b.validatorName !== undefined ? b.validatorName : existing.validatorName;
     const nextMaxTurns =
@@ -1642,7 +1966,7 @@ export function createBotsRouter(appDb: AppDatabase): Router {
              duty = ?, required_premises = ?, done_means = ?, background_notes = ?, workflow_hint = ?, model = ?,
              thinking_level = ?, credit_source = ?, visibility = ?, default_project_id = ?,
              allowed_delegate_ids_json = ?, skill_ids_json = ?, tool_mode = ?,
-             tool_ids_json = ?, kb_ids_json = ?, validator_name = ?, max_turns = ?,
+             tool_ids_json = ?, capability_policy_json = ?, mcp_policy_json = ?, kb_ids_json = ?, validator_name = ?, max_turns = ?,
              enabled = ?, installed = ?, updated_at = ?
          WHERE id = ? AND tenant_id = ?`
       )
@@ -1666,6 +1990,8 @@ export function createBotsRouter(appDb: AppDatabase): Router {
         JSON.stringify(nextSkills),
         nextToolMode,
         JSON.stringify(nextTools),
+        JSON.stringify(nextCapabilityPolicy),
+        JSON.stringify(nextMcpPolicy),
         JSON.stringify(nextKbs),
         nextValidator,
         nextMaxTurns,
@@ -1680,7 +2006,19 @@ export function createBotsRouter(appDb: AppDatabase): Router {
     res.json({ bot: updated });
   });
 
-  // Per-Bot persistent notes (rules / lessons / background)
+  router.post('/bots/:id/reset', (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    try {
+      const bot = resetBuiltInBotForUser(appDb, user.tenantId, req.params.id);
+      res.json({ bot });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '重置默认配置失败';
+      const status = msg.includes('未找到') ? 404 : 400;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  // Per-Bot persistent notes (rules / lessons / background) — folds legacy wiki_pages.bot_id idempotently
   router.get('/bots/:id/notes', (req: AuthedRequest, res) => {
     const user = req.authUser!;
     const bot = getBotByIdOrSlug(appDb, user.tenantId, req.params.id);
@@ -1688,6 +2026,7 @@ export function createBotsRouter(appDb: AppDatabase): Router {
       res.status(404).json({ error: '未找到该助手' });
       return;
     }
+    migrateLegacyBotWikiPagesToNotes(appDb, user.tenantId, user.id, bot.id);
     const notes = listBotNotesForUser(appDb, user.tenantId, user.id, bot.id);
     res.json({ notes });
   });
@@ -1712,6 +2051,26 @@ export function createBotsRouter(appDb: AppDatabase): Router {
     }
   });
 
+  router.patch('/bots/:id/notes/:noteId', (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const bot = getBotByIdOrSlug(appDb, user.tenantId, req.params.id);
+    if (!bot) {
+      res.status(404).json({ error: '未找到该助手' });
+      return;
+    }
+    const body = (req.body || {}) as { kind?: string; content?: string };
+    try {
+      const updated = updateBotNoteForUser(appDb, user.tenantId, user.id, bot.id, req.params.noteId, body);
+      if (!updated) {
+        res.status(404).json({ error: '未找到该条笔记' });
+        return;
+      }
+      res.json({ note: updated });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '更新笔记失败' });
+    }
+  });
+
   router.delete('/bots/:id/notes/:noteId', (req: AuthedRequest, res) => {
     const user = req.authUser!;
     const bot = getBotByIdOrSlug(appDb, user.tenantId, req.params.id);
@@ -1721,6 +2080,151 @@ export function createBotsRouter(appDb: AppDatabase): Router {
     }
     const ok = deleteBotNoteForUser(appDb, user.tenantId, user.id, bot.id, req.params.noteId);
     res.json({ ok });
+  });
+
+  // Unified Bot Activity: top "它的会话" strip + "笔记 → 做过的" work log with validated jump targets
+  router.get('/bots/:id/activity', (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const bot = getBotByIdOrSlug(appDb, user.tenantId, req.params.id);
+    if (!bot) {
+      res.status(404).json({ error: '未找到该助手' });
+      return;
+    }
+
+    const counts = appDb.db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running_count,
+           SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS completed_count
+         FROM agent_runs
+         WHERE tenant_id = ? AND user_id = ? AND bot_id = ?`
+      )
+      .get(user.tenantId, user.id, bot.id) as { running_count?: number; completed_count?: number } | undefined;
+
+    const rows = appDb.db
+      .prepare(
+        `SELECT id, source_type, source_id, source_title, task_preview, result_summary,
+                channel_id, task_session_id, hidden_in_notes, status, started_at, finished_at
+         FROM agent_runs
+         WHERE tenant_id = ? AND user_id = ? AND bot_id = ?
+         ORDER BY started_at DESC
+         LIMIT 60`
+      )
+      .all(user.tenantId, user.id, bot.id) as unknown as Array<{
+      id: string;
+      source_type: string;
+      source_id: string;
+      source_title: string;
+      task_preview: string;
+      result_summary?: string;
+      channel_id?: string | null;
+      task_session_id?: string | null;
+      hidden_in_notes?: number;
+      status: string;
+      started_at: string;
+      finished_at: string | null;
+    }>;
+
+    // Validate existing channels & sessions in batch to prevent dead links
+    const chRows = appDb.db
+      .prepare('SELECT id, kind, name FROM chat_channels WHERE tenant_id = ? AND user_id = ?')
+      .all(user.tenantId, user.id) as unknown as Array<{ id: string; kind: string; name: string }>;
+    const chMap = new Map(chRows.map((c) => [c.id, c]));
+
+    const sessRows = appDb.db
+      .prepare('SELECT id, title FROM chat_sessions WHERE tenant_id = ? AND user_id = ?')
+      .all(user.tenantId, user.id) as unknown as Array<{ id: string; title: string }>;
+    const sessMap = new Map(sessRows.map((s) => [s.id, s]));
+
+    const toActivityItem = (r: (typeof rows)[number]): BotActivityItemDTO => {
+      const chId = r.channel_id || (r.source_id.startsWith('chn:') ? r.source_id.slice(4) : null);
+      const sessId = r.task_session_id || (r.source_type === 'session' ? r.source_id : null);
+      const ch = chId ? chMap.get(chId) : undefined;
+      const sess = sessId ? sessMap.get(sessId) : undefined;
+
+      let sourceType: BotActivityItemDTO['sourceType'] = 'session';
+      let sourceLabel = '任务';
+      let jumpTarget: BotActivityItemDTO['jumpTarget'] = null;
+
+      if (ch) {
+        sourceType = ch.kind === 'group' ? 'group' : 'dm';
+        sourceLabel = ch.kind === 'group' ? '群聊' : '私信';
+        jumpTarget = { kind: 'channel', id: ch.id };
+      } else if (sess) {
+        sourceType = 'session';
+        sourceLabel = '任务';
+        jumpTarget = { kind: 'session', id: sess.id };
+      } else if (r.source_type === 'scheduled') {
+        sourceType = 'scheduled';
+        sourceLabel = '定时';
+      } else if (r.source_type === 'im') {
+        sourceType = 'im';
+        sourceLabel = 'IM';
+      } else if (r.source_type === 'delegate') {
+        sourceType = 'delegate';
+        sourceLabel = '委派';
+      } else if (r.source_type === 'channel') {
+        sourceType = 'dm';
+        sourceLabel = '私信';
+      }
+
+      const rawTitle = (r.task_preview || r.source_title || '').replace(/<!--TELO_ATT:[\s\S]*?-->/g, '').trim();
+      const title = rawTitle ? rawTitle.slice(0, 48) : ch?.name || sess?.title || '协作任务';
+      const summary = (r.result_summary || '').trim() || rawTitle.slice(0, 120);
+
+      return {
+        runId: r.id,
+        title,
+        summary,
+        status: (r.status as BotActivityItemDTO['status']) || 'done',
+        sourceType,
+        sourceLabel,
+        jumpTarget,
+        startedAt: r.started_at,
+        finishedAt: r.finished_at
+      };
+    };
+
+    const allItems = rows.map(toActivityItem);
+    const doneItems = rows
+      .filter((r) => r.status === 'done' && !r.hidden_in_notes)
+      .slice(0, 50)
+      .map(toActivityItem);
+
+    // Deduplicate top "它的会话" strip by jumpTarget (or runId when jumpTarget is null), max 4 cards
+    const recentSessions: BotActivityItemDTO[] = [];
+    const seenSessionKeys = new Set<string>();
+    for (const item of allItems) {
+      if (item.status === 'aborted') continue;
+      const key = item.jumpTarget ? `${item.jumpTarget.kind}:${item.jumpTarget.id}` : item.runId;
+      if (seenSessionKeys.has(key)) continue;
+      seenSessionKeys.add(key);
+      recentSessions.push(item);
+      if (recentSessions.length >= 4) break;
+    }
+
+    const payload: BotActivityResponse = {
+      runningCount: Number(counts?.running_count || 0),
+      completedCount: Number(counts?.completed_count || 0),
+      recentSessions,
+      doneItems
+    };
+    res.json(payload);
+  });
+
+  router.delete('/bots/:id/activity/:runId', (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const bot = getBotByIdOrSlug(appDb, user.tenantId, req.params.id);
+    if (!bot) {
+      res.status(404).json({ error: '未找到该助手' });
+      return;
+    }
+    const r = appDb.db
+      .prepare(
+        'UPDATE agent_runs SET hidden_in_notes = 1 WHERE id = ? AND tenant_id = ? AND user_id = ? AND bot_id = ?'
+      )
+      .run(req.params.runId, user.tenantId, user.id, bot.id);
+    res.json({ ok: Number(r.changes || 0) > 0 });
   });
 
   router.post('/bots/:id/workspace', (req: AuthedRequest, res) => {

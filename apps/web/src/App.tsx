@@ -2084,7 +2084,7 @@ export const App: React.FC = () => {
   if (authChecking) {
     return (
       <div className="boot-screen">
-        <TeloLogo size={44} />
+        <TeloLogo size={48} motion="alive" state="thinking" seed="boot-hero" />
         <Loader2 size={18} className="spin" color="var(--brand)" />
         <span>正在检查登录状态...</span>
       </div>
@@ -2097,7 +2097,7 @@ export const App: React.FC = () => {
         <Suspense
           fallback={
             <div className="boot-screen">
-              <TeloLogo size={44} />
+              <TeloLogo size={48} motion="alive" state="thinking" seed="boot-hero" />
               <Loader2 size={18} className="spin" color="var(--brand)" />
               <span>正在加载登录页面...</span>
             </div>
@@ -2444,6 +2444,17 @@ export const App: React.FC = () => {
             knowledgeBases={knowledgeBases}
             onRefreshBots={refreshBotsAndTeams}
             onOpenBotDm={handleOpenBotDm}
+            onOpenChannel={async (channelId) => {
+              setActiveChannelId(channelId);
+              setRoute('messages');
+            }}
+            onOpenSession={async (sessionId) => {
+              const found = sessions.find((s) => s.id === sessionId);
+              if (found) {
+                handleSelectSession(found);
+              }
+              setRoute('chat');
+            }}
             onOpenBotWorkspace={(pid) => {
               void refreshProjects();
               setPinnedPanelProjectId(pid);

@@ -57,10 +57,15 @@ export const NavRail: React.FC<NavRailProps> = ({
         <button
           type="button"
           className="telo-rail-brand"
-          title="Telo v0.15.0 · 高校 AI 工作伙伴"
+          title="Telo v0.16.0 · 高校 AI 工作伙伴"
           onClick={() => onNavigate('messages')}
         >
-          <TeloLogo size={30} />
+          <TeloLogo
+            size={30}
+            motion="alive"
+            state={runningCount > 0 ? 'working' : 'idle'}
+            seed="nav-brand"
+          />
         </button>
 
         <div className="telo-rail-items">

@@ -83,6 +83,7 @@ import {
   applyHarnessContextTransform,
   createAgentRun,
   finishAgentRun,
+  isToolDisabledByCapabilityPolicy,
   HarnessGuard,
   resolveContextCompactTriggerChars,
   type HarnessBudgetConfig
@@ -101,12 +102,45 @@ import {
   assessDelegationQuality,
   buildCompactSkillsSummary,
   buildPremisesGateSection,
+  extractRunResultSummary,
   extractUserCorrectionNote,
   formatBotNotesPromptBlock,
+  isSkillAllowedForBot,
   listBotNotesForUser,
   selectAutoInjectedSkills,
   upsertBotNoteForUser
 } from './bot-intelligence.js';
+
+export const MAX_SAME_BOT_DELEGATIONS_PER_TURN = 2;
+
+const BINARY_VALIDATOR_EXTS = new Set(['.docx', '.xlsx', '.pptx', '.pdf', '.zip', '.png', '.jpg', '.jpeg']);
+
+/**
+ * Guard UTF-8 text Python validators against binary Office files so models immediately switch to
+ * native readers/scripts instead of crashing repeatedly with UnicodeDecodeError.
+ */
+export function guardBinaryValidatorInput(
+  validator: string,
+  filePath: string
+): { ok: true } | { ok: false; message: string } {
+  const m = /(\.[a-z0-9]+)$/i.exec(String(filePath || '').trim());
+  const ext = m ? m[1].toLowerCase() : '';
+  if (!ext || !BINARY_VALIDATOR_EXTS.has(ext)) {
+    return { ok: true };
+  }
+  if (validator === 'deck_check' && ext === '.pptx') {
+    return {
+      ok: false,
+      message:
+        'deck_check.py 仅用于校验 Markdown 课件大纲文本；检查已生成的 .pptx 请直接调用 `read_pptx_deck` 核验页数、版式与字数密度，切勿重复把 .pptx 传入 run_role_validator。'
+    };
+  }
+  return {
+    ok: false,
+    message:
+      `校验脚本 ${validator}.py 仅接受纯文本文件（.md/.csv/.txt），不支持直接读取二进制 ${ext}。请改用 \`run_project_script\`（Node.js 读取 docx/xlsx）或先对项目内的 Markdown/CSV 源稿运行校验。`
+  };
+}
 
 const WEB_BROWSER_TOOLS = new Set([
   'web_search',
@@ -164,6 +198,8 @@ export interface SessionRunParams {
   bot?: BotDTO | null;
   sourceType?: AgentRunDTO['sourceType'];
   sourceTitle?: string;
+  channelId?: string | null;
+  taskSessionId?: string | null;
   extraContextBlock?: string;
   delegateDepth?: number;
   rootSourceType?: AgentRunDTO['sourceType'];
@@ -1947,6 +1983,9 @@ export class PiRuntimeManager {
       if (toolName === 'delegate_to_bot') {
         return delegateDepth < 1 && bot.allowedDelegateBotIds.length > 0;
       }
+      if (isToolDisabledByCapabilityPolicy(bot.capabilityPolicy, toolName)) {
+        return false;
+      }
       if (bot.toolMode === 'all') return true;
       if (
         WEB_BROWSER_TOOLS.has(toolName) &&
@@ -2256,6 +2295,18 @@ export class PiRuntimeManager {
               isError: true
             };
           }
+          if (bot && !isSkillAllowedForBot(bot, detail.skill.slug)) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: `当前助手已禁用未选技能「${detail.skill.label} (${detail.skill.slug})」，仅可使用其「技能」栏中已勾选的技能。`
+                }
+              ],
+              details: { blockedByPolicy: true, skillId: detail.skill.id },
+              isError: true
+            };
+          }
           const refsNote =
             detail.references && detail.references.length > 0
               ? `\n\n---\n可用配套参考模板（按需调用 \`read_skill_reference(skillId="${detail.skill.slug}", refPath="...")\` 读取）：\n${detail.references.map((r) => `- ${r}`).join('\n')}`
@@ -2302,6 +2353,18 @@ export class PiRuntimeManager {
             return {
               content: [{ type: 'text', text: !readRes.ok ? readRes.error : `该技能已停用：${params.skillId}` }],
               details: { availableReferences: !readRes.ok ? readRes.availableReferences || [] : [] },
+              isError: true
+            };
+          }
+          if (bot && !isSkillAllowedForBot(bot, readRes.skill.slug)) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: `当前助手已禁用未选技能「${readRes.skill.label} (${readRes.skill.slug})」，不可读取其参考模板。`
+                }
+              ],
+              details: { blockedByPolicy: true, skillId: readRes.skill.id },
               isError: true
             };
           }
@@ -2602,6 +2665,8 @@ export class PiRuntimeManager {
           );
 
       if (canDelegateAny || initialAllowed.length > 0) {
+        const delegateCountByBotId = new Map<string, number>();
+        const deliveredByBotId = new Map<string, { files: string[]; exts: Set<string>; summary: string }>();
         tools.push({
           name: 'delegate_to_bot',
           label: '委派专职助手执行',
@@ -2707,6 +2772,51 @@ export class PiRuntimeManager {
                 isError: true
               };
             }
+
+            const sameBotUsed = delegateCountByBotId.get(target.id) || 0;
+            if (sameBotUsed >= MAX_SAME_BOT_DELEGATIONS_PER_TURN) {
+              return {
+                content: [
+                  {
+                    type: 'text',
+                    text: `单轮委派「${target.name}」已达上限（${MAX_SAME_BOT_DELEGATIONS_PER_TURN} 次）。请直接基于已有产物整合交付，或向用户说明剩余待确认项，不要继续重复派发同一助手。`
+                  }
+                ],
+                details: {
+                  fuseTriggered: true,
+                  targetBot: target.slug,
+                  limit: MAX_SAME_BOT_DELEGATIONS_PER_TURN
+                },
+                isError: true
+              };
+            }
+            const prevDelivered = deliveredByBotId.get(target.id);
+            if (prevDelivered && prevDelivered.files.length > 0) {
+              const reqText = `${String(params.task || '')} ${String(params.doneMeans || '')}`.toLowerCase();
+              const requestedOfficeExts = Array.from(
+                new Set(
+                  (reqText.match(/\.(docx|xlsx|pptx|pdf)\b/g) || []).map((e) => e.slice(1))
+                )
+              );
+              const missingRequestedExt = requestedOfficeExts.some((ext) => !prevDelivered.exts.has(ext));
+              if (!missingRequestedExt) {
+                return {
+                  content: [
+                    {
+                      type: 'text',
+                      text: `【已复用本轮既有成品 · 无需重复派发】「${target.name}」本轮已完成执行并落盘文件：${prevDelivered.files.join('、')}（系统先前已完成自动验收）。请立刻基于上述既有文件与前置结论向用户整合汇报交付，不要重复派发同一助手。`
+                    }
+                  ],
+                  details: {
+                    fuseTriggered: true,
+                    reason: 'already_delivered',
+                    targetBot: target.slug,
+                    deliveredFiles: prevDelivered.files
+                  }
+                };
+              }
+            }
+            delegateCountByBotId.set(target.id, sameBotUsed + 1);
 
             const targetProjectId = projectId || target.defaultProjectId || null;
             const targetKbIds = Array.from(new Set([...selectedKbIds, ...target.kbIds]));
@@ -2973,6 +3083,7 @@ export class PiRuntimeManager {
                 bot: target,
                 sourceType: 'delegate',
                 rootSourceType,
+                channelId: targetChannelId || null,
                 sourceTitle: `${bot.name} → ${target.name}`,
                 extraContextBlock: subContextParts.join('\n\n'),
                 delegateDepth: delegateDepth + 1,
@@ -3107,6 +3218,7 @@ export class PiRuntimeManager {
                   bot: target,
                   sourceType: 'delegate',
                   rootSourceType,
+                  channelId: targetChannelId || null,
                   sourceTitle: `${bot.name} → ${target.name}（自动验收补修）`,
                   extraContextBlock: subContextParts.join('\n\n'),
                   delegateDepth: delegateDepth + 1,
@@ -3232,6 +3344,22 @@ export class PiRuntimeManager {
               for (const att of finalSubOutcome.attachments) {
                 upsertAttachment(att);
               }
+              if (finalSubOutcome.attachments.length > 0) {
+                const prevEntry = deliveredByBotId.get(target.id);
+                const mergedFiles = Array.from(
+                  new Set([...(prevEntry?.files || []), ...finalSubOutcome.attachments.map((a) => a.name)])
+                );
+                const mergedExts = new Set<string>(prevEntry?.exts || []);
+                for (const fname of mergedFiles) {
+                  const extM = fname.toLowerCase().match(/\.([a-z0-9]+)$/);
+                  if (extM) mergedExts.add(extM[1]!);
+                }
+                deliveredByBotId.set(target.id, {
+                  files: mergedFiles,
+                  exts: mergedExts,
+                  summary: trace.summary
+                });
+              }
               emit('delegate_end', trace);
               guard.recordEvent(`已委派：${target.name}${reworkCount > 0 ? '（自动补修通过）' : ''}`);
 
@@ -3244,11 +3372,15 @@ export class PiRuntimeManager {
               const chanHint = targetChannelId
                 ? `\n\n协作记录已同步至${targetChannelKind === 'group' ? '专家群' : '私聊'}「${targetChannelName}」（channelId: \`${targetChannelId}\`）`
                 : '';
+              const convergenceHint =
+                finalSubOutcome.attachments.length > 0
+                  ? '\n\n（交付提示：该专家已落盘上述成品文件；若已满足用户核心要求，请直接基于现有成果整合汇报，不要重复委派同一专家，也无需再转交其他助手做额外润色/复核。）'
+                  : '';
               return {
                 content: [
                   {
                     type: 'text',
-                    text: `【${target.name} 已完成委派任务（耗时 ${durationMs < 100 ? '<0.1s' : `${(durationMs / 1000).toFixed(1)}s`}）】\n${cleanSubContent}${attHint}${reworkHint}${valHint}${chanHint}`
+                    text: `【${target.name} 已完成委派任务（耗时 ${durationMs < 100 ? '<0.1s' : `${(durationMs / 1000).toFixed(1)}s`}）】\n${cleanSubContent}${attHint}${reworkHint}${valHint}${chanHint}${convergenceHint}`
                   }
                 ],
                 details: { trace, channelId: targetChannelId, channelName: targetChannelName, reworkCount }
@@ -3334,7 +3466,7 @@ export class PiRuntimeManager {
       (t) => !bot || bot.roleType === 'coordinator' || allowTool(t.name)
     );
     // v0.10.0: All bots and sessions inherit all enabled MCP connector tools automatically
-    const connectorTools = buildConnectorToolsForUser(this.appDb, user.tenantId, user.id);
+    const connectorTools = buildConnectorToolsForUser(this.appDb, user.tenantId, user.id, bot?.mcpPolicy);
     const mergeUniqueTools = (list: AgentTool<any>[]): AgentTool<any>[] => {
       const seen = new Set<string>();
       const out: AgentTool<any>[] = [];
@@ -4285,6 +4417,14 @@ export class PiRuntimeManager {
               isError: true
             };
           }
+          const binaryGuard = guardBinaryValidatorInput(params.validator, filePath);
+          if (!binaryGuard.ok) {
+            return {
+              content: [{ type: 'text', text: binaryGuard.message }],
+              details: { ok: false, blockedBinary: true },
+              isError: true
+            };
+          }
           const res = runRoleValidatorScript(this.appDb.repoRoot, params.validator, filePath, params.extraArgs || []);
           return {
             content: [{ type: 'text', text: `校验脚本 ${params.validator}.py（退出码 ${res.exitCode}）：\n${res.output}` }],
@@ -4854,6 +4994,8 @@ export class PiRuntimeManager {
       bot = null,
       sourceType = 'session',
       sourceTitle = '工作台会话',
+      channelId: explicitChannelId,
+      taskSessionId: explicitTaskSessionId,
       extraContextBlock = '',
       delegateDepth = 0,
       rootSourceType: explicitRootSourceType,
@@ -4883,7 +5025,9 @@ export class PiRuntimeManager {
       sourceId: sessionId,
       sourceTitle,
       taskPreview: userContent,
-      model: effectiveModelId
+      model: effectiveModelId,
+      channelId: explicitChannelId,
+      taskSessionId: explicitTaskSessionId
     });
 
     const provider: ResolvedProvider | null = resolveProviderForModel(
@@ -5179,7 +5323,12 @@ export class PiRuntimeManager {
       alreadyLoadedIds.add(sk.id);
       alreadyLoadedIds.add(sk.slug);
     }
-    const skillsSummary = buildCompactSkillsSummary(orderedSkills, bot?.skillIds || [], alreadyLoadedIds);
+    const skillsSummary = buildCompactSkillsSummary(
+      orderedSkills,
+      bot?.skillIds || [],
+      alreadyLoadedIds,
+      bot?.capabilityPolicy?.unselectedSkills ?? 'enabled'
+    );
 
     // v0.12.0: Per-Bot persistent notes (rules / lessons / background) & pre-flight premises gate
     const botNotes = bot ? listBotNotesForUser(this.appDb, user.tenantId, user.id, bot.id) : [];
@@ -5214,7 +5363,7 @@ export class PiRuntimeManager {
         delegateRosterSection =
           '## 调度与专职名册\n' +
           '- 能 1 位专家端到端交付的直接 `delegate_to_bot`（写清 `doneMeans` 验收标准）；跨岗复合任务先 `create_team_group` 再派活，**无前后依赖的子任务可同轮并行派发**，有依赖的按序接力。\n' +
-          '- 系统会自动把本轮聊天附件与项目口径卡透传给专家，并对缺项自动打回补修 1 轮；收回成品后用大白话简明汇报结论与文件清单。\n' +
+          '- 系统会自动把本轮聊天附件与项目口径卡透传给专家，并对缺项自动打回补修 1 轮；专家已落盘满足要求的成品后**直接整合汇报交付**，不要再重复派发同一专家或转交他人反复润色/复审（除非用户明确要求独立审校）。\n' +
           botLines +
           teamLines;
       }
@@ -5786,7 +5935,8 @@ export class PiRuntimeManager {
         durationMs,
         validatorReport,
         harnessEvents: guard.harnessEvents,
-        errorMessage: runError
+        errorMessage: runError,
+        resultSummary: finalStatus === 'done' ? extractRunResultSummary(fullContent) : ''
       });
     }
 

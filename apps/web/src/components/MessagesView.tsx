@@ -54,6 +54,7 @@ import {
   X
 } from 'lucide-react';
 import { api, ApiError } from '../api/client';
+import { deriveChannelApeState } from '../avatar/ape-state';
 import { BotAvatar, GroupAvatarCollage } from './BotAvatar';
 import { BtwSideCard, type BtwSideState } from './BtwSideCard';
 import { ApprovalCard } from './ChatWorkspace';
@@ -226,6 +227,8 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   const streamingChannelIdRef = useRef<string | null>(null);
   streamingChannelIdRef.current = streamingChannelId;
   const [channelStreamError, setChannelStreamError] = useState<string | null>(null);
+  const [justCompletedChannelId, setJustCompletedChannelId] = useState<string | null>(null);
+  const completeSmileTimerRef = useRef<number | null>(null);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [streamingBot, setStreamingBot] = useState<{
     botName: string;
@@ -358,6 +361,44 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
 
   const isStreaming = Boolean(activeChannel && streamingChannelId === activeChannel.id);
 
+  const clearCelebrateTimer = () => {
+    if (completeSmileTimerRef.current !== null) {
+      window.clearTimeout(completeSmileTimerRef.current);
+      completeSmileTimerRef.current = null;
+    }
+    setJustCompletedChannelId(null);
+  };
+
+  useEffect(() => () => clearCelebrateTimer(), []);
+
+  const liveChannelApeState = useMemo(
+    () =>
+      deriveChannelApeState({
+        isStreaming,
+        hasPendingClarity: streamingClarities.some((c) => c.status === 'pending'),
+        hasPendingApproval: streamingApprovals.some((a) => a.status === 'pending'),
+        hasRunningToolOrDelegate:
+          streamingTools.some((t) => t.status === 'running') ||
+          streamingDelegates.some((d) => d.status === 'running'),
+        hasStreamingContent: streamingContent.trim().length > 0,
+        hasStreamError: Boolean(channelStreamError),
+        justCompleted: Boolean(activeChannel && justCompletedChannelId === activeChannel.id),
+        isComposing: inputText.trim().length > 0
+      }),
+    [
+      isStreaming,
+      streamingClarities,
+      streamingApprovals,
+      streamingTools,
+      streamingDelegates,
+      streamingContent,
+      channelStreamError,
+      activeChannel,
+      justCompletedChannelId,
+      inputText
+    ]
+  );
+
   activeChannelIdRef.current = activeChannel?.id ?? null;
   inputTextRef.current = inputText;
 
@@ -389,6 +430,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     const reqSeq = ++messagesFetchSeqRef.current;
     setPredictedNext('');
     setChannelStreamError(null);
+    clearCelebrateTimer();
     if (!activeChannel) {
       setMessages([]);
       setLoadingMsgs(false);
@@ -823,6 +865,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     }
     setPredictedNext('');
     setChannelStreamError(null);
+    clearCelebrateTimer();
     setStreamingChannelId(targetChannel.id);
     setStreamingContent('');
     setStreamingTools([]);
@@ -980,6 +1023,13 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
             setStreamingContent('');
             setStreamingTools([]);
             setStreamingDelegates([]);
+            clearCelebrateTimer();
+            const doneCid = targetChannel.id;
+            setJustCompletedChannelId(doneCid);
+            completeSmileTimerRef.current = window.setTimeout(() => {
+              completeSmileTimerRef.current = null;
+              setJustCompletedChannelId((cur) => (cur === doneCid ? null : cur));
+            }, 2200);
             if (predictNextInput && msg.content.trim()) {
               const targetChannelId = targetChannel.id;
               const reqSeq = ++predictSeqRef.current;
@@ -1004,6 +1054,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
           },
           onError: ({ message }) => {
             if (!isViewingTarget()) return;
+            clearCelebrateTimer();
             setChannelStreamError(message || '模型响应出错，请检查模型服务商配置');
           }
         },
@@ -1013,6 +1064,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
       if ((err as { name?: string })?.name !== 'AbortError') {
         const msg = err instanceof ApiError ? err.message : '发送消息失败';
         if (isViewingTarget()) {
+          clearCelebrateTimer();
           setChannelStreamError(msg);
         }
       }
@@ -1339,6 +1391,15 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                         variant="circle"
                         showAiBadge
                         isCoordinator={isCoord}
+                        motion={streamingChannelId === c.id ? 'alive' : 'static'}
+                        state={
+                          streamingChannelId === c.id
+                            ? c.id === activeChannel?.id
+                              ? liveChannelApeState
+                              : 'working'
+                            : 'idle'
+                        }
+                        seed={c.id}
                       />
                     )}
                     <span className="telo-chan-item-body">
@@ -1448,6 +1509,9 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                     isCoordinator={
                       activeChannel.kind === 'dm' && activeChannel.memberBots.some((m) => m.roleType === 'coordinator')
                     }
+                    motion="alive"
+                    state={liveChannelApeState}
+                    seed={activeChannel.id}
                   />
                 )}
                 <div style={{ minWidth: 0 }}>
@@ -1900,7 +1964,9 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                         size={32}
                         variant="circle"
                         isCoordinator={(streamingBot?.botName || activeChannel.name) === 'Telo Bot'}
-                        thinking
+                        motion="alive"
+                        state={liveChannelApeState}
+                        seed={streamingBot?.botName || activeChannel.id}
                       />
                       <div className="telo-bubble-col">
                         <div className="telo-bubble-meta">
@@ -1919,7 +1985,15 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                                     avatarConfig={botAvatarByKey.get(d.botId) || botAvatarByKey.get(d.botName)}
                                     text={d.botName.slice(0, 1)}
                                     size={18}
-                                    thinking={d.status === 'running'}
+                                    motion={d.status === 'running' ? 'alive' : 'static'}
+                                    state={
+                                      d.status === 'running'
+                                        ? 'working'
+                                        : d.status === 'error'
+                                          ? 'error'
+                                          : 'idle'
+                                    }
+                                    seed={d.runId}
                                   />
                                   <div className="telo-trace-item-body">
                                     <div className="telo-trace-item-head">

@@ -1,40 +1,51 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BOT_AVATAR_ACCESSORIES,
   BOT_AVATAR_EXPRESSIONS,
   BOT_AVATAR_PALETTES,
   BOT_AVATAR_PROPS,
   BOT_AVATAR_SHAPES,
+  BOT_CAPABILITY_GROUPS,
+  DEFAULT_BOT_CAPABILITY_POLICY,
+  DEFAULT_BOT_MCP_POLICY,
   paletteToAvatarStyle,
   resolveBotAvatarConfig,
   synthesizeBotAvatarFromText,
   type AgentRunDTO,
+  type BotActivityItemDTO,
+  type BotActivityResponse,
   type BotAvatarConfig,
+  type BotCapabilityKey,
   type BotDTO,
   type BotNoteDTO,
   type BotNoteKind,
   type BotTeamDTO,
+  type CapabilityAccessMode,
   type KnowledgeBaseDTO,
+  type McpConnectorDTO,
   type ModelProviderDTO,
   type ProjectDTO,
   type SkillDTO,
   type ThinkingLevel,
   type ToolCatalogItemDTO,
-  type UserDTO,
-  type WikiPageDTO
+  type UserDTO
 } from '@teachcub/shared';
 import {
   Activity,
-  BookOpen,
   Check,
+  CheckCircle2,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
   FolderOpen,
   Layers,
   Loader2,
   MessageSquare,
+  Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Sparkles,
@@ -48,7 +59,7 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import { getDesktopInfo, isDesktopApp } from '../utils/desktop';
-import { BotAvatar } from './BotAvatar';
+import { BotAvatar, type ApeAvatarHandle } from './BotAvatar';
 import { formatRelativeTime, getRoleLabel } from '../utils/format';
 
 interface MembersViewProps {
@@ -63,6 +74,8 @@ interface MembersViewProps {
   knowledgeBases: KnowledgeBaseDTO[];
   onRefreshBots: () => Promise<void>;
   onOpenBotDm: (bot: BotDTO) => Promise<void>;
+  onOpenChannel?: (channelId: string) => Promise<void>;
+  onOpenSession?: (sessionId: string) => Promise<void>;
   onOpenBotWorkspace?: (projectId: string) => void;
   onOpenWikiPage?: (pageId: string) => void;
   onCreateTeamGroup: (team: BotTeamDTO, prompt?: string) => Promise<void>;
@@ -197,8 +210,9 @@ export const MembersView: React.FC<MembersViewProps> = ({
   knowledgeBases,
   onRefreshBots,
   onOpenBotDm,
+  onOpenChannel,
+  onOpenSession,
   onOpenBotWorkspace,
-  onOpenWikiPage,
   onCreateTeamGroup,
   onNotify
 }) => {
@@ -236,36 +250,56 @@ export const MembersView: React.FC<MembersViewProps> = ({
   const [creatingQuick, setCreatingQuick] = useState(false);
   const [quickCustomAvatar, setQuickCustomAvatar] = useState<BotAvatarConfig | null>(null);
   const [quickDressUpOpen, setQuickDressUpOpen] = useState(false);
+  const quickAvatarRef = useRef<ApeAvatarHandle | null>(null);
 
   // Bot detail editor state
   const [draft, setDraft] = useState<BotDTO | null>(null);
   const [savingBot, setSavingBot] = useState(false);
+  const [resettingBot, setResettingBot] = useState(false);
   const [skillPickerOpen, setSkillPickerOpen] = useState(false);
+  const [skillSearch, setSkillSearch] = useState('');
+  const [delegatePickerOpen, setDelegatePickerOpen] = useState(false);
+  const [kbPickerOpen, setKbPickerOpen] = useState(false);
   const [dressUpOpen, setDressUpOpen] = useState(false);
-  const [botExperiences, setBotExperiences] = useState<WikiPageDTO[]>([]);
-  const [newExpTitle, setNewExpTitle] = useState('');
-  const [newExpContent, setNewExpContent] = useState('');
-  const [addingExp, setAddingExp] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [rawToolsOpen, setRawToolsOpen] = useState(false);
+  const detailAvatarRef = useRef<ApeAvatarHandle | null>(null);
+
+  const reactToAvatarChange = (
+    ref: React.RefObject<ApeAvatarHandle | null>,
+    prev: BotAvatarConfig,
+    next: BotAvatarConfig
+  ) => {
+    if (prev.acc !== next.acc) {
+      ref.current?.play('hat', 1);
+    } else if (prev.shape !== next.shape || prev.palette !== next.palette) {
+      ref.current?.play('tap', 1);
+    }
+  };
   const [botNotes, setBotNotes] = useState<BotNoteDTO[]>([]);
-  const [newNoteKind, setNewNoteKind] = useState<BotNoteKind>('rule');
+  const [botActivity, setBotActivity] = useState<BotActivityResponse | null>(null);
+  const [loadingActivity, setLoadingActivity] = useState(false);
+  const [connectors, setConnectors] = useState<McpConnectorDTO[]>([]);
+  const [noteTab, setNoteTab] = useState<'done' | 'learned' | 'background'>('done');
+  const [noteEditMode, setNoteEditMode] = useState(false);
+  const [showAllDone, setShowAllDone] = useState(false);
+  const [newNoteKind, setNewNoteKind] = useState<BotNoteKind>('lesson');
   const [newNoteContent, setNewNoteContent] = useState('');
   const [addingNote, setAddingNote] = useState(false);
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [editingNoteText, setEditingNoteText] = useState('');
+  const [editingNoteKind, setEditingNoteKind] = useState<BotNoteKind>('lesson');
+  const [savingNoteEdit, setSavingNoteEdit] = useState(false);
+  const isDesktop = isDesktopApp();
 
   useEffect(() => {
     if (!draft?.id) {
-      setBotExperiences([]);
       setBotNotes([]);
+      setBotActivity(null);
       return;
     }
     let cancelled = false;
-    void api
-      .listWikiPages(draft.id)
-      .then((res) => {
-        if (!cancelled) setBotExperiences(res.pages || []);
-      })
-      .catch(() => {
-        if (!cancelled) setBotExperiences([]);
-      });
+    setLoadingActivity(true);
     void api
       .listBotNotes(draft.id)
       .then((res) => {
@@ -273,6 +307,25 @@ export const MembersView: React.FC<MembersViewProps> = ({
       })
       .catch(() => {
         if (!cancelled) setBotNotes([]);
+      });
+    void api
+      .getBotActivity(draft.id)
+      .then((res) => {
+        if (!cancelled) setBotActivity(res);
+      })
+      .catch(() => {
+        if (!cancelled) setBotActivity(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingActivity(false);
+      });
+    void api
+      .listConnectors()
+      .then((res) => {
+        if (!cancelled) setConnectors(res.connectors || []);
+      })
+      .catch(() => {
+        if (!cancelled) setConnectors([]);
       });
     return () => {
       cancelled = true;
@@ -356,10 +409,21 @@ export const MembersView: React.FC<MembersViewProps> = ({
     setSelectedBotId(bot.id);
     setDraft({
       ...bot,
+      capabilityPolicy: bot.capabilityPolicy || { ...DEFAULT_BOT_CAPABILITY_POLICY },
+      mcpPolicy: bot.mcpPolicy || { ...DEFAULT_BOT_MCP_POLICY },
       avatarConfig: resolveBotAvatarConfig(bot.avatarStyle, bot.avatarConfig, bot.roleType === 'coordinator')
     });
     setSkillPickerOpen(false);
+    setSkillSearch('');
+    setDelegatePickerOpen(false);
+    setKbPickerOpen(false);
     setDressUpOpen(false);
+    setAdvancedOpen(false);
+    setRawToolsOpen(false);
+    setNoteTab('done');
+    setNoteEditMode(false);
+    setShowAllDone(false);
+    setEditingNoteId(null);
     setSubView('bot-detail');
   };
 
@@ -447,6 +511,8 @@ export const MembersView: React.FC<MembersViewProps> = ({
         skillIds: draft.skillIds,
         toolMode: draft.toolMode,
         toolIds: draft.toolIds,
+        capabilityPolicy: draft.capabilityPolicy,
+        mcpPolicy: draft.mcpPolicy,
         kbIds: draft.kbIds,
         validatorName: draft.validatorName,
         maxTurns: draft.maxTurns,
@@ -454,12 +520,77 @@ export const MembersView: React.FC<MembersViewProps> = ({
       });
       setDraft(res.bot);
       await onRefreshBots();
+      detailAvatarRef.current?.play('nod', 1);
       onNotify(`已保存「${res.bot.name}」的配置`);
     } catch (err) {
       onNotify(err instanceof ApiError ? err.message : '保存助手配置失败', 'error');
     } finally {
       setSavingBot(false);
     }
+  };
+
+  const handleResetBotDefaults = async () => {
+    if (!draft || !draft.isBuiltin) return;
+    setResettingBot(true);
+    try {
+      const res = await api.resetBotDefaults(draft.id);
+      setDraft({
+        ...res.bot,
+        avatarConfig: resolveBotAvatarConfig(res.bot.avatarStyle, res.bot.avatarConfig, res.bot.roleType === 'coordinator')
+      });
+      await onRefreshBots();
+      detailAvatarRef.current?.play('nod', 1);
+      onNotify(`已恢复「${res.bot.name}」的默认职责与能力策略（你的笔记和自选模型已完整保留）`);
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : '重置默认配置失败', 'error');
+    } finally {
+      setResettingBot(false);
+    }
+  };
+
+  const handleCancelDraft = () => {
+    if (!draft) return;
+    const saved = bots.find((b) => b.id === draft.id);
+    if (saved) {
+      setDraft({
+        ...saved,
+        capabilityPolicy: saved.capabilityPolicy || { ...DEFAULT_BOT_CAPABILITY_POLICY },
+        mcpPolicy: saved.mcpPolicy || { ...DEFAULT_BOT_MCP_POLICY },
+        avatarConfig: resolveBotAvatarConfig(saved.avatarStyle, saved.avatarConfig, saved.roleType === 'coordinator')
+      });
+      onNotify('已还原未保存的修改');
+    }
+  };
+
+  const handleJumpActivity = (item: BotActivityItemDTO) => {
+    if (!item.jumpTarget) return;
+    if (item.jumpTarget.kind === 'channel') {
+      void onOpenChannel?.(item.jumpTarget.id);
+    } else if (item.jumpTarget.kind === 'session') {
+      void onOpenSession?.(item.jumpTarget.id);
+    }
+  };
+
+  const formatMonthDay = (iso: string): string => {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${mm}-${dd}`;
+  };
+
+  const formatSessionClock = (iso: string): string => {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const now = new Date();
+    const sameDay =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    if (sameDay) {
+      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    }
+    return formatMonthDay(iso);
   };
 
   const handleRemoveBot = async (bot: BotDTO) => {
@@ -806,7 +937,9 @@ export const MembersView: React.FC<MembersViewProps> = ({
                         text={r.botName.slice(0, 1)}
                         size={28}
                         isCoordinator={r.botName === 'Telo Bot'}
-                        thinking
+                        motion="alive"
+                        state="working"
+                        seed={r.id}
                       />
                       <div className="telo-run-main">
                         <strong>
@@ -883,7 +1016,14 @@ export const MembersView: React.FC<MembersViewProps> = ({
 
             <form className="telo-create-card" onSubmit={handleQuickCreate}>
               <div className="telo-quick-preview-bar">
-                <BotAvatar avatarConfig={quickPreviewAvatar} size={52} />
+                <BotAvatar
+                  avatarConfig={quickPreviewAvatar}
+                  size={56}
+                  motion="interactive"
+                  follow="local"
+                  seed="quick-create"
+                  avatarRef={quickAvatarRef}
+                />
                 <div className="telo-quick-preview-info">
                   <div className="telo-quick-preview-title">
                     {quickCustomAvatar ? '已自定义专属小猩猩形象' : '已按职责自动匹配小猩猩形象'}
@@ -908,8 +1048,14 @@ export const MembersView: React.FC<MembersViewProps> = ({
                 <div style={{ marginBottom: 12 }}>
                   <AvatarDressUpPanel
                     value={quickPreviewAvatar}
-                    onChange={(next) => setQuickCustomAvatar(next)}
-                    onAutoMatch={() => setQuickCustomAvatar(null)}
+                    onChange={(next) => {
+                      reactToAvatarChange(quickAvatarRef, quickPreviewAvatar, next);
+                      setQuickCustomAvatar(next);
+                    }}
+                    onAutoMatch={() => {
+                      setQuickCustomAvatar(null);
+                      quickAvatarRef.current?.play('nod', 1);
+                    }}
                   />
                 </div>
               )}
@@ -945,698 +1091,1190 @@ export const MembersView: React.FC<MembersViewProps> = ({
           </div>
         )}
 
-        {subView === 'bot-detail' && draft && (
-          <div className="telo-bot-config-wrap">
-            <div className="telo-bot-config-head">
-              <h2>设置</h2>
-              <div className="telo-team-card-actions">
-                <button
-                  type="button"
-                  className="btn sm"
-                  onClick={async () => {
-                    try {
-                      const res = await api.ensureBotWorkspace(draft.id);
-                      onOpenBotWorkspace?.(res.workspace.projectId);
-                    } catch (err) {
-                      onNotify(err instanceof ApiError ? err.message : '打开工作区失败', 'error');
-                    }
-                  }}
-                  title="查看该助手的默认专属工作区文件"
-                >
-                  <FolderOpen size={13} />
-                  专属工作区
-                </button>
-                <button type="button" className="btn sm" onClick={() => void onOpenBotDm(draft)}>
-                  <MessageSquare size={13} />
-                  发消息
-                </button>
-                {draft.roleType !== 'coordinator' && (
-                  <button type="button" className="btn sm danger" onClick={() => void handleRemoveBot(draft)}>
-                    <Trash2 size={13} />
-                    移除
-                  </button>
-                )}
-                <button type="button" className="btn sm primary" disabled={savingBot} onClick={() => void handleSaveBot()}>
-                  {savingBot ? <Loader2 size={13} className="spin" /> : <Save size={13} />}
-                  保存配置
-                </button>
-              </div>
-            </div>
+        {subView === 'bot-detail' && draft && (() => {
+          const capPolicy = draft.capabilityPolicy || DEFAULT_BOT_CAPABILITY_POLICY;
+          const mcpPolicy = draft.mcpPolicy || DEFAULT_BOT_MCP_POLICY;
+          const doneItems = botActivity?.doneItems || [];
+          const recentSessions = botActivity?.recentSessions || [];
+          const learnedNotes = botNotes.filter((n) => n.kind === 'rule' || n.kind === 'lesson');
+          const bgNotes = botNotes.filter((n) => n.kind === 'background');
+          const visibleDoneItems = showAllDone ? doneItems : doneItems.slice(0, 4);
+          const hiddenDoneCount = Math.max(0, doneItems.length - 4);
+          const visibleCapGroups = BOT_CAPABILITY_GROUPS.filter((g) => !g.desktopOnly || isDesktop);
+          const filteredPickerSkills = skillItems.filter((s) => {
+            if (draft.skillIds.includes(s.id) || draft.skillIds.includes(s.slug)) return false;
+            const q = skillSearch.trim().toLowerCase();
+            if (!q) return true;
+            return (
+              s.label.toLowerCase().includes(q) ||
+              s.slug.toLowerCase().includes(q) ||
+              s.desc.toLowerCase().includes(q) ||
+              (s.domainLabel || '').toLowerCase().includes(q)
+            );
+          });
+          const updateCapMode = (key: BotCapabilityKey, mode: CapabilityAccessMode) => {
+            setDraft({
+              ...draft,
+              capabilityPolicy: { ...capPolicy, [key]: mode }
+            });
+          };
 
-            {/* Card 1: Identity, Duty, Background Notes (exact Mira Fig 4 style!) */}
-            <section className="telo-config-card">
-              <div className="telo-bot-id-row">
-                <BotAvatar
-                  styleKey={draft.avatarStyle}
-                  avatarConfig={draft.avatarConfig}
-                  text={draft.avatarText}
-                  size={52}
-                  isCoordinator={draft.roleType === 'coordinator'}
-                />
-                <div className="telo-bot-id-inputs">
-                  <input
-                    className="telo-bot-name-input"
-                    value={draft.name}
-                    onChange={(e) =>
-                      setDraft({ ...draft, name: e.target.value, avatarText: e.target.value.slice(0, 1) || draft.avatarText })
-                    }
-                    placeholder="助手名称（建议 2-5 字）"
+          return (
+            <div className="telo-bot-config-wrap telo-bot-config-mira">
+              {/* Top Action Header Bar (Avatar + Name + Role Pill | Reset · Cancel · Save · Message) */}
+              <div className="telo-bot-topbar">
+                <div className="telo-bot-topbar-left">
+                  <BotAvatar
+                    styleKey={draft.avatarStyle}
+                    avatarConfig={draft.avatarConfig}
+                    text={draft.avatarText}
+                    size={34}
+                    isCoordinator={draft.roleType === 'coordinator'}
+                    seed={draft.id}
                   />
-                  <div className="telo-bot-id-sub">
-                    <input
-                      className="field-input sm"
-                      style={{ width: 140 }}
-                      value={draft.shortTitle}
-                      onChange={(e) => setDraft({ ...draft, shortTitle: e.target.value })}
-                      placeholder="岗位短标签"
+                  <h2>{draft.name || '未命名助手'}</h2>
+                  <span className="telo-bot-role-pill">
+                    {draft.roleType === 'coordinator' ? '总管' : '助手'}
+                  </span>
+                </div>
+                <div className="telo-bot-topbar-actions">
+                  {draft.isBuiltin && (
+                    <button
+                      type="button"
+                      className="btn sm ghost"
+                      disabled={resettingBot}
+                      onClick={() => void handleResetBotDefaults()}
+                      title="恢复内置默认职责、技能与能力策略（保留你的笔记与自选模型）"
+                    >
+                      {resettingBot ? <Loader2 size={13} className="spin" /> : <RotateCcw size={13} />}
+                      重置默认
+                    </button>
+                  )}
+                  <button type="button" className="btn sm ghost" onClick={handleCancelDraft}>
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    disabled={savingBot}
+                    onClick={() => void handleSaveBot()}
+                  >
+                    {savingBot ? <Loader2 size={13} className="spin" /> : <Save size={13} />}
+                    保存
+                  </button>
+                  <button type="button" className="btn sm" onClick={() => void onOpenBotDm(draft)}>
+                    <MessageSquare size={13} />
+                    发消息
+                  </button>
+                </div>
+              </div>
+
+              {/* Top Strip: 它的会话 (Recent Sessions / Runs with 1-Click Jump) */}
+              <section className="telo-bot-sessions-sec">
+                <div className="telo-bot-sec-head">
+                  <span className="telo-bot-sec-label">它的会话</span>
+                  <span className="telo-bot-sec-stat">
+                    为你办 {botActivity?.runningCount ?? 0} 件 · 已完成 {botActivity?.completedCount ?? 0} 件
+                  </span>
+                </div>
+                {loadingActivity && !botActivity ? (
+                  <div className="telo-bot-sessions-empty">正在读取近期会话…</div>
+                ) : recentSessions.length === 0 ? (
+                  <div className="telo-bot-sessions-empty">
+                    还没有处理过任务，点右上角「发消息」就可以开工
+                  </div>
+                ) : (
+                  <div className="telo-bot-sessions-strip">
+                    {recentSessions.map((item) => (
+                      <button
+                        key={item.runId}
+                        type="button"
+                        className={`telo-bot-session-card ${item.jumpTarget ? 'clickable' : ''}`}
+                        disabled={!item.jumpTarget}
+                        onClick={() => handleJumpActivity(item)}
+                        title={item.summary || item.title}
+                      >
+                        <BotAvatar
+                          styleKey={draft.avatarStyle}
+                          avatarConfig={draft.avatarConfig}
+                          text={draft.avatarText}
+                          size={30}
+                          isCoordinator={draft.roleType === 'coordinator'}
+                          seed={draft.id}
+                        />
+                        <div className="telo-bot-session-body">
+                          <div className="telo-bot-session-title">{item.title}</div>
+                          <div className="telo-bot-session-meta">
+                            {item.status === 'running' ? (
+                              <span className="telo-bot-session-status running">
+                                <Loader2 size={11} className="spin" /> 执行中
+                              </span>
+                            ) : (
+                              <span className="telo-bot-session-status done">
+                                <CheckCircle2 size={11} /> 已完成 · {item.sourceLabel}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <span className="telo-bot-session-time">{formatSessionClock(item.startedAt)}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Settings Section Heading */}
+              <div className="telo-bot-sec-head" style={{ marginTop: 2 }}>
+                <span className="telo-bot-sec-label strong">设置</span>
+              </div>
+
+              {/* Hero Card: Left Identity + Right Ultra-Light Single Duty Box + Collapsible Advanced Params */}
+              <section className="telo-config-card telo-bot-hero-card">
+                <div className="telo-bot-hero-grid">
+                  <div className="telo-bot-hero-id">
+                    <div className="telo-bot-hero-avatar-wrap">
+                      <BotAvatar
+                        styleKey={draft.avatarStyle}
+                        avatarConfig={draft.avatarConfig}
+                        text={draft.avatarText}
+                        size={58}
+                        isCoordinator={draft.roleType === 'coordinator'}
+                        motion="interactive"
+                        follow="local"
+                        seed={draft.id}
+                        avatarRef={detailAvatarRef}
+                      />
+                      {draft.roleType !== 'coordinator' && (
+                        <button
+                          type="button"
+                          className={`telo-avatar-edit-badge ${dressUpOpen ? 'active' : ''}`}
+                          onClick={() => setDressUpOpen((v) => !v)}
+                          title="小猩猩换装与配色"
+                          aria-label="小猩猩换装与配色"
+                        >
+                          <Sparkles size={11} />
+                        </button>
+                      )}
+                    </div>
+                    <div className="telo-bot-hero-id-fields">
+                      <input
+                        className="telo-bot-name-input"
+                        value={draft.name}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            name: e.target.value,
+                            avatarText: e.target.value.slice(0, 1) || draft.avatarText
+                          })
+                        }
+                        placeholder="助手名称（建议 2-5 字）"
+                      />
+                      <div className="telo-bot-hero-subrow">
+                        <input
+                          className="field-input sm telo-bot-short-input"
+                          value={draft.shortTitle}
+                          onChange={(e) => setDraft({ ...draft, shortTitle: e.target.value })}
+                          placeholder="一句话岗位定位"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="telo-bot-hero-duty">
+                    <div className="telo-bot-duty-label">
+                      <span>职责</span>
+                      <span className="telo-optional-pill">选填</span>
+                      <span className="telo-bot-duty-hint">
+                        每次开工都会带上，Telo Bot 也按这段分配工作
+                      </span>
+                    </div>
+                    <textarea
+                      className="field-textarea telo-bot-duty-textarea"
+                      rows={4}
+                      value={draft.duty}
+                      onChange={(e) => setDraft({ ...draft, duty: e.target.value })}
+                      placeholder="一句话说清它负责什么、从哪做到哪；写得越轻越准，具体套路交给下面的技能。"
                     />
-                    {draft.roleType !== 'coordinator' && (
-                      <>
-                        <div className="telo-color-dots">
-                          {BOT_AVATAR_PALETTES.slice(1, 10).map((p) => {
-                            const cur = resolveBotAvatarConfig(draft.avatarStyle, draft.avatarConfig);
-                            return (
+                  </div>
+                </div>
+
+                {dressUpOpen && draft.roleType !== 'coordinator' && (
+                  <div className="telo-bot-dressup-drawer">
+                    <div className="telo-color-dots" style={{ marginBottom: 8 }}>
+                      {BOT_AVATAR_PALETTES.slice(1, 10).map((p) => {
+                        const cur = resolveBotAvatarConfig(draft.avatarStyle, draft.avatarConfig);
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            className={`telo-color-pick ${cur.palette === p.id ? 'active' : ''}`}
+                            title={p.label}
+                            onClick={() => {
+                              const nextCfg = { ...cur, palette: p.id };
+                              reactToAvatarChange(detailAvatarRef, cur, nextCfg);
+                              setDraft({
+                                ...draft,
+                                avatarStyle: p.styleKey,
+                                avatarConfig: nextCfg
+                              });
+                            }}
+                          >
+                            <BotAvatar avatarConfig={{ ...cur, palette: p.id }} size={20} />
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <AvatarDressUpPanel
+                      value={resolveBotAvatarConfig(draft.avatarStyle, draft.avatarConfig)}
+                      onChange={(next) => {
+                        const prevCfg = resolveBotAvatarConfig(draft.avatarStyle, draft.avatarConfig);
+                        reactToAvatarChange(detailAvatarRef, prevCfg, next);
+                        setDraft({
+                          ...draft,
+                          avatarStyle: paletteToAvatarStyle(next.palette),
+                          avatarConfig: next
+                        });
+                      }}
+                      onAutoMatch={() => {
+                        const matched = synthesizeBotAvatarFromText(`${draft.name} ${draft.shortTitle} ${draft.duty}`);
+                        detailAvatarRef.current?.play('nod', 1);
+                        setDraft({
+                          ...draft,
+                          avatarStyle: matched.avatarStyle,
+                          avatarConfig: matched.avatarConfig
+                        });
+                      }}
+                    />
+                  </div>
+                )}
+
+                {/* Collapsible Advanced Execution Parameters (replaces the old 5-textarea wall) */}
+                <div className="telo-bot-adv-wrap">
+                  <button
+                    type="button"
+                    className="telo-bot-adv-toggle"
+                    onClick={() => setAdvancedOpen((v) => !v)}
+                  >
+                    {advancedOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                    <span>高级执行参数（开工前提、验收标尺、铁律、执行路径与步数上限）</span>
+                  </button>
+                  {advancedOpen && (
+                    <div className="telo-bot-adv-body">
+                      <div className="telo-config-field">
+                        <label className="telo-cfg-label">
+                          开工必查前提 <span>背景笔记里已有就不问，缺了真做不下去才问</span>
+                        </label>
+                        <textarea
+                          className="field-textarea"
+                          rows={2}
+                          value={draft.requiredPremises || ''}
+                          onChange={(e) => setDraft({ ...draft, requiredPremises: e.target.value })}
+                          placeholder="例如：省份/学校与年份；背景里有就不问，缺了才问并记进背景。"
+                        />
+                      </div>
+                      <div className="telo-config-field">
+                        <label className="telo-cfg-label">
+                          完工验收标准 <span>做到什么才准交差，总管派活后也会按此核验</span>
+                        </label>
+                        <textarea
+                          className="field-textarea"
+                          rows={2}
+                          value={draft.doneMeans || ''}
+                          onChange={(e) => setDraft({ ...draft, doneMeans: e.target.value })}
+                          placeholder="例如：数字经项目脚本核平、成品已落盘并附出处"
+                        />
+                      </div>
+                      <div className="telo-config-field">
+                        <label className="telo-cfg-label">
+                          判断品味与底线 <span>3～5 条最关键的边界要求</span>
+                        </label>
+                        <textarea
+                          className="field-textarea"
+                          rows={2}
+                          value={draft.backgroundNotes}
+                          onChange={(e) => setDraft({ ...draft, backgroundNotes: e.target.value })}
+                        />
+                      </div>
+                      <div className="telo-bot-adv-row3">
+                        <div className="telo-config-field" style={{ flex: 2 }}>
+                          <label className="telo-cfg-label">执行路径</label>
+                          <input
+                            className="field-input sm"
+                            value={draft.workflowHint}
+                            onChange={(e) => setDraft({ ...draft, workflowHint: e.target.value })}
+                            placeholder="例如：查背景与资料 → 实算成稿 → 质检交付"
+                          />
+                        </div>
+                        <div className="telo-config-field" style={{ flex: 1 }}>
+                          <label className="telo-cfg-label">离线质检脚本</label>
+                          <select
+                            className="telo-cfg-select"
+                            value={draft.validatorName || ''}
+                            onChange={(e) => setDraft({ ...draft, validatorName: e.target.value || null })}
+                          >
+                            <option value="">无强制校验</option>
+                            <option value="check_plan">人培规范校验</option>
+                            <option value="lesson_check">教案结构校验</option>
+                            <option value="deck_check">课件大纲校验</option>
+                            <option value="review_check">评审规范校验</option>
+                          </select>
+                        </div>
+                        <div className="telo-config-field" style={{ width: 96, flex: '0 0 auto' }}>
+                          <label className="telo-cfg-label">步数上限</label>
+                          <input
+                            type="number"
+                            min={2}
+                            max={30}
+                            className="field-input sm"
+                            value={draft.maxTurns}
+                            onChange={(e) => setDraft({ ...draft, maxTurns: Number(e.target.value) || 12 })}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {/* Two-Column Asymmetric Body (Mira Layout: Left 1.35fr | Right 1fr) */}
+              <div className="telo-bot-two-col">
+                {/* LEFT COLUMN: Model & Reasoning -> Collaboration & Capabilities -> Unified 3-Tab Notes */}
+                <div className="telo-bot-col-main">
+                  {/* Card: 模型与推理 */}
+                  <div className="telo-bot-block">
+                    <div className="telo-bot-block-title">模型与推理</div>
+                    <section className="telo-config-card telo-bot-kv-card">
+                      <div className="telo-bot-kv-row">
+                        <span className="telo-bot-kv-label">模型</span>
+                        <select
+                          className="telo-cfg-select telo-bot-kv-select"
+                          value={draft.model}
+                          onChange={(e) => setDraft({ ...draft, model: e.target.value })}
+                        >
+                          <option value="">默认（跟随全局设置）</option>
+                          {allModels.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="telo-bot-kv-row">
+                        <span className="telo-bot-kv-label">推理强度</span>
+                        <select
+                          className="telo-cfg-select telo-bot-kv-select"
+                          value={draft.thinkingLevel}
+                          onChange={(e) =>
+                            setDraft({ ...draft, thinkingLevel: e.target.value as ThinkingLevel | 'default' })
+                          }
+                        >
+                          <option value="default">默认</option>
+                          <option value="off">关闭</option>
+                          <option value="low">轻度</option>
+                          <option value="medium">标准</option>
+                          <option value="high">深度</option>
+                        </select>
+                      </div>
+                    </section>
+                  </div>
+
+                  {/* Card: 协作与能力 */}
+                  <div className="telo-bot-block">
+                    <div className="telo-bot-block-title">协作与能力</div>
+                    <section className="telo-config-card telo-bot-kv-card">
+                      {/* 可以调用 */}
+                      <div className="telo-bot-collab-row">
+                        <span className="telo-bot-kv-label">可以调用</span>
+                        <div className="telo-bot-collab-body">
+                          <div className="telo-pill-wrap">
+                            {draft.allowedDelegateBotIds.length === 0 ? (
+                              <span className="telo-muted-inline">不调用别的助手</span>
+                            ) : draft.allowedDelegateBotIds.includes('*') ? (
+                              <span className="telo-skill-chip">
+                                全部已安装助手
+                                <button
+                                  type="button"
+                                  aria-label="取消全量委派"
+                                  onClick={() => setDraft({ ...draft, allowedDelegateBotIds: [] })}
+                                >
+                                  <X size={11} />
+                                </button>
+                              </span>
+                            ) : (
+                              draft.allowedDelegateBotIds.map((slugOrId) => {
+                                const targetBot = bots.find((b) => b.slug === slugOrId || b.id === slugOrId);
+                                return (
+                                  <span key={slugOrId} className="telo-skill-chip">
+                                    {targetBot?.name || slugOrId}
+                                    <button
+                                      type="button"
+                                      aria-label={`移除 ${targetBot?.name || slugOrId}`}
+                                      onClick={() => toggleDraftArray('allowedDelegateBotIds', slugOrId)}
+                                    >
+                                      <X size={11} />
+                                    </button>
+                                  </span>
+                                );
+                              })
+                            )}
+                            <button
+                              type="button"
+                              className="telo-add-chip-btn"
+                              onClick={() => setDelegatePickerOpen((o) => !o)}
+                            >
+                              <Plus size={12} /> 添加
+                            </button>
+                          </div>
+                          {delegatePickerOpen && (
+                            <div className="telo-inline-picker">
                               <button
-                                key={p.id}
                                 type="button"
-                                className={`telo-color-pick ${cur.palette === p.id ? 'active' : ''}`}
-                                title={p.label}
-                                onClick={() =>
-                                  setDraft({
-                                    ...draft,
-                                    avatarStyle: p.styleKey,
-                                    avatarConfig: { ...cur, palette: p.id }
-                                  })
-                                }
+                                className={`telo-chip-toggle ${draft.allowedDelegateBotIds.length === 0 ? 'active' : ''}`}
+                                onClick={() => setDraft({ ...draft, allowedDelegateBotIds: [] })}
                               >
-                                <BotAvatar avatarConfig={{ ...cur, palette: p.id }} size={20} />
+                                不调用别的助手
                               </button>
-                            );
-                          })}
+                              <button
+                                type="button"
+                                className={`telo-chip-toggle ${draft.allowedDelegateBotIds.includes('*') ? 'active' : ''}`}
+                                onClick={() => setDraft({ ...draft, allowedDelegateBotIds: ['*'] })}
+                              >
+                                可委派全部已安装助手
+                              </button>
+                              {installedBots
+                                .filter((b) => b.id !== draft.id && b.roleType !== 'coordinator')
+                                .map((b) => {
+                                  const checked =
+                                    !draft.allowedDelegateBotIds.includes('*') &&
+                                    (draft.allowedDelegateBotIds.includes(b.slug) ||
+                                      draft.allowedDelegateBotIds.includes(b.id));
+                                  return (
+                                    <button
+                                      key={b.id}
+                                      type="button"
+                                      className={`telo-chip-toggle ${checked ? 'active' : ''}`}
+                                      onClick={() => {
+                                        const cleaned = draft.allowedDelegateBotIds.filter((x) => x !== '*');
+                                        const next = cleaned.includes(b.slug)
+                                          ? cleaned.filter((x) => x !== b.slug)
+                                          : [...cleaned, b.slug];
+                                        setDraft({ ...draft, allowedDelegateBotIds: next });
+                                      }}
+                                    >
+                                      {checked && <Check size={11} />}
+                                      {b.name}
+                                    </button>
+                                  );
+                                })}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* 技能 */}
+                      <div className="telo-bot-collab-row">
+                        <span className="telo-bot-kv-label">技能</span>
+                        <div className="telo-bot-collab-body">
+                          <div className="telo-pill-wrap">
+                            {draft.skillIds.length === 0 && (
+                              <span className="telo-muted-inline">未单独绑定技能（按右侧「未选技能」策略运行）</span>
+                            )}
+                            {draft.skillIds.map((sid) => {
+                              const sk = skillItems.find((s) => s.id === sid || s.slug === sid);
+                              return (
+                                <span key={sid} className="telo-skill-chip">
+                                  {sk?.label || sid}
+                                  <button
+                                    type="button"
+                                    aria-label={`移除 ${sk?.label || sid}`}
+                                    onClick={() => toggleDraftArray('skillIds', sid)}
+                                  >
+                                    <X size={11} />
+                                  </button>
+                                </span>
+                              );
+                            })}
+                            <button
+                              type="button"
+                              className="telo-add-chip-btn"
+                              onClick={() => setSkillPickerOpen((o) => !o)}
+                            >
+                              <Plus size={12} /> 添加
+                            </button>
+                          </div>
+
+                          {skillPickerOpen && (
+                            <div className="telo-skill-picker-box">
+                              <div className="telo-skill-picker-search">
+                                <Search size={13} />
+                                <input
+                                  value={skillSearch}
+                                  onChange={(e) => setSkillSearch(e.target.value)}
+                                  placeholder={`搜索可用技能（共 ${skillItems.length} 项）…`}
+                                />
+                              </div>
+                              <div className="telo-skill-picker">
+                                {filteredPickerSkills.length === 0 ? (
+                                  <div className="telo-muted-hint" style={{ padding: '8px 6px' }}>
+                                    没有匹配的待选技能
+                                  </div>
+                                ) : (
+                                  filteredPickerSkills.map((s) => (
+                                    <button
+                                      key={s.id}
+                                      type="button"
+                                      className="telo-skill-pick-item"
+                                      onClick={() => toggleDraftArray('skillIds', s.slug)}
+                                    >
+                                      <div className="telo-skill-pick-head">
+                                        <strong>{s.label}</strong>
+                                        {s.domainLabel && <span className="telo-skill-domain-tag">{s.domainLabel}</span>}
+                                      </div>
+                                      <small>{s.desc}</small>
+                                    </button>
+                                  ))
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* 知识库 */}
+                      <div className="telo-bot-collab-row">
+                        <span className="telo-bot-kv-label">知识库</span>
+                        <div className="telo-bot-collab-body">
+                          {knowledgeBases.length === 0 ? (
+                            <span className="telo-muted-inline">暂无知识库，可在左侧「知识库」新建后挂载</span>
+                          ) : (
+                            <>
+                              <div className="telo-pill-wrap">
+                                {draft.kbIds.length === 0 && (
+                                  <span className="telo-muted-inline">未绑定专属知识库</span>
+                                )}
+                                {draft.kbIds.map((kid) => {
+                                  const kb = knowledgeBases.find((k) => k.id === kid);
+                                  if (!kb) return null;
+                                  return (
+                                    <span key={kid} className="telo-skill-chip">
+                                      {kb.name}
+                                      <button
+                                        type="button"
+                                        aria-label={`移除 ${kb.name}`}
+                                        onClick={() => toggleDraftArray('kbIds', kid)}
+                                      >
+                                        <X size={11} />
+                                      </button>
+                                    </span>
+                                  );
+                                })}
+                                <button
+                                  type="button"
+                                  className="telo-add-chip-btn"
+                                  onClick={() => setKbPickerOpen((o) => !o)}
+                                >
+                                  <Plus size={12} /> 添加
+                                </button>
+                              </div>
+                              {kbPickerOpen && (
+                                <div className="telo-inline-picker">
+                                  {knowledgeBases.map((kb) => {
+                                    const on = draft.kbIds.includes(kb.id);
+                                    return (
+                                      <button
+                                        key={kb.id}
+                                        type="button"
+                                        className={`telo-chip-toggle ${on ? 'active' : ''}`}
+                                        onClick={() => toggleDraftArray('kbIds', kb.id)}
+                                      >
+                                        {on && <Check size={11} />}
+                                        {kb.name}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* MCP 服务器 */}
+                      <div className="telo-bot-collab-row">
+                        <span className="telo-bot-kv-label">MCP 服务器</span>
+                        <div className="telo-bot-collab-body">
+                          <select
+                            className="telo-cfg-select telo-bot-mcp-select"
+                            value={mcpPolicy.mode}
+                            onChange={(e) => {
+                              const nextMode = e.target.value as 'all' | 'none' | 'selected';
+                              setDraft({
+                                ...draft,
+                                mcpPolicy:
+                                  nextMode === 'selected'
+                                    ? {
+                                        mode: 'selected',
+                                        connectorIds:
+                                          mcpPolicy.mode === 'selected' ? mcpPolicy.connectorIds : []
+                                      }
+                                    : { mode: nextMode }
+                              });
+                            }}
+                          >
+                            <option value="all">全部（和普通会话一样）</option>
+                            <option value="selected">仅使用以下选中的连接器</option>
+                            <option value="none">禁用全部 MCP 连接器</option>
+                          </select>
+                          {mcpPolicy.mode === 'selected' && (
+                            <div className="telo-inline-picker" style={{ marginTop: 8 }}>
+                              {connectors.length === 0 ? (
+                                <span className="telo-muted-inline">
+                                  暂未配置外部 MCP 连接器，可在「设置 → 工具与连接器」添加
+                                </span>
+                              ) : (
+                                connectors.map((c) => {
+                                  const on = mcpPolicy.connectorIds.includes(c.id);
+                                  return (
+                                    <button
+                                      key={c.id}
+                                      type="button"
+                                      className={`telo-chip-toggle ${on ? 'active' : ''}`}
+                                      onClick={() => {
+                                        const nextIds = on
+                                          ? mcpPolicy.connectorIds.filter((x) => x !== c.id)
+                                          : [...mcpPolicy.connectorIds, c.id];
+                                        setDraft({
+                                          ...draft,
+                                          mcpPolicy: { mode: 'selected', connectorIds: nextIds }
+                                        });
+                                      }}
+                                    >
+                                      {on && <Check size={11} />}
+                                      {c.name}
+                                    </button>
+                                  );
+                                })
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </section>
+                  </div>
+
+                  {/* Card: 笔记 (Unified 3-Tab: 做过的 | 学到的 | 背景 + 编辑) */}
+                  <div className="telo-bot-block">
+                    <div className="telo-bot-block-title-row">
+                      <span className="telo-bot-block-title">笔记</span>
+                      <span className="telo-bot-block-sub">
+                        它自己记的：做完的活、被纠正过的、这个空间的来龙去脉
+                      </span>
+                    </div>
+                    <section className="telo-config-card telo-bot-notes-card">
+                      <div className="telo-notes-tabs-bar">
+                        <div className="telo-notes-tabs">
+                          <button
+                            type="button"
+                            className={`telo-notes-tab ${noteTab === 'done' ? 'active' : ''}`}
+                            onClick={() => {
+                              setNoteTab('done');
+                              setEditingNoteId(null);
+                            }}
+                          >
+                            做过的 <span>{doneItems.length}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className={`telo-notes-tab ${noteTab === 'learned' ? 'active' : ''}`}
+                            onClick={() => {
+                              setNoteTab('learned');
+                              setNewNoteKind('lesson');
+                              setEditingNoteId(null);
+                            }}
+                          >
+                            学到的 <span>{learnedNotes.length}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className={`telo-notes-tab ${noteTab === 'background' ? 'active' : ''}`}
+                            onClick={() => {
+                              setNoteTab('background');
+                              setNewNoteKind('background');
+                              setEditingNoteId(null);
+                            }}
+                          >
+                            背景 <span>{bgNotes.length}</span>
+                          </button>
                         </div>
                         <button
                           type="button"
-                          className={`btn xs ${dressUpOpen ? 'active' : ''}`}
-                          onClick={() => setDressUpOpen((v) => !v)}
-                        >
-                          <Sparkles size={12} /> {dressUpOpen ? '收起换装' : '小猩猩换装'}
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {dressUpOpen && draft.roleType !== 'coordinator' && (
-                <AvatarDressUpPanel
-                  value={resolveBotAvatarConfig(draft.avatarStyle, draft.avatarConfig)}
-                  onChange={(next) =>
-                    setDraft({
-                      ...draft,
-                      avatarStyle: paletteToAvatarStyle(next.palette),
-                      avatarConfig: next
-                    })
-                  }
-                  onAutoMatch={() => {
-                    const matched = synthesizeBotAvatarFromText(`${draft.name} ${draft.shortTitle} ${draft.duty}`);
-                    setDraft({
-                      ...draft,
-                      avatarStyle: matched.avatarStyle,
-                      avatarConfig: matched.avatarConfig
-                    });
-                  }}
-                />
-              )}
-
-              <div className="telo-config-field">
-                <label className="telo-cfg-label">
-                  职责 <span>写短写准，每次开工都会带上，Telo Bot 也按这段分配工作</span>
-                </label>
-                <textarea
-                  className="field-textarea"
-                  rows={2}
-                  value={draft.duty}
-                  onChange={(e) => setDraft({ ...draft, duty: e.target.value })}
-                />
-              </div>
-
-              <div className="telo-config-field">
-                <label className="telo-cfg-label">
-                  开工必查前提 <span>备忘或知识库已有就不问；缺了会跑偏才先弹澄清卡片问齐</span>
-                </label>
-                <textarea
-                  className="field-textarea"
-                  rows={2}
-                  value={draft.requiredPremises || ''}
-                  onChange={(e) => setDraft({ ...draft, requiredPremises: e.target.value })}
-                  placeholder="例如：省份/学校、年份/版本、学段或专业层次"
-                />
-              </div>
-
-              <div className="telo-config-field">
-                <label className="telo-cfg-label">
-                  完工验收标准 <span>做到什么才准交差，总管派活后也会按此核验与补修</span>
-                </label>
-                <textarea
-                  className="field-textarea"
-                  rows={2}
-                  value={draft.doneMeans || ''}
-                  onChange={(e) => setDraft({ ...draft, doneMeans: e.target.value })}
-                  placeholder="例如：数字经项目脚本核平、成品已落盘并附出处"
-                />
-              </div>
-
-              <div className="telo-config-field">
-                <label className="telo-cfg-label">
-                  岗位铁律与禁区 <span>3～5 条最关键的边界要求，越短执行越稳</span>
-                </label>
-                <textarea
-                  className="field-textarea"
-                  rows={3}
-                  value={draft.backgroundNotes}
-                  onChange={(e) => setDraft({ ...draft, backgroundNotes: e.target.value })}
-                />
-              </div>
-
-              <div className="telo-config-field">
-                <label className="telo-cfg-label">
-                  执行路径 <span>固定步骤与人工停点提示</span>
-                </label>
-                <input
-                  className="field-input"
-                  value={draft.workflowHint}
-                  onChange={(e) => setDraft({ ...draft, workflowHint: e.target.value })}
-                  placeholder="例如：核对前提 → 脚本核平 → 输出成品 → 质检交付"
-                />
-              </div>
-            </section>
-
-            {/* Card 2: 6-Cell Model / Effort / Credit / Scope / Workspace / Harness Grid (exact Fig 4!) */}
-            <section className="telo-config-grid-6">
-              <div className="telo-cfg-cell">
-                <span>模型</span>
-                <select
-                  className="telo-cfg-select"
-                  value={draft.model}
-                  onChange={(e) => setDraft({ ...draft, model: e.target.value })}
-                >
-                  <option value="">默认（跟随全局设置）</option>
-                  {allModels.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="telo-cfg-cell">
-                <span>推理强度</span>
-                <select
-                  className="telo-cfg-select"
-                  value={draft.thinkingLevel}
-                  onChange={(e) => setDraft({ ...draft, thinkingLevel: e.target.value as ThinkingLevel | 'default' })}
-                >
-                  <option value="default">默认</option>
-                  <option value="off">关闭</option>
-                  <option value="low">轻度</option>
-                  <option value="medium">标准</option>
-                  <option value="high">深度</option>
-                </select>
-              </div>
-
-              {isTeamSpaceMode && (
-                <>
-                  <div className="telo-cfg-cell">
-                    <span>额度来源</span>
-                    <select
-                      className="telo-cfg-select"
-                      value={draft.creditSource}
-                      onChange={(e) => setDraft({ ...draft, creditSource: e.target.value as BotDTO['creditSource'] })}
-                    >
-                      <option value="auto">自动</option>
-                      <option value="space">空间额度</option>
-                      <option value="personal">个人账号</option>
-                    </select>
-                  </div>
-
-                  <div className="telo-cfg-cell">
-                    <span>给谁用</span>
-                    <select
-                      className="telo-cfg-select"
-                      value={draft.visibility}
-                      onChange={(e) => setDraft({ ...draft, visibility: e.target.value as BotDTO['visibility'] })}
-                    >
-                      <option value="all">全员</option>
-                      <option value="admins">仅管理员</option>
-                      <option value="owner">仅自己</option>
-                    </select>
-                  </div>
-                </>
-              )}
-
-              <div className="telo-cfg-cell">
-                <span>默认工作区</span>
-                <select
-                  className="telo-cfg-select"
-                  value={draft.defaultProjectId || ''}
-                  onChange={(e) => setDraft({ ...draft, defaultProjectId: e.target.value || null })}
-                >
-                  <option value="">自动使用本助手专属工作区</option>
-                  {projects
-                    .filter((p) => !p.isBotWorkspace || p.ownerBotId === draft.id)
-                    .map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                </select>
-              </div>
-
-              <div className="telo-cfg-cell">
-                <span>自动质检与步数上限</span>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center', width: '100%' }}>
-                  <select
-                    className="telo-cfg-select"
-                    style={{ flex: 1 }}
-                    value={draft.validatorName || ''}
-                    onChange={(e) => setDraft({ ...draft, validatorName: e.target.value || null })}
-                  >
-                    <option value="">无强制校验</option>
-                    <option value="check_plan">人培规范校验</option>
-                    <option value="lesson_check">教案结构校验</option>
-                    <option value="deck_check">课件质量校验</option>
-                    <option value="review_check">评审规范校验</option>
-                  </select>
-                  <input
-                    type="number"
-                    min={2}
-                    max={30}
-                    className="field-input sm"
-                    style={{ width: 68, height: 34, textAlign: 'center', flexShrink: 0 }}
-                    title="单次最大步数"
-                    value={draft.maxTurns}
-                    onChange={(e) => setDraft({ ...draft, maxTurns: Number(e.target.value) || 12 })}
-                  />
-                </div>
-              </div>
-            </section>
-
-            {/* Card 3: Delegation, Skills Pills, Tools, KBs (exact Fig 4!) */}
-            <section className="telo-config-card">
-              <div className="telo-cfg-row">
-                <div className="telo-cfg-row-label">可以调用</div>
-                <div className="telo-cfg-row-body">
-                  <div className="telo-pill-wrap">
-                    <button
-                      type="button"
-                      className={`telo-chip-toggle ${draft.allowedDelegateBotIds.length === 0 ? 'active' : ''}`}
-                      onClick={() => setDraft({ ...draft, allowedDelegateBotIds: [] })}
-                    >
-                      不调用别的助手
-                    </button>
-                    <button
-                      type="button"
-                      className={`telo-chip-toggle ${draft.allowedDelegateBotIds.includes('*') ? 'active' : ''}`}
-                      onClick={() => setDraft({ ...draft, allowedDelegateBotIds: ['*'] })}
-                    >
-                      可委派全部已安装助手
-                    </button>
-                    {installedBots
-                      .filter((b) => b.id !== draft.id && b.roleType !== 'coordinator')
-                      .map((b) => {
-                        const checked =
-                          !draft.allowedDelegateBotIds.includes('*') &&
-                          (draft.allowedDelegateBotIds.includes(b.slug) || draft.allowedDelegateBotIds.includes(b.id));
-                        return (
-                          <button
-                            key={b.id}
-                            type="button"
-                            className={`telo-chip-toggle ${checked ? 'active' : ''}`}
-                            onClick={() => {
-                              const cleaned = draft.allowedDelegateBotIds.filter((x) => x !== '*');
-                              const next = cleaned.includes(b.slug)
-                                ? cleaned.filter((x) => x !== b.slug)
-                                : [...cleaned, b.slug];
-                              setDraft({ ...draft, allowedDelegateBotIds: next });
-                            }}
-                          >
-                            {b.name}
-                          </button>
-                        );
-                      })}
-                  </div>
-                </div>
-              </div>
-
-              <div className="telo-cfg-row">
-                <div className="telo-cfg-row-label">技能</div>
-                <div className="telo-cfg-row-body">
-                  <div className="telo-pill-wrap">
-                    {draft.skillIds.map((sid) => {
-                      const sk = skillItems.find((s) => s.id === sid || s.slug === sid);
-                      return (
-                        <span key={sid} className="telo-skill-chip">
-                          {sk?.label || sid}
-                          <button
-                            type="button"
-                            aria-label={`移除 ${sk?.label || sid}`}
-                            onClick={() => toggleDraftArray('skillIds', sid)}
-                          >
-                            <X size={11} />
-                          </button>
-                        </span>
-                      );
-                    })}
-                    <button
-                      type="button"
-                      className="telo-add-chip-btn"
-                      onClick={() => setSkillPickerOpen((o) => !o)}
-                    >
-                      <Plus size={12} /> 添加
-                    </button>
-                  </div>
-
-                  {skillPickerOpen && (
-                    <div className="telo-skill-picker">
-                      {skillItems
-                        .filter((s) => !draft.skillIds.includes(s.id) && !draft.skillIds.includes(s.slug))
-                        .map((s) => (
-                          <button
-                            key={s.id}
-                            type="button"
-                            className="telo-skill-pick-item"
-                            onClick={() => toggleDraftArray('skillIds', s.id)}
-                          >
-                            <strong>{s.label}</strong>
-                            <small>{s.desc}</small>
-                          </button>
-                        ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              <div className="telo-cfg-row">
-                <div className="telo-cfg-row-label">
-                  <Wrench size={13} style={{ marginRight: 4, verticalAlign: -2 }} />
-                  原生与扩展工具
-                </div>
-                <div className="telo-cfg-row-body">
-                  <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
-                    <select
-                      className="telo-cfg-select"
-                      style={{ maxWidth: 260 }}
-                      value={draft.toolMode}
-                      onChange={(e) => setDraft({ ...draft, toolMode: e.target.value as 'all' | 'selected' })}
-                    >
-                      <option value="all">全部（和普通会话一样）</option>
-                      <option value="selected">按岗位精准勾选（推荐）</option>
-                    </select>
-                  </div>
-
-                  {draft.toolMode === 'selected' && (
-                    <div className="telo-tools-grouped">
-                      {toolGroups.map((g) => {
-                        const items = toolCatalog.filter((t) => t.group === g.key);
-                        if (items.length === 0) return null;
-                        return (
-                          <div key={g.key} className="telo-tool-group">
-                            <div className="telo-tool-group-title">{g.title}</div>
-                            <div className="telo-pill-wrap">
-                              {items.map((t) => {
-                                const on = draft.toolIds.includes(t.id);
-                                return (
-                                  <button
-                                    key={t.id}
-                                    type="button"
-                                    className={`telo-chip-toggle ${on ? 'active' : ''}`}
-                                    title={t.description}
-                                    onClick={() => toggleDraftArray('toolIds', t.id)}
-                                  >
-                                    {on && <Check size={11} />}
-                                    {t.label}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              <div className="telo-cfg-row">
-                <div className="telo-cfg-row-label">绑定知识库</div>
-                <div className="telo-cfg-row-body">
-                  {knowledgeBases.length === 0 ? (
-                    <span className="telo-muted-hint">空间暂未创建知识库，可在左侧「知识库」新建后挂载。</span>
-                  ) : (
-                    <div className="telo-pill-wrap">
-                      {knowledgeBases.map((kb) => {
-                        const on = draft.kbIds.includes(kb.id);
-                        return (
-                          <button
-                            key={kb.id}
-                            type="button"
-                            className={`telo-chip-toggle ${on ? 'active' : ''}`}
-                            onClick={() => toggleDraftArray('kbIds', kb.id)}
-                          >
-                            {on && <Check size={11} />}
-                            {kb.name}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              <div className="telo-cfg-row">
-                <div className="telo-cfg-row-label">岗位备忘</div>
-                <div className="telo-cfg-row-body">
-                  <div className="telo-muted-hint" style={{ marginBottom: 8 }}>
-                    你在对话里纠正它的习惯（如「以后/下次…」）会自动沉淀到这里，开工必先对照，背景里已有的前提不再重复问。
-                  </div>
-                  {botNotes.length > 0 && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10 }}>
-                      {botNotes.map((note) => {
-                        const badgeText =
-                          note.kind === 'rule' ? '规矩' : note.kind === 'lesson' ? '教训' : '背景';
-                        const badgeBg =
-                          note.kind === 'rule'
-                            ? 'rgba(37, 99, 235, 0.12)'
-                            : note.kind === 'lesson'
-                              ? 'rgba(217, 119, 6, 0.14)'
-                              : 'rgba(16, 185, 129, 0.13)';
-                        const badgeColor =
-                          note.kind === 'rule' ? '#2563eb' : note.kind === 'lesson' ? '#b45309' : '#047857';
-                        return (
-                          <div
-                            key={note.id}
-                            title={note.sourceQuote ? `原话：${note.sourceQuote}` : undefined}
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              gap: 8,
-                              padding: '7px 10px',
-                              borderRadius: 8,
-                              border: '1px solid var(--ds-border-subtle)',
-                              background: 'var(--ds-bg-secondary)'
-                            }}
-                          >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
-                              <span
-                                style={{
-                                  flexShrink: 0,
-                                  fontSize: 11,
-                                  fontWeight: 600,
-                                  padding: '1px 6px',
-                                  borderRadius: 999,
-                                  background: badgeBg,
-                                  color: badgeColor
-                                }}
-                              >
-                                {badgeText}
-                              </span>
-                              <span style={{ fontSize: 12.5, color: 'var(--ds-text-primary)', wordBreak: 'break-word' }}>
-                                {note.content}
-                              </span>
-                            </div>
-                            <button
-                              type="button"
-                              className="icon-btn danger"
-                              style={{ width: 22, height: 22, flexShrink: 0 }}
-                              title="删除此条岗位备忘"
-                              onClick={async () => {
-                                try {
-                                  await api.deleteBotNote(draft.id, note.id);
-                                  setBotNotes((prev) => prev.filter((item) => item.id !== note.id));
-                                  onNotify('已移除岗位备忘');
-                                } catch (err) {
-                                  onNotify(err instanceof ApiError ? err.message : '删除失败', 'error');
-                                }
-                              }}
-                            >
-                              <Trash2 size={11} />
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                    <select
-                      className="telo-cfg-select"
-                      style={{ width: 92, flex: '0 0 auto' }}
-                      value={newNoteKind}
-                      onChange={(e) => setNewNoteKind(e.target.value as BotNoteKind)}
-                    >
-                      <option value="rule">工作规矩</option>
-                      <option value="lesson">踩坑教训</option>
-                      <option value="background">业务背景</option>
-                    </select>
-                    <input
-                      className="field-input sm"
-                      style={{ flex: '1 1 220px' }}
-                      placeholder="例如：查省市政策前先问清省份和年份，再联网检索"
-                      value={newNoteContent}
-                      onChange={(e) => setNewNoteContent(e.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className="btn xs primary"
-                      disabled={addingNote || newNoteContent.trim().length < 3}
-                      onClick={async () => {
-                        setAddingNote(true);
-                        try {
-                          const res = await api.saveBotNote(draft.id, {
-                            kind: newNoteKind,
-                            content: newNoteContent.trim()
-                          });
-                          setBotNotes((prev) => [res.note, ...prev.filter((n) => n.id !== res.note.id)]);
-                          setNewNoteContent('');
-                          onNotify(`已记入「${draft.name}」岗位备忘`);
-                        } catch (err) {
-                          onNotify(err instanceof ApiError ? err.message : '保存失败', 'error');
-                        } finally {
-                          setAddingNote(false);
-                        }
-                      }}
-                    >
-                      {addingNote ? <Loader2 size={11} className="spin" /> : <Plus size={11} />}
-                      添加备忘
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <div className="telo-cfg-row">
-                <div className="telo-cfg-row-label">岗位经验笔记</div>
-                <div className="telo-cfg-row-body">
-                  <div className="telo-muted-hint" style={{ marginBottom: 8 }}>
-                    该助手跨会话沉淀的专属口径、格式习惯或避坑经验，开工时会自动优先带入（不会串给其他助手）。
-                  </div>
-                  {botExperiences.length > 0 && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10 }}>
-                      {botExperiences.map((exp) => (
-                        <div
-                          key={exp.id}
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: 8,
-                            padding: '7px 10px',
-                            borderRadius: 8,
-                            border: '1px solid var(--ds-border-subtle)',
-                            background: 'var(--ds-bg-secondary)'
+                          className={`btn xs ghost telo-notes-edit-btn ${noteEditMode ? 'active' : ''}`}
+                          onClick={() => {
+                            setNoteEditMode((v) => !v);
+                            setEditingNoteId(null);
                           }}
                         >
-                          <button
-                            type="button"
-                            className="btn xs ghost"
-                            style={{ flex: 1, justifyContent: 'flex-start', textAlign: 'left', padding: 0 }}
-                            onClick={() => onOpenWikiPage?.(exp.id)}
+                          <Pencil size={12} />
+                          {noteEditMode ? '完成' : '编辑'}
+                        </button>
+                      </div>
+
+                      {noteTab === 'done' && (
+                        <div className="telo-notes-list">
+                          {doneItems.length === 0 ? (
+                            <div className="telo-notes-empty">
+                              还没有已完成的任务记录，给它派个活就会自动记在这里。
+                            </div>
+                          ) : (
+                            <>
+                              {visibleDoneItems.map((item) => (
+                                <div key={item.runId} className="telo-notes-done-row">
+                                  <span className="telo-notes-date">{formatMonthDay(item.startedAt)}</span>
+                                  <div className="telo-notes-done-main">
+                                    <div className="telo-notes-done-title">{item.title}</div>
+                                    {item.summary && item.summary !== item.title && (
+                                      <div className="telo-notes-done-summary">{item.summary}</div>
+                                    )}
+                                  </div>
+                                  <div className="telo-notes-done-right">
+                                    {item.jumpTarget ? (
+                                      <button
+                                        type="button"
+                                        className="telo-notes-jump-link"
+                                        onClick={() => handleJumpActivity(item)}
+                                      >
+                                        {item.sourceLabel} <ChevronRight size={12} />
+                                      </button>
+                                    ) : (
+                                      <span className="telo-notes-jump-muted">{item.sourceLabel}</span>
+                                    )}
+                                    {noteEditMode && (
+                                      <button
+                                        type="button"
+                                        className="icon-btn danger"
+                                        style={{ width: 22, height: 22 }}
+                                        title="从「做过的」列表中移除"
+                                        onClick={async () => {
+                                          try {
+                                            await api.hideBotActivityItem(draft.id, item.runId);
+                                            setBotActivity((prev) =>
+                                              prev
+                                                ? {
+                                                    ...prev,
+                                                    doneItems: prev.doneItems.filter((x) => x.runId !== item.runId)
+                                                  }
+                                                : prev
+                                            );
+                                            onNotify('已从「做过的」列表中隐藏该记录');
+                                          } catch (err) {
+                                            onNotify(err instanceof ApiError ? err.message : '操作失败', 'error');
+                                          }
+                                        }}
+                                      >
+                                        <Trash2 size={11} />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              ))}
+                              {hiddenDoneCount > 0 && (
+                                <button
+                                  type="button"
+                                  className="telo-notes-more-btn"
+                                  onClick={() => setShowAllDone((v) => !v)}
+                                >
+                                  {showAllDone ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                                  <span>{showAllDone ? '收起更早记录' : `更早的 ${hiddenDoneCount} 件`}</span>
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
+
+                      {(noteTab === 'learned' || noteTab === 'background') && (() => {
+                        const activeList = noteTab === 'learned' ? learnedNotes : bgNotes;
+                        return (
+                          <div className="telo-notes-list">
+                            {activeList.length === 0 ? (
+                              <div className="telo-notes-empty">
+                                {noteTab === 'learned'
+                                  ? '你在对话里纠正它的习惯（如「以后/下次…」）会自动记到这里，也可以在下方手动补充。'
+                                  : '常驻背景与已确认口径记在这里，下次开工自动复用，不用重复追问。'}
+                              </div>
+                            ) : (
+                              activeList.map((note) => {
+                                const isEditing = editingNoteId === note.id;
+                                return (
+                                  <div
+                                    key={note.id}
+                                    className="telo-notes-item-row"
+                                    title={note.sourceQuote ? `原话：${note.sourceQuote}` : undefined}
+                                  >
+                                    <span className="telo-notes-date">{formatMonthDay(note.updatedAt)}</span>
+                                    <div className="telo-notes-item-body">
+                                      {isEditing ? (
+                                        <div className="telo-notes-inline-edit">
+                                          {noteTab === 'learned' && (
+                                            <select
+                                              className="telo-cfg-select"
+                                              style={{ width: 82, flex: '0 0 auto' }}
+                                              value={editingNoteKind}
+                                              onChange={(e) => setEditingNoteKind(e.target.value as BotNoteKind)}
+                                            >
+                                              <option value="rule">规矩</option>
+                                              <option value="lesson">教训</option>
+                                              <option value="background">背景</option>
+                                            </select>
+                                          )}
+                                          <input
+                                            className="field-input sm"
+                                            style={{ flex: 1 }}
+                                            value={editingNoteText}
+                                            onChange={(e) => setEditingNoteText(e.target.value)}
+                                          />
+                                          <button
+                                            type="button"
+                                            className="btn xs primary"
+                                            disabled={savingNoteEdit || editingNoteText.trim().length < 3}
+                                            onClick={async () => {
+                                              setSavingNoteEdit(true);
+                                              try {
+                                                const res = await api.updateBotNote(draft.id, note.id, {
+                                                  kind: editingNoteKind,
+                                                  content: editingNoteText.trim()
+                                                });
+                                                setBotNotes((prev) =>
+                                                  prev.map((item) => (item.id === note.id ? res.note : item))
+                                                );
+                                                setEditingNoteId(null);
+                                                onNotify('已更新笔记');
+                                              } catch (err) {
+                                                onNotify(err instanceof ApiError ? err.message : '更新失败', 'error');
+                                              } finally {
+                                                setSavingNoteEdit(false);
+                                              }
+                                            }}
+                                          >
+                                            保存
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="btn xs ghost"
+                                            onClick={() => setEditingNoteId(null)}
+                                          >
+                                            取消
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <div className="telo-notes-item-text">
+                                          {noteTab === 'learned' && (
+                                            <span className={`telo-note-kind-pill ${note.kind}`}>
+                                              {note.kind === 'rule' ? '规矩' : '教训'}
+                                            </span>
+                                          )}
+                                          <span>{note.content}</span>
+                                        </div>
+                                      )}
+                                    </div>
+                                    {noteEditMode && !isEditing && (
+                                      <div className="telo-notes-item-actions">
+                                        <button
+                                          type="button"
+                                          className="icon-btn"
+                                          style={{ width: 22, height: 22 }}
+                                          title="编辑这条笔记"
+                                          onClick={() => {
+                                            setEditingNoteId(note.id);
+                                            setEditingNoteText(note.content);
+                                            setEditingNoteKind(note.kind);
+                                          }}
+                                        >
+                                          <Pencil size={11} />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="icon-btn danger"
+                                          style={{ width: 22, height: 22 }}
+                                          title="删除这条笔记"
+                                          onClick={async () => {
+                                            try {
+                                              await api.deleteBotNote(draft.id, note.id);
+                                              setBotNotes((prev) => prev.filter((item) => item.id !== note.id));
+                                              onNotify('已删除该条笔记');
+                                            } catch (err) {
+                                              onNotify(err instanceof ApiError ? err.message : '删除失败', 'error');
+                                            }
+                                          }}
+                                        >
+                                          <Trash2 size={11} />
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })
+                            )}
+
+                            {/* Quick Add Note Bar */}
+                            <div className="telo-notes-add-bar">
+                              {noteTab === 'learned' && (
+                                <select
+                                  className="telo-cfg-select"
+                                  style={{ width: 84, flex: '0 0 auto' }}
+                                  value={newNoteKind === 'background' ? 'lesson' : newNoteKind}
+                                  onChange={(e) => setNewNoteKind(e.target.value as BotNoteKind)}
+                                >
+                                  <option value="rule">规矩</option>
+                                  <option value="lesson">教训</option>
+                                </select>
+                              )}
+                              <input
+                                className="field-input sm"
+                                style={{ flex: 1 }}
+                                placeholder={
+                                  noteTab === 'background'
+                                    ? '补充一条长期背景（如：本校高职三年制总学分固定 145、代码主仓在 D:/Work）'
+                                    : '记一条规矩或踩坑教训（如：查省市政策前先核省份和年份）'
+                                }
+                                value={newNoteContent}
+                                onChange={(e) => setNewNoteContent(e.target.value)}
+                              />
+                              <button
+                                type="button"
+                                className="btn xs primary"
+                                disabled={addingNote || newNoteContent.trim().length < 3}
+                                onClick={async () => {
+                                  setAddingNote(true);
+                                  try {
+                                    const kindToSave: BotNoteKind =
+                                      noteTab === 'background'
+                                        ? 'background'
+                                        : newNoteKind === 'rule'
+                                          ? 'rule'
+                                          : 'lesson';
+                                    const res = await api.saveBotNote(draft.id, {
+                                      kind: kindToSave,
+                                      content: newNoteContent.trim()
+                                    });
+                                    setBotNotes((prev) => [res.note, ...prev.filter((n) => n.id !== res.note.id)]);
+                                    setNewNoteContent('');
+                                    onNotify(`已记入「${draft.name}」${noteTab === 'background' ? '背景' : '学到的'}笔记`);
+                                  } catch (err) {
+                                    onNotify(err instanceof ApiError ? err.message : '保存失败', 'error');
+                                  } finally {
+                                    setAddingNote(false);
+                                  }
+                                }}
+                              >
+                                {addingNote ? <Loader2 size={11} className="spin" /> : <Plus size={11} />}
+                                添加
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </section>
+                  </div>
+                </div>
+
+                {/* RIGHT COLUMN: Workspace & Scope -> Built-in Tools & Unselected Skills -> Status & Management */}
+                <div className="telo-bot-col-side">
+                  {/* Card: 工作区与范围 */}
+                  <div className="telo-bot-block">
+                    <div className="telo-bot-block-title">工作区与范围</div>
+                    <section className="telo-config-card telo-bot-kv-card">
+                      <div className="telo-bot-kv-row">
+                        <span className="telo-bot-kv-label">工作区</span>
+                        <div className="telo-bot-ws-control">
+                          <select
+                            className="telo-cfg-select telo-bot-kv-select"
+                            value={draft.defaultProjectId || ''}
+                            onChange={(e) => setDraft({ ...draft, defaultProjectId: e.target.value || null })}
                           >
-                            <BookOpen size={12} />
-                            <span style={{ fontWeight: 550 }}>{exp.title}</span>
-                            <span style={{ color: 'var(--ds-text-muted)', fontSize: 11.5, marginLeft: 6 }}>
-                              {exp.summary.slice(0, 44)}
-                            </span>
-                          </button>
+                            <option value="">自动使用专属工作区</option>
+                            {projects
+                              .filter((p) => !p.isBotWorkspace || p.ownerBotId === draft.id)
+                              .map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name}
+                                </option>
+                              ))}
+                          </select>
                           <button
                             type="button"
-                            className="icon-btn danger"
-                            style={{ width: 22, height: 22 }}
-                            title="删除此条岗位经验"
+                            className="icon-btn"
+                            title="打开该助手默认工作区文件"
                             onClick={async () => {
                               try {
-                                await api.deleteWikiPage(exp.id);
-                                setBotExperiences((prev) => prev.filter((item) => item.id !== exp.id));
-                                onNotify('已移除岗位经验');
+                                const res = await api.ensureBotWorkspace(draft.id);
+                                onOpenBotWorkspace?.(res.workspace.projectId);
                               } catch (err) {
-                                onNotify(err instanceof ApiError ? err.message : '删除失败', 'error');
+                                onNotify(err instanceof ApiError ? err.message : '打开工作区失败', 'error');
                               }
                             }}
                           >
-                            <Trash2 size={11} />
+                            <FolderOpen size={14} />
                           </button>
                         </div>
-                      ))}
+                      </div>
+                      {isTeamSpaceMode && (
+                        <div className="telo-bot-kv-row">
+                          <span className="telo-bot-kv-label">给谁用</span>
+                          <select
+                            className="telo-cfg-select telo-bot-kv-select"
+                            value={draft.visibility}
+                            onChange={(e) =>
+                              setDraft({ ...draft, visibility: e.target.value as BotDTO['visibility'] })
+                            }
+                          >
+                            <option value="all">全员</option>
+                            <option value="admins">仅管理员</option>
+                            <option value="owner">仅自己</option>
+                          </select>
+                        </div>
+                      )}
+                    </section>
+                  </div>
+
+                  {/* Card: 内置工具与未选技能 */}
+                  <div className="telo-bot-block">
+                    <div className="telo-bot-block-title">内置工具与未选技能</div>
+                    <div className="telo-bot-block-caption">
+                      按需加载可省首轮 Token，禁用可防止助手误调用不需要的工具
                     </div>
-                  )}
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                    <input
-                      className="field-input sm"
-                      style={{ flex: '1 1 140px' }}
-                      placeholder="经验标题（如：报到率口径）"
-                      value={newExpTitle}
-                      onChange={(e) => setNewExpTitle(e.target.value)}
-                    />
-                    <input
-                      className="field-input sm"
-                      style={{ flex: '2 1 220px' }}
-                      placeholder="具体口径或偏好要求..."
-                      value={newExpContent}
-                      onChange={(e) => setNewExpContent(e.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className="btn xs primary"
-                      disabled={addingExp || !newExpTitle.trim() || !newExpContent.trim()}
-                      onClick={async () => {
-                        setAddingExp(true);
-                        try {
-                          const res = await api.createWikiPage({
-                            title: newExpTitle.trim(),
-                            content: newExpContent.trim(),
-                            tags: ['岗位经验', draft.name],
-                            botId: draft.id,
-                            botName: draft.name
-                          });
-                          setBotExperiences((prev) => [res.page, ...prev]);
-                          setNewExpTitle('');
-                          setNewExpContent('');
-                          onNotify(`已记入「${draft.name}」的岗位经验`);
-                        } catch (err) {
-                          onNotify(err instanceof ApiError ? err.message : '记录失败', 'error');
-                        } finally {
-                          setAddingExp(false);
-                        }
-                      }}
-                    >
-                      {addingExp ? <Loader2 size={11} className="spin" /> : <Plus size={11} />}
-                      记一条经验
-                    </button>
+                    <section className="telo-config-card telo-bot-cap-card">
+                      {visibleCapGroups.map((grp) => (
+                        <div key={grp.key} className="telo-bot-cap-row">
+                          <div className="telo-bot-cap-info">
+                            <div className="telo-bot-cap-name">{grp.label}</div>
+                            <div className="telo-bot-cap-desc">{grp.description}</div>
+                          </div>
+                          <select
+                            className={`telo-bot-cap-select mode-${capPolicy[grp.key]}`}
+                            aria-label={grp.label}
+                            value={capPolicy[grp.key]}
+                            onChange={(e) => updateCapMode(grp.key, e.target.value as CapabilityAccessMode)}
+                          >
+                            <option value="enabled">默认开启</option>
+                            <option value="on_demand">按需加载</option>
+                            <option value="disabled">禁用</option>
+                          </select>
+                        </div>
+                      ))}
+
+                      <div className="telo-bot-raw-tools-foot">
+                        <button
+                          type="button"
+                          className="telo-bot-adv-toggle"
+                          onClick={() => setRawToolsOpen((v) => !v)}
+                        >
+                          <Wrench size={12} />
+                          <span>
+                            {rawToolsOpen ? '收起底层明细工具' : `展开底层明细工具 (${toolCatalog.length})`}
+                          </span>
+                        </button>
+                        {rawToolsOpen && (
+                          <div className="telo-bot-raw-tools-body">
+                            <select
+                              className="telo-cfg-select"
+                              style={{ marginBottom: 10 }}
+                              value={draft.toolMode}
+                              onChange={(e) => setDraft({ ...draft, toolMode: e.target.value as 'all' | 'selected' })}
+                            >
+                              <option value="all">全部（和普通会话一样）</option>
+                              <option value="selected">按岗位精准勾选（推荐）</option>
+                            </select>
+                            {draft.toolMode === 'selected' && (
+                              <div className="telo-tools-grouped">
+                                {toolGroups.map((g) => {
+                                  const items = toolCatalog.filter((t) => t.group === g.key);
+                                  if (items.length === 0) return null;
+                                  return (
+                                    <div key={g.key} className="telo-tool-group">
+                                      <div className="telo-tool-group-title">{g.title}</div>
+                                      <div className="telo-pill-wrap">
+                                        {items.map((t) => {
+                                          const on = draft.toolIds.includes(t.id);
+                                          return (
+                                            <button
+                                              key={t.id}
+                                              type="button"
+                                              className={`telo-chip-toggle ${on ? 'active' : ''}`}
+                                              title={t.description}
+                                              onClick={() => toggleDraftArray('toolIds', t.id)}
+                                            >
+                                              {on && <Check size={11} />}
+                                              {t.label}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </section>
+                  </div>
+
+                  {/* Card: 状态与管理 */}
+                  <div className="telo-bot-block">
+                    <div className="telo-bot-block-title">状态与管理</div>
+                    <section className="telo-config-card telo-bot-kv-card">
+                      <div className="telo-bot-status-row">
+                        <div className="telo-bot-cap-info">
+                          <div className="telo-bot-cap-name">启用</div>
+                          <div className="telo-bot-cap-desc">
+                            {draft.roleType === 'coordinator'
+                              ? '空间总管始终保持开启以负责调度'
+                              : '关掉后不再接任何活，配置和笔记都保留'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={draft.enabled}
+                          aria-label="启用此助手"
+                          disabled={draft.roleType === 'coordinator'}
+                          className={`telo-ios-switch ${draft.enabled ? 'on' : ''}`}
+                          onClick={() => setDraft({ ...draft, enabled: !draft.enabled })}
+                        >
+                          <span className="telo-ios-switch-thumb" />
+                        </button>
+                      </div>
+
+                      {draft.roleType !== 'coordinator' && (
+                        <div className="telo-bot-status-row danger-row">
+                          <div className="telo-bot-cap-info">
+                            <div className="telo-bot-cap-name">
+                              {draft.isBuiltin ? '移出成员列表' : '删除这个助手'}
+                            </div>
+                            <div className="telo-bot-cap-desc">
+                              {draft.isBuiltin
+                                ? '移出后可随时在「助手市场」重新加入'
+                                : '删除后不可恢复，请谨慎操作'}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn xs danger"
+                            onClick={() => void handleRemoveBot(draft)}
+                          >
+                            {draft.isBuiltin ? '移除' : '删除'}
+                          </button>
+                        </div>
+                      )}
+                    </section>
                   </div>
                 </div>
               </div>
-            </section>
-          </div>
-        )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Team Detail Modal (aligned with user's Figs 1-3: 团队帮你做 + 团队成员 + 一键召唤!) */}

@@ -479,7 +479,7 @@ export const SettingsImPanel: React.FC<SettingsImPanelProps> = ({
 
           <div className="telo-im-row telo-im-avatar-row">
             <div className="telo-im-avatar-left">
-              <TeloLogo size={38} />
+              <TeloLogo size={38} motion="static" />
               <div className="telo-im-row-main">
                 <div className="telo-im-row-head">
                   <span className="telo-im-row-title">Telo 微信助手头像</span>

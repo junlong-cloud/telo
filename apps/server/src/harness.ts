@@ -1,11 +1,33 @@
 import zlib from 'node:zlib';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
-import type {
-  AgentRunDTO,
-  BotAvatarStyle,
-  RuntimeCapabilitiesDTO,
-  ToolCatalogItemDTO
+import {
+  BOT_CAPABILITY_GROUPS,
+  type AgentRunDTO,
+  type BotAvatarStyle,
+  type BotCapabilityKey,
+  type BotCapabilityPolicy,
+  type RuntimeCapabilitiesDTO,
+  type ToolCatalogItemDTO
 } from '@teachcub/shared';
+
+export { BOT_CAPABILITY_GROUPS };
+
+const TOOL_TO_CAPABILITY_GROUP = new Map<string, BotCapabilityKey>();
+for (const grp of BOT_CAPABILITY_GROUPS) {
+  for (const tid of grp.toolIds) {
+    TOOL_TO_CAPABILITY_GROUP.set(tid, grp.key);
+  }
+}
+
+export function isToolDisabledByCapabilityPolicy(
+  policy: BotCapabilityPolicy | undefined | null,
+  toolId: string
+): boolean {
+  if (!policy) return false;
+  const key = TOOL_TO_CAPABILITY_GROUP.get(toolId);
+  if (!key) return false;
+  return policy[key] === 'disabled';
+}
 import type { AppDatabase } from './db.js';
 import { newId } from './crypto.js';
 
@@ -662,18 +684,33 @@ export function createAgentRun(
     sourceTitle: string;
     taskPreview: string;
     model: string;
+    channelId?: string | null;
+    taskSessionId?: string | null;
   }
 ): string {
   const id = newId('run');
   const now = new Date().toISOString();
+  const derivedChannelId =
+    opts.channelId !== undefined
+      ? opts.channelId
+      : opts.sourceId.startsWith('chn:')
+        ? opts.sourceId.slice(4)
+        : null;
+  const derivedSessionId =
+    opts.taskSessionId !== undefined
+      ? opts.taskSessionId
+      : opts.sourceType === 'session'
+        ? opts.sourceId
+        : null;
   appDb.db
     .prepare(
       `INSERT INTO agent_runs (
         id, tenant_id, user_id, bot_id, bot_name, avatar_style,
-        source_type, source_id, source_title, task_preview,
+        source_type, source_id, source_title, task_preview, result_summary,
+        channel_id, task_session_id, hidden_in_notes,
         status, model, steps_count, prompt_tokens, completion_tokens,
         duration_ms, validator_report, harness_events_json, error_message, started_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 0, 0, 0, '', '[]', '', ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 0, 'running', ?, 0, 0, 0, 0, '', '[]', '', ?)`
     )
     .run(
       id,
@@ -686,6 +723,8 @@ export function createAgentRun(
       opts.sourceId,
       opts.sourceTitle.slice(0, 120),
       opts.taskPreview.replace(/\s+/g, ' ').trim().slice(0, 180),
+      derivedChannelId,
+      derivedSessionId,
       opts.model,
       now
     );
@@ -704,6 +743,7 @@ export function finishAgentRun(
     validatorReport?: string;
     harnessEvents?: string[];
     errorMessage?: string;
+    resultSummary?: string;
   }
 ): void {
   const now = new Date().toISOString();
@@ -712,7 +752,7 @@ export function finishAgentRun(
       `UPDATE agent_runs
        SET status = ?, steps_count = ?, prompt_tokens = ?, completion_tokens = ?,
            duration_ms = ?, validator_report = ?, harness_events_json = ?,
-           error_message = ?, finished_at = ?
+           error_message = ?, result_summary = ?, finished_at = ?
        WHERE id = ?`
     )
     .run(
@@ -724,6 +764,7 @@ export function finishAgentRun(
       (update.validatorReport || '').slice(0, 600),
       JSON.stringify(update.harnessEvents || []),
       (update.errorMessage || '').slice(0, 400),
+      (update.resultSummary || '').slice(0, 200),
       now,
       runId
     );

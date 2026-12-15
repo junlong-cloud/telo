@@ -834,8 +834,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           </div>
         ) : !hasConversation ? (
           <div className="empty-home">
-            <div className="empty-home-logo" style={{ background: 'transparent', boxShadow: 'none' }}>
-              <TeloLogo size={46} />
+            <div
+              className="empty-home-logo"
+              style={{ background: 'transparent', boxShadow: 'none', padding: 0 }}
+            >
+              <TeloLogo size={52} motion="interactive" follow="page" seed="chat-home" />
             </div>
             <h2>{activeExpert ? activeExpert.name : `你好，${user.displayName || user.username}`}</h2>
             <p>

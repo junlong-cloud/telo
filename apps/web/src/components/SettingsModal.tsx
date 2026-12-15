@@ -2643,7 +2643,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               <div className="about-hero">
-                <TeloLogo size={48} />
+                <TeloLogo size={52} motion="interactive" follow="local" seed="about-hero" />
                 <div style={{ fontSize: 17, fontWeight: 650 }}>Telo</div>
                 <span className="badge brand">
                   版本{' '}
@@ -2651,7 +2651,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ? `v${desktopInfo.version.replace(/^v/i, '')}`
                     : health?.version
                       ? `v${health.version.replace(/^v/i, '')}`
-                      : 'v0.15.0'}
+                      : 'v0.16.0'}
                 </span>
               </div>
 
@@ -2662,7 +2662,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="settings-row">
                     <div className="settings-row-info">
                       <div className="settings-row-label">
-                        当前桌面端版本：v{desktopInfo?.version || '0.15.0'}
+                        当前桌面端版本：v{desktopInfo?.version || '0.16.0'}
                       </div>
                       <div className="storage-path-sub">
                         {updateState?.message ||

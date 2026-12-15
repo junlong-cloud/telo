@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import type { AuthMeResponse, UserDTO } from '@teachcub/shared';
 import { AlertCircle, Eye, EyeOff, Loader2, ShieldCheck } from 'lucide-react';
 import { api, ApiError } from '../api/client';
+import { deriveAuthApeState } from '../avatar/ape-state';
 import { TeloLogo } from './BotAvatar';
 
 interface AuthPageProps {
@@ -16,6 +17,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ authModes, onAuthenticated }
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPwd, setShowPwd] = useState(false);
+  const [passwordFocused, setPasswordFocused] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -75,8 +77,21 @@ export const AuthPage: React.FC<AuthPageProps> = ({ authModes, onAuthenticated }
     <div className="auth-page">
       <div className="auth-card">
         <div className="auth-brand">
-          <div className="auth-logo-wrap" style={{ background: 'transparent', boxShadow: 'none' }}>
-            <TeloLogo size={48} />
+          <div
+            className="auth-logo-wrap"
+            style={{ background: 'transparent', boxShadow: 'none', border: 'none', padding: 0 }}
+          >
+            <TeloLogo
+              size={54}
+              motion="interactive"
+              follow="page"
+              state={deriveAuthApeState({
+                submitting,
+                hasError: Boolean(error),
+                passwordFocused
+              })}
+              seed="auth-hero"
+            />
           </div>
           <h1>Telo</h1>
           <p>高校 AI 工作伙伴 · 独立账号登录</p>
@@ -153,6 +168,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({ authModes, onAuthenticated }
                 placeholder={tab === 'login' ? '请输入密码' : '至少 6 位字符'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
+                onFocus={() => setPasswordFocused(true)}
+                onBlur={() => setPasswordFocused(false)}
                 disabled={submitting}
               />
               <button
@@ -180,6 +197,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({ authModes, onAuthenticated }
                 placeholder="请再次输入密码"
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
+                onFocus={() => setPasswordFocused(true)}
+                onBlur={() => setPasswordFocused(false)}
                 disabled={submitting}
               />
             </div>

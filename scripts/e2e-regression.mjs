@@ -132,18 +132,46 @@ async function main() {
       await page.screenshot({ path: path.join(shotDir, filename), fullPage: false });
     };
 
-    // 1. Login + Cold-start onboarding banner
+    // 1. Login + Dynamic Auth Ape (interactive gaze & password-focus sleep) + Cold-start onboarding banner
     await page.goto(baseUrl, { waitUntil: 'networkidle' });
+    const authApe = page.locator('.auth-brand .telo-bot-avatar.is-interactive');
+    await authApe.waitFor({ state: 'visible', timeout: 10000 });
+    await page.waitForTimeout(220);
+    await snap('00-light-1440-auth.png');
+
+    const authEyeIdle = await authApe.locator('[data-ape-eye-side="left"]').getAttribute('d');
+    assert.ok(authEyeIdle && authEyeIdle.endsWith('Z') && !/NaN|Infinity/.test(authEyeIdle), 'Auth ape idle eye path must be finite');
+    assert.equal(await authApe.getAttribute('data-ape-motion'), 'interactive');
+
+    await page.focus('#auth-password');
+    await page.waitForTimeout(280);
+    assert.equal(await authApe.getAttribute('data-ape-state'), 'sleeping', 'Auth ape must enter sleeping state when password input is focused');
+    const authEyeSleep = await authApe.locator('[data-ape-eye-side="left"]').getAttribute('d');
+    assert.ok(authEyeSleep && authEyeSleep.endsWith('Z') && !/NaN|Infinity/.test(authEyeSleep), 'Auth ape sleep eye path must be finite');
+    assert.notEqual(authEyeSleep, authEyeIdle, 'Focusing password input must morph auth ape eyes into sleeping pose');
+
+    await page.focus('#auth-username');
+    await authApe.click();
+    await page.waitForTimeout(180);
+    pass('Dynamic auth ape interactive & password-focus sleep');
+
     await page.fill('input[placeholder*="用户名"], input[autocomplete="username"]', 'admin');
     await page.fill('input[type="password"]', process.env.TEACHCUB_ADMIN_PASSWORD || 'admin123');
     await page.click('button[type="submit"]');
     await page.waitForSelector('nav[aria-label="主功能导航栏"]', { timeout: 15000 });
     await page.waitForTimeout(400);
 
+    // Verify NavRail alive ape never hijacks button clicks (pointer-events: none)
+    const navApe = page.locator('nav[aria-label="主功能导航栏"] .telo-rail-brand .telo-bot-avatar');
+    assert.equal(await navApe.getAttribute('data-ape-motion'), 'alive');
+    const navSvgPe = await navApe.locator('svg').evaluate((el) => getComputedStyle(el).pointerEvents);
+    assert.equal(navSvgPe, 'none', 'NavRail alive ape SVG must not intercept parent button clicks');
+    await page.click('.telo-rail-brand');
+
     const hasOnboarding = await page.locator('.telo-onboarding-banner').isVisible().catch(() => false);
     assert.equal(hasOnboarding, true, 'Cold-start 0-provider onboarding banner must be visible');
     await snap('01-light-1440-messages.png');
-    pass('Auth login & cold-start onboarding banner');
+    pass('Auth login, NavRail alive pointer hygiene & cold-start onboarding banner');
 
     // 2. No-key structured error card (must NOT pollute assistant chat bubble)
     const msgInput = page.locator('.telo-msg-composer textarea').first();
@@ -253,14 +281,175 @@ async function main() {
     await snap('06-light-1920-members.png');
     pass('Widescreen 1920x1080 width utilization', `KB=${Math.round(kbWidth1920)}px, Members=${Math.round(membersWidth1920)}px`);
 
+    // 6b. Dynamic Members dress-up interactive preview & headwear clipping guard
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.click('.telo-sub-nav-item:has-text("新建助手")');
+    await page.waitForSelector('.telo-quick-preview-bar .telo-bot-avatar', { timeout: 8000 });
+    const previewApe = page.locator('.telo-quick-preview-bar .telo-bot-avatar');
+    assert.equal(await previewApe.getAttribute('data-ape-motion'), 'interactive');
+    await page.click('.telo-quick-preview-bar button:has-text("换装微调")');
+    await page.waitForSelector('.telo-avatar-dressup', { timeout: 6000 });
+
+    for (const accLabel of ['学位帽', '小皇冠']) {
+      await page.click(`.telo-dressup-chip:has-text("${accLabel}")`);
+      await page.waitForTimeout(260);
+      const bounds = await previewApe.evaluate((host) => {
+        const svg = host.querySelector('svg');
+        const hat = host.querySelector('[data-ape-acc-top]');
+        if (!svg || !hat) return null;
+        const sr = svg.getBoundingClientRect();
+        const hr = hat.getBoundingClientRect();
+        return { svgTop: sr.top, hatTop: hr.top, hatHeight: hr.height };
+      });
+      assert.ok(bounds && bounds.hatHeight > 0, `Headwear ${accLabel} must render`);
+      assert.ok(
+        bounds.hatTop >= bounds.svgTop - 1.5,
+        `Headwear ${accLabel} clipped at top: hatTop=${bounds.hatTop} < svgTop=${bounds.svgTop}`
+      );
+    }
+    await page.click('.telo-dressup-chip:has-text("弯眼笑")');
+    await page.waitForTimeout(320);
+    const blushDisplay = await previewApe.locator('[data-ape-blush]').getAttribute('display');
+    assert.notEqual(blushDisplay, 'none', 'Happy smile expression should show soft cheeks blush');
+    await snap('06b-light-1440-members-dressup.png');
+    await page.click('.telo-sub-nav-item:has-text("助手市场")');
+    await page.waitForSelector('.telo-market-wrap', { timeout: 8000 });
+    pass('Members dress-up interactive ape & zero headwear top clipping');
+
+    // 6c. v0.16.0 Mira-inspired Member Config Page, capabilityPolicy persistence, reset preservation & 3 new market roles
+    const marketText = await page.locator('.telo-market-wrap').innerText();
+    assert.ok(marketText.includes('后台运转专家团'), 'Market teams must include 后台运转专家团');
+    await page.click('button:has-text("单个助手")');
+    await page.waitForSelector('.telo-single-grid', { timeout: 6000 });
+    const singleText = await page.locator('.telo-single-grid').innerText();
+    for (const roleName of ['人事行政', '情报员', '翻译']) {
+      assert.ok(singleText.includes(roleName), `Market single bots must include ${roleName}`);
+    }
+    const railText = await page.locator('.telo-sub-rail').innerText();
+    assert.ok(!railText.includes('人事行政'), 'Market-only hr-admin must not clutter default rail');
+
+    // Open 产品研发 detail config page
+    await page.locator('.telo-member-row:has-text("产品研发")').first().click();
+    await page.waitForSelector('.telo-bot-config-mira', { timeout: 8000 });
+    await page.waitForTimeout(260);
+    assert.ok(await page.locator('.telo-bot-sessions-sec').isVisible(), 'Top 它的会话 strip must render');
+    assert.ok(await page.locator('.telo-bot-hero-duty textarea').isVisible(), 'Single lightweight 职责 box must render');
+    assert.ok(await page.locator('.telo-bot-two-col').isVisible(), '2-column layout must render');
+    assert.ok(await page.locator('.telo-bot-notes-card').isVisible(), 'Unified 3-tab 笔记 card must render');
+
+    // Add a 背景 note & change 未选技能 to disabled -> save -> reload bot -> verify persistence
+    await page.click('.telo-notes-tab:has-text("背景")');
+    await page.locator('.telo-notes-add-bar input').fill('代码主仓位于 D:/E2E/MyRepo，使用 pnpm');
+    await page.click('.telo-notes-add-bar button:has-text("添加")');
+    await page.waitForSelector('.telo-notes-item-text:has-text("D:/E2E/MyRepo")', { timeout: 6000 });
+
+    const unselectedSelect = page.locator('select[aria-label="未选技能"]');
+    await unselectedSelect.selectOption('disabled');
+    await page.click('.telo-bot-topbar-actions button:has-text("保存")');
+    await page.waitForTimeout(450);
+
+    // Switch away and return to verify persistence
+    await page.locator('.telo-member-row:has-text("Telo Bot")').first().click();
+    await page.waitForTimeout(200);
+    await page.locator('.telo-member-row:has-text("产品研发")').first().click();
+    await page.waitForSelector('.telo-bot-config-mira', { timeout: 6000 });
+    await page.waitForTimeout(260);
+    assert.equal(await page.locator('select[aria-label="未选技能"]').inputValue(), 'disabled', 'capabilityPolicy must persist');
+
+    // Capture Light 1440 top + scrolled bottom & Light 1920 screenshots
+    await snap('06c-light-1440-bot-detail.png');
+    await page.evaluate(() => {
+      const main = document.querySelector('.telo-sub-main');
+      if (main) main.scrollTop = main.scrollHeight;
+    });
+    await page.waitForTimeout(220);
+    await snap('06d-light-1440-bot-detail-bottom.png');
+    await page.evaluate(() => {
+      const main = document.querySelector('.telo-sub-main');
+      if (main) main.scrollTop = 0;
+    });
+
+    // Click 重置默认 -> capabilityPolicy resets to enabled while 背景 note survives!
+    await page.click('.telo-bot-topbar-actions button:has-text("重置默认")');
+    await page.waitForTimeout(450);
+    assert.equal(await page.locator('select[aria-label="未选技能"]').inputValue(), 'enabled', 'Reset must restore 未选技能 default');
+    await page.click('.telo-notes-tab:has-text("背景")');
+    await page.waitForSelector('.telo-notes-item-text:has-text("D:/E2E/MyRepo")', { timeout: 6000 });
+
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await page.evaluate(() => {
+      const main = document.querySelector('.telo-sub-main');
+      if (main) main.scrollTop = 0;
+    });
+    await page.waitForTimeout(240);
+    await snap('06e-light-1920-bot-detail.png');
+    await page.setViewportSize({ width: 1440, height: 900 });
+    pass('v0.16.0 Member Config 2-col layout, capabilityPolicy persistence, reset preservation & market roles');
+
     // 7. True Dark Mode toggle + verification + screenshots across views
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.click('button[aria-label="切换至夜间暖炭模式"]');
+    await page.evaluate(() => {
+      const main = document.querySelector('.telo-sub-main');
+      if (main) main.scrollTop = 0;
+    });
     await page.waitForTimeout(300);
     const themeAttr = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
     assert.equal(themeAttr, 'dark', 'Theme toggle must set data-theme="dark"');
 
-    // Dark Members
+    // Dark Members (Bot Detail top + bottom + card bg check, then Market)
+    await snap('07b-dark-1440-bot-detail.png');
+    const darkBotCardBg = await page
+      .locator('.telo-config-card')
+      .first()
+      .evaluate((el) => getComputedStyle(el).backgroundColor);
+    assert.notEqual(darkBotCardBg, 'rgb(255, 255, 255)', 'Bot config cards must not render raw white in dark mode');
+    await page.evaluate(() => {
+      const main = document.querySelector('.telo-sub-main');
+      if (main) main.scrollTop = main.scrollHeight;
+    });
+    await page.waitForTimeout(220);
+    await snap('07c-dark-1440-bot-detail-bottom.png');
+    await page.evaluate(() => {
+      const main = document.querySelector('.telo-sub-main');
+      if (main) main.scrollTop = 0;
+    });
+
+    // Responsive 1024 & 390 zero-overflow + hero card inner-bounds check on redesigned Bot Detail page
+    for (const vp of [
+      { width: 1024, height: 768, tag: '1024' },
+      { width: 390, height: 844, tag: '390' }
+    ]) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await page.evaluate(() => {
+        const main = document.querySelector('.telo-sub-main');
+        if (main) main.scrollTop = 0;
+      });
+      await page.waitForTimeout(240);
+      const ov = await page.evaluate(() => {
+        const card = document.querySelector('.telo-bot-hero-card')?.getBoundingClientRect();
+        const duty = document.querySelector('.telo-bot-duty-textarea')?.getBoundingClientRect();
+        return {
+          sw: document.documentElement.scrollWidth,
+          cw: document.documentElement.clientWidth,
+          cardRight: card ? card.right : 0,
+          dutyRight: duty ? duty.right : 0
+        };
+      });
+      assert.ok(
+        ov.sw <= ov.cw + 4,
+        `Bot detail horizontal overflow at ${vp.width}x${vp.height}: sw=${ov.sw} > cw=${ov.cw}`
+      );
+      assert.ok(
+        ov.dutyRight <= ov.cardRight + 2,
+        `Bot detail duty box clipped past hero card at ${vp.width}x${vp.height}: dutyRight=${ov.dutyRight} > cardRight=${ov.cardRight}`
+      );
+      await snap(`07d-dark-${vp.tag}-bot-detail.png`);
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.click('.telo-sub-nav-item:has-text("助手市场")');
+    await page.waitForSelector('.telo-market-wrap', { timeout: 6000 });
+    await page.waitForTimeout(220);
     await snap('07-dark-1440-members.png');
 
     // Dark KB Card Grid + check card surface is NOT raw white
@@ -323,6 +512,27 @@ async function main() {
     await page.click('button[aria-label="退出登录"]');
     await page.waitForSelector('input[type="password"]', { timeout: 10000 });
     pass('Logout cleanly returns to Auth screen');
+
+    // 10. prefers-reduced-motion: reduce locks animation frames while still reflecting state changes
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.waitForTimeout(160);
+    const reducedApe = page.locator('.auth-brand .telo-bot-avatar.is-interactive');
+    const snap1 = await reducedApe.evaluate((host) => ({
+      d: host.querySelector('[data-ape-eye-side="left"]')?.getAttribute('d') || '',
+      body: host.querySelector('[data-ape-body]')?.getAttribute('transform') || ''
+    }));
+    await page.waitForTimeout(360);
+    const snap2 = await reducedApe.evaluate((host) => ({
+      d: host.querySelector('[data-ape-eye-side="left"]')?.getAttribute('d') || '',
+      body: host.querySelector('[data-ape-body]')?.getAttribute('transform') || ''
+    }));
+    assert.deepEqual(snap2, snap1, 'Under prefers-reduced-motion: reduce, ape pose must stay frozen across frames');
+    await page.focus('#auth-password');
+    await page.waitForTimeout(160);
+    const reducedSleepD = await reducedApe.locator('[data-ape-eye-side="left"]').getAttribute('d');
+    assert.notEqual(reducedSleepD, snap1.d, 'Reduced motion must still update representative eye pose on state change');
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    pass('prefers-reduced-motion static pose lock & state update');
 
     // Verify 0 console/page errors
     assert.equal(pageErrors.length, 0, `Page runtime errors: ${pageErrors.join(' | ')}`);

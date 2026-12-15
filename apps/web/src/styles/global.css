@@ -5459,9 +5459,14 @@ a:hover { text-decoration: underline; }
   gap: 6px;
 }
 .telo-bot-name-input {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   font-size: 17px;
   font-weight: 700;
   border: 1px solid transparent;
+  background: transparent;
   border-radius: 8px;
   padding: 3px 6px;
   margin-left: -6px;
@@ -7984,7 +7989,7 @@ html[data-theme="dark"] {
   --ds-text-primary: #f6f2eb;
   --ds-text-secondary: rgba(246, 242, 235, 0.78);
   --ds-text-muted: #b0a69b;
-  --ds-text-faint: #7e7469;
+  --ds-text-faint: #988e82;
 
   --ds-border-default: rgba(246, 242, 235, 0.1);
   --ds-border-subtle: rgba(246, 242, 235, 0.06);
@@ -8115,17 +8120,29 @@ html[data-theme="dark"] .telo-bot-name-input:focus {
   background: var(--ds-bg-tertiary) !important;
 }
 
-/* M4-A2 Ape Avatar Subtle Micro-Animations */
+/* M4-A2 Dynamic Ape Avatar Interaction & Pointer Hygiene */
 .telo-bot-avatar {
+  line-height: 0;
   transition: transform var(--dur-fast) var(--ease-out);
 }
-.telo-bot-avatar.is-thinking {
-  animation: teloApeThink 1.75s ease-in-out infinite;
+.telo-bot-avatar:not(.is-interactive) svg {
+  pointer-events: none;
 }
-@keyframes teloApeThink {
-  0%, 100% { transform: translateY(0) rotate(0deg); }
-  45% { transform: translateY(-2.5px) rotate(-2.2deg); }
-  75% { transform: translateY(-1px) rotate(1.8deg); }
+.telo-bot-avatar.is-interactive {
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+  border-radius: 24%;
+  outline-offset: 3px;
+}
+.telo-bot-avatar.is-interactive:focus-visible {
+  outline: 2px solid var(--telo-banana);
+}
+.telo-bot-avatar.is-interactive [data-ape-ear],
+.telo-bot-avatar.is-interactive [data-ape-acc-top],
+.telo-bot-avatar.is-interactive [data-ape-face] {
+  cursor: pointer;
 }
 
 /* Interactive Ape Avatar Dress-Up & Quick-Create Live Preview */
@@ -8214,8 +8231,8 @@ html[data-theme="dark"] .telo-bot-name-input:focus {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .telo-bot-avatar.is-thinking {
-    animation: none !important;
+  .telo-bot-avatar {
+    transition: none !important;
   }
 }
 
@@ -13488,7 +13505,8 @@ html[data-theme="dark"] .telo-lib-nav-item.active {
     max-width: none !important;
     flex: 0 0 auto !important;
     height: auto !important;
-    max-height: 112px;
+    max-height: none;
+    overflow: visible;
     border-right: none !important;
     border-bottom: 1px solid var(--ds-border-default);
   }
@@ -13497,7 +13515,30 @@ html[data-theme="dark"] .telo-lib-nav-item.active {
   }
   .telo-split-view > .telo-sub-rail .telo-space-pill,
   .telo-split-view > .telo-sub-rail .telo-sub-search,
-  .telo-split-view > .telo-sub-rail .sidebar-resizer {
+  .telo-split-view > .telo-sub-rail .sidebar-resizer,
+  .telo-split-view > .telo-sub-rail .telo-sub-section-title {
+    display: none;
+  }
+  .telo-split-view > .telo-sub-rail .telo-sub-nav {
+    display: flex;
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    gap: 6px;
+    padding: 2px 10px 6px;
+  }
+  .telo-split-view > .telo-sub-rail .telo-sub-nav-item {
+    flex: 0 0 auto;
+    width: auto;
+    padding: 5px 10px;
+    gap: 6px;
+    border-radius: 999px;
+  }
+  .telo-split-view > .telo-sub-rail .telo-sub-nav-icon {
+    width: 22px;
+    height: 22px;
+  }
+  .telo-split-view > .telo-sub-rail .telo-sub-nav-text small {
     display: none;
   }
   .telo-split-view > .telo-sub-rail .telo-sub-scroll {
@@ -13506,7 +13547,26 @@ html[data-theme="dark"] .telo-lib-nav-item.active {
     overflow-x: auto;
     overflow-y: hidden;
     gap: 6px;
-    padding: 4px 10px 8px;
+    padding: 2px 10px 8px;
+  }
+  .telo-split-view > .telo-sub-rail .telo-member-row {
+    flex: 0 0 auto;
+    width: auto;
+    padding: 4px 10px 4px 6px;
+    gap: 6px;
+    border-radius: 999px;
+  }
+  .telo-split-view > .telo-sub-rail .telo-member-row-body small {
+    display: none;
+  }
+  .telo-split-view > .telo-sub-main {
+    margin: 0 !important;
+    border-radius: 0 !important;
+    border: none !important;
+    height: auto !important;
+    flex: 1 1 auto !important;
+    min-height: 0 !important;
+    padding: 14px 12px 32px !important;
   }
   .telo-split-view > .telo-sub-rail .telo-chan-item {
     flex: 0 0 auto;
@@ -13968,5 +14028,916 @@ html[data-theme="dark"] .telo-kb-card-menu button.danger:hover:not(:disabled) {
   .telo-team-grid,
   .telo-single-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+
+/* ============================================================================
+   v0.16.0: Mira-Inspired Member Config Page (2-Col Layout + Unified 3-Tab Notes)
+   ============================================================================ */
+
+.telo-bot-config-wrap.telo-bot-config-mira {
+  max-width: 1120px;
+  gap: 16px;
+  padding-bottom: 56px;
+}
+
+.telo-bot-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(26, 28, 31, 0.08);
+}
+.telo-bot-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.telo-bot-topbar-left h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--ds-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.telo-bot-role-pill {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(26, 28, 31, 0.06);
+  color: var(--ds-text-secondary);
+  flex-shrink: 0;
+}
+.telo-bot-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Top Strip: 它的会话 */
+.telo-bot-sessions-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.telo-bot-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.telo-bot-sec-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ds-text-secondary);
+}
+.telo-bot-sec-label.strong {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ds-text-primary);
+}
+.telo-bot-sec-stat {
+  font-size: 12px;
+  color: var(--ds-text-muted);
+}
+.telo-bot-sessions-empty {
+  font-size: 12.5px;
+  color: var(--ds-text-muted);
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px dashed rgba(26, 28, 31, 0.12);
+  background: rgba(26, 28, 31, 0.02);
+}
+.telo-bot-sessions-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 10px;
+}
+.telo-bot-session-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(26, 28, 31, 0.08);
+  background: #ffffff;
+  text-align: left;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+  min-width: 0;
+}
+.telo-bot-session-card.clickable {
+  cursor: pointer;
+}
+.telo-bot-session-card.clickable:hover {
+  border-color: rgba(217, 155, 16, 0.45);
+  box-shadow: 0 4px 14px rgba(26, 28, 31, 0.06);
+  transform: translateY(-1px);
+}
+.telo-bot-session-card:disabled {
+  cursor: default;
+  opacity: 0.78;
+}
+.telo-bot-session-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.telo-bot-session-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ds-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.telo-bot-session-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.telo-bot-session-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--ds-text-muted);
+}
+.telo-bot-session-status.done {
+  color: #16a34a;
+}
+.telo-bot-session-status.running {
+  color: #d97706;
+}
+.telo-bot-session-time {
+  font-size: 11.5px;
+  color: var(--ds-text-faint);
+  flex-shrink: 0;
+  align-self: flex-start;
+}
+
+/* Hero Identity + Single Lightweight Duty Card */
+.telo-bot-hero-card {
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+.telo-bot-hero-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 0.82fr) minmax(0, 1.45fr);
+}
+.telo-bot-hero-id {
+  padding: 20px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  border-right: 1px solid rgba(26, 28, 31, 0.07);
+}
+.telo-bot-hero-avatar-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+.telo-avatar-edit-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  z-index: 3;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid rgba(26, 28, 31, 0.14);
+  background: #ffffff;
+  color: var(--ds-text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.1);
+}
+.telo-avatar-edit-badge.active,
+.telo-avatar-edit-badge:hover {
+  color: #b45309;
+  border-color: rgba(217, 155, 16, 0.6);
+}
+.telo-bot-hero-id-fields {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.telo-bot-hero-subrow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.telo-bot-short-input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  max-width: 210px;
+  box-sizing: border-box;
+}
+.telo-bot-hero-duty {
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.telo-bot-duty-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ds-text-secondary);
+}
+.telo-optional-pill {
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(26, 28, 31, 0.06);
+  color: var(--ds-text-muted);
+}
+.telo-bot-duty-hint {
+  font-size: 11.8px;
+  font-weight: 400;
+  color: var(--ds-text-faint);
+}
+.telo-bot-duty-textarea {
+  border: none;
+  background: transparent;
+  padding: 4px 0;
+  resize: none;
+  min-height: 78px;
+  font-size: 13.5px;
+  line-height: 1.65;
+  box-shadow: none;
+}
+.telo-bot-duty-textarea:focus {
+  outline: none;
+  box-shadow: none;
+}
+.telo-bot-dressup-drawer {
+  padding: 14px 20px;
+  border-top: 1px solid rgba(26, 28, 31, 0.07);
+  background: rgba(26, 28, 31, 0.018);
+}
+
+/* Collapsible Advanced Parameters */
+.telo-bot-adv-wrap {
+  border-top: 1px solid rgba(26, 28, 31, 0.07);
+  padding: 10px 20px;
+  background: rgba(26, 28, 31, 0.015);
+}
+.telo-bot-adv-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: none;
+  padding: 2px 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ds-text-muted);
+  cursor: pointer;
+}
+.telo-bot-adv-toggle:hover {
+  color: var(--ds-text-primary);
+}
+.telo-bot-adv-body {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.telo-bot-adv-row3 {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: flex-end;
+}
+
+/* Two-Column Asymmetric Body */
+.telo-bot-two-col {
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(300px, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.telo-bot-col-main,
+.telo-bot-col-side {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+}
+.telo-bot-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.telo-bot-block-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.telo-bot-block-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ds-text-primary);
+}
+.telo-bot-block-sub,
+.telo-bot-block-caption {
+  font-size: 11.8px;
+  color: var(--ds-text-faint);
+}
+
+/* Clean Key-Value Cards (Model / Workspace / Status) */
+.telo-bot-kv-card {
+  padding: 4px 18px;
+  gap: 0;
+}
+.telo-bot-kv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 0;
+  border-bottom: 1px solid rgba(26, 28, 31, 0.06);
+}
+.telo-bot-kv-row:last-child {
+  border-bottom: none;
+}
+.telo-bot-kv-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ds-text-secondary);
+  flex-shrink: 0;
+  min-width: 72px;
+}
+.telo-bot-col-side .telo-bot-kv-label {
+  min-width: 56px;
+}
+.telo-bot-kv-select {
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  text-align: right;
+  text-align-last: right;
+  border-color: transparent;
+  background: transparent;
+  padding-right: 22px;
+}
+.telo-bot-kv-select:hover,
+.telo-bot-kv-select:focus {
+  border-color: rgba(26, 28, 31, 0.14);
+  background: rgba(26, 28, 31, 0.025);
+}
+.telo-bot-ws-control {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  justify-content: flex-end;
+}
+
+/* Collaboration & Capabilities Rows */
+.telo-bot-collab-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 13px 0;
+  border-bottom: 1px solid rgba(26, 28, 31, 0.06);
+}
+.telo-bot-collab-row:last-child {
+  border-bottom: none;
+}
+.telo-bot-collab-body {
+  flex: 1;
+  min-width: 0;
+}
+.telo-muted-inline {
+  font-size: 12.5px;
+  color: var(--ds-text-faint);
+  line-height: 26px;
+}
+.telo-inline-picker {
+  margin-top: 10px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(26, 28, 31, 0.08);
+  background: rgba(26, 28, 31, 0.02);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.telo-skill-picker-box {
+  margin-top: 10px;
+  border: 1px solid rgba(26, 28, 31, 0.1);
+  border-radius: 12px;
+  background: var(--ds-bg-secondary);
+  overflow: hidden;
+}
+.telo-skill-picker-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(26, 28, 31, 0.08);
+  color: var(--ds-text-muted);
+}
+.telo-skill-picker-search input {
+  flex: 1;
+  border: none;
+  background: transparent;
+  outline: none;
+  font-size: 12.5px;
+  color: var(--ds-text-primary);
+}
+.telo-skill-picker-box .telo-skill-picker {
+  margin-top: 0;
+  border: none;
+  border-radius: 0;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.telo-skill-pick-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+.telo-skill-domain-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(26, 28, 31, 0.06);
+  color: var(--ds-text-muted);
+  flex-shrink: 0;
+}
+.telo-bot-mcp-select {
+  max-width: 260px;
+}
+
+/* Right Column: Built-in Tools & Unselected Skills */
+.telo-bot-cap-card {
+  padding: 4px 18px 12px;
+  gap: 0;
+}
+.telo-bot-cap-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 0;
+  border-bottom: 1px solid rgba(26, 28, 31, 0.06);
+}
+.telo-bot-cap-info {
+  flex: 1;
+  min-width: 0;
+}
+.telo-bot-cap-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ds-text-primary);
+}
+.telo-bot-cap-desc {
+  font-size: 11.6px;
+  color: var(--ds-text-faint);
+  margin-top: 2px;
+  line-height: 1.4;
+}
+.telo-bot-cap-select {
+  flex-shrink: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 5px 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  background: transparent;
+  color: var(--ds-text-primary);
+  cursor: pointer;
+}
+.telo-bot-cap-select:hover,
+.telo-bot-cap-select:focus {
+  border-color: rgba(26, 28, 31, 0.14);
+  background: rgba(26, 28, 31, 0.03);
+  outline: none;
+}
+.telo-bot-cap-select.mode-disabled {
+  color: #b91c1c;
+}
+.telo-bot-cap-select.mode-on_demand {
+  color: #b45309;
+}
+.telo-bot-raw-tools-foot {
+  padding-top: 10px;
+}
+.telo-bot-raw-tools-body {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed rgba(26, 28, 31, 0.09);
+}
+
+/* Status & Management Card + iOS Switch */
+.telo-bot-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 0;
+  border-bottom: 1px solid rgba(26, 28, 31, 0.06);
+}
+.telo-bot-status-row:last-child {
+  border-bottom: none;
+}
+.telo-ios-switch {
+  position: relative;
+  width: 40px;
+  height: 22px;
+  border-radius: 999px;
+  border: none;
+  background: rgba(26, 28, 31, 0.18);
+  padding: 2px;
+  cursor: pointer;
+  transition: background 0.18s ease;
+  flex-shrink: 0;
+}
+.telo-ios-switch.on {
+  background: #16a34a;
+}
+.telo-ios-switch:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.telo-ios-switch-thumb {
+  display: block;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+  transition: transform 0.18s ease;
+}
+.telo-ios-switch.on .telo-ios-switch-thumb {
+  transform: translateX(18px);
+}
+
+/* Unified 3-Tab Notes Card (做过的 | 学到的 | 背景) */
+.telo-bot-notes-card {
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+.telo-notes-tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 18px 0;
+  border-bottom: 1px solid rgba(26, 28, 31, 0.07);
+}
+.telo-notes-tabs {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+.telo-notes-tab {
+  position: relative;
+  background: transparent;
+  border: none;
+  padding: 6px 2px 10px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ds-text-muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.telo-notes-tab span {
+  font-size: 11.5px;
+  color: var(--ds-text-faint);
+}
+.telo-notes-tab.active {
+  font-weight: 700;
+  color: var(--ds-text-primary);
+}
+.telo-notes-tab.active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--ds-text-primary);
+}
+.telo-notes-edit-btn {
+  margin-bottom: 6px;
+}
+.telo-notes-list {
+  display: flex;
+  flex-direction: column;
+}
+.telo-notes-empty {
+  padding: 20px 18px;
+  font-size: 12.5px;
+  color: var(--ds-text-faint);
+  line-height: 1.6;
+}
+.telo-notes-done-row,
+.telo-notes-item-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 12px 18px;
+  border-bottom: 1px solid rgba(26, 28, 31, 0.055);
+}
+.telo-notes-done-row:last-of-type,
+.telo-notes-item-row:last-of-type {
+  border-bottom: none;
+}
+.telo-notes-date {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ds-text-faint);
+  width: 40px;
+  flex-shrink: 0;
+  padding-top: 2px;
+}
+.telo-notes-done-main,
+.telo-notes-item-body {
+  flex: 1;
+  min-width: 0;
+}
+.telo-notes-done-title {
+  font-size: 13.2px;
+  font-weight: 600;
+  color: var(--ds-text-primary);
+  line-height: 1.45;
+  word-break: break-word;
+}
+.telo-notes-done-summary {
+  margin-top: 3px;
+  font-size: 12.2px;
+  color: var(--ds-text-muted);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.telo-notes-done-right,
+.telo-notes-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.telo-notes-jump-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: transparent;
+  border: none;
+  padding: 2px 4px;
+  font-size: 12px;
+  color: var(--ds-text-muted);
+  cursor: pointer;
+  border-radius: 6px;
+}
+.telo-notes-jump-link:hover {
+  color: var(--ds-text-primary);
+  background: rgba(26, 28, 31, 0.05);
+}
+.telo-notes-jump-muted {
+  font-size: 12px;
+  color: var(--ds-text-faint);
+  padding: 2px 4px;
+}
+.telo-notes-more-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 10px 18px;
+  border: none;
+  border-top: 1px solid rgba(26, 28, 31, 0.06);
+  background: rgba(26, 28, 31, 0.015);
+  color: var(--ds-text-muted);
+  font-size: 12.2px;
+  cursor: pointer;
+}
+.telo-notes-more-btn:hover {
+  color: var(--ds-text-primary);
+  background: rgba(26, 28, 31, 0.035);
+}
+.telo-notes-item-text {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ds-text-primary);
+  line-height: 1.5;
+  word-break: break-word;
+}
+.telo-note-kind-pill {
+  flex-shrink: 0;
+  font-size: 10.8px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  margin-top: 2px;
+}
+.telo-note-kind-pill.rule {
+  background: rgba(37, 99, 235, 0.12);
+  color: #2563eb;
+}
+.telo-note-kind-pill.lesson {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+}
+.telo-notes-inline-edit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.telo-notes-add-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 12px 18px;
+  border-top: 1px solid rgba(26, 28, 31, 0.06);
+  background: rgba(26, 28, 31, 0.015);
+}
+
+/* Dark Theme Refinements for Mira Member Config Page */
+html[data-theme="dark"] .telo-bot-topbar,
+html[data-theme="dark"] .telo-bot-hero-id,
+html[data-theme="dark"] .telo-bot-dressup-drawer,
+html[data-theme="dark"] .telo-bot-adv-wrap,
+html[data-theme="dark"] .telo-bot-kv-row,
+html[data-theme="dark"] .telo-bot-collab-row,
+html[data-theme="dark"] .telo-bot-cap-row,
+html[data-theme="dark"] .telo-bot-status-row,
+html[data-theme="dark"] .telo-notes-tabs-bar,
+html[data-theme="dark"] .telo-notes-done-row,
+html[data-theme="dark"] .telo-notes-item-row,
+html[data-theme="dark"] .telo-notes-more-btn,
+html[data-theme="dark"] .telo-notes-add-bar {
+  border-color: var(--ds-border-subtle);
+}
+html[data-theme="dark"] .telo-bot-session-card {
+  background: var(--ds-raised);
+  border-color: var(--ds-border-subtle);
+}
+html[data-theme="dark"] .telo-bot-session-card.clickable:hover {
+  border-color: rgba(242, 194, 56, 0.5);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+html[data-theme="dark"] .telo-bot-sessions-empty {
+  border-color: var(--ds-border-subtle);
+  background: rgba(255, 255, 255, 0.02);
+}
+html[data-theme="dark"] .telo-bot-role-pill,
+html[data-theme="dark"] .telo-optional-pill,
+html[data-theme="dark"] .telo-skill-domain-tag {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ds-text-muted);
+}
+html[data-theme="dark"] .telo-avatar-edit-badge {
+  background: var(--ds-bg-inset);
+  border-color: var(--ds-border-strong);
+  color: var(--ds-text-primary);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+html[data-theme="dark"] .telo-bot-dressup-drawer,
+html[data-theme="dark"] .telo-bot-adv-wrap,
+html[data-theme="dark"] .telo-inline-picker,
+html[data-theme="dark"] .telo-notes-more-btn,
+html[data-theme="dark"] .telo-notes-add-bar {
+  background: rgba(255, 255, 255, 0.025);
+}
+html[data-theme="dark"] .telo-bot-cap-select.mode-disabled {
+  color: #f87171;
+}
+html[data-theme="dark"] .telo-bot-cap-select.mode-on_demand {
+  color: #fbbf24;
+}
+html[data-theme="dark"] .telo-bot-session-status.done {
+  color: #4ade80;
+}
+html[data-theme="dark"] .telo-note-kind-pill.rule {
+  background: rgba(96, 165, 250, 0.16);
+  color: #93c5fd;
+}
+html[data-theme="dark"] .telo-note-kind-pill.lesson {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fcd34d;
+}
+html[data-theme="dark"] .telo-ios-switch {
+  background: rgba(255, 255, 255, 0.22);
+}
+html[data-theme="dark"] .telo-ios-switch.on {
+  background: #22c55e;
+}
+html[data-theme="dark"] .telo-notes-jump-link:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+html[data-theme="dark"] .telo-cfg-select.telo-bot-kv-select {
+  background: transparent !important;
+  border-color: transparent !important;
+}
+html[data-theme="dark"] .telo-cfg-select.telo-bot-kv-select:hover,
+html[data-theme="dark"] .telo-cfg-select.telo-bot-kv-select:focus {
+  background: rgba(255, 255, 255, 0.05) !important;
+  border-color: var(--ds-border-strong) !important;
+}
+html[data-theme="dark"] .field-textarea.telo-bot-duty-textarea {
+  background: transparent !important;
+  border-color: transparent !important;
+}
+html[data-theme="dark"] .telo-bot-name-input:hover,
+html[data-theme="dark"] .telo-bot-name-input:focus {
+  border-color: var(--ds-border-strong);
+  background: rgba(255, 255, 255, 0.05);
+}
+html[data-theme="dark"] .telo-bot-cap-desc,
+html[data-theme="dark"] .telo-bot-block-sub,
+html[data-theme="dark"] .telo-bot-block-caption,
+html[data-theme="dark"] .telo-bot-duty-hint,
+html[data-theme="dark"] .telo-muted-inline {
+  color: var(--ds-text-muted);
+}
+
+/* Responsive Breakpoints (1024px & 390px zero-overflow guarantee) */
+@media (max-width: 1120px) {
+  .telo-bot-two-col {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 720px) {
+  .telo-bot-topbar {
+    gap: 10px;
+    padding-bottom: 10px;
+  }
+  .telo-bot-topbar-actions {
+    gap: 6px;
+    width: 100%;
+  }
+  .telo-bot-topbar-actions .btn.sm {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+  .telo-bot-hero-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .telo-bot-hero-id {
+    border-right: none;
+    border-bottom: 1px solid rgba(26, 28, 31, 0.07);
+    padding: 16px;
+  }
+  html[data-theme="dark"] .telo-bot-hero-id {
+    border-bottom-color: var(--ds-border-subtle);
+  }
+  .telo-bot-short-input {
+    max-width: 100%;
+  }
+  .telo-bot-hero-duty {
+    padding: 14px 16px;
+  }
+  .telo-bot-collab-row {
+    flex-direction: column;
+    gap: 8px;
+  }
+  .telo-bot-sessions-strip {
+    grid-template-columns: 1fr;
+  }
+  .telo-notes-done-row,
+  .telo-notes-item-row {
+    gap: 10px;
+    padding: 10px 14px;
   }
 }

@@ -2,6 +2,7 @@ import type {
   BotDTO,
   BotNoteDTO,
   BotNoteKind,
+  CapabilityAccessMode,
   ChannelAttachmentDTO,
   CreateBotRequest,
   SkillDTO,
@@ -161,6 +162,119 @@ export function deleteBotNoteForUser(
   return Number(res.changes || 0) > 0;
 }
 
+export function updateBotNoteForUser(
+  appDb: AppDatabase,
+  tenantId: string,
+  userId: string,
+  botId: string,
+  noteId: string,
+  patch: { kind?: string; content?: string }
+): BotNoteDTO | null {
+  const existing = appDb.db
+    .prepare(
+      `SELECT id, tenant_id, user_id, bot_id, kind, content, source_quote, created_at, updated_at
+       FROM bot_notes
+       WHERE id = ? AND tenant_id = ? AND user_id = ? AND bot_id = ?
+       LIMIT 1`
+    )
+    .get(noteId, tenantId, userId, botId) as BotNoteRow | undefined;
+  if (!existing) return null;
+
+  const nextKind = patch.kind !== undefined ? normalizeNoteKind(patch.kind) : normalizeNoteKind(existing.kind);
+  const nextContent =
+    patch.content !== undefined ? normalizeNoteText(patch.content, 220) : existing.content;
+  if (!nextContent || nextContent.length < 3) {
+    throw new Error('备忘内容太短，请写清具体的规矩、教训或背景事实');
+  }
+  const now = new Date().toISOString();
+  appDb.db
+    .prepare('UPDATE bot_notes SET kind = ?, content = ?, updated_at = ? WHERE id = ?')
+    .run(nextKind, nextContent, now, existing.id);
+  return {
+    id: existing.id,
+    botId: existing.bot_id,
+    kind: nextKind,
+    content: nextContent,
+    sourceQuote: existing.source_quote || '',
+    createdAt: existing.created_at,
+    updatedAt: now
+  };
+}
+
+/**
+ * Idempotently fold legacy per-bot wiki_pages (v0.10-v0.15) into unified bot_notes
+ * so removing the duplicate "岗位经验笔记" UI section never drops historical user knowledge.
+ */
+export function migrateLegacyBotWikiPagesToNotes(
+  appDb: AppDatabase,
+  tenantId: string,
+  userId: string,
+  botId: string
+): number {
+  const rows = appDb.db
+    .prepare(
+      `SELECT id, title, summary, content
+       FROM wiki_pages
+       WHERE tenant_id = ? AND user_id = ? AND bot_id = ?
+       ORDER BY updated_at DESC
+       LIMIT 20`
+    )
+    .all(tenantId, userId, botId) as unknown as Array<{
+    id: string;
+    title: string;
+    summary: string;
+    content: string;
+  }>;
+  if (!rows.length) return 0;
+
+  let migrated = 0;
+  for (const row of rows) {
+    const title = String(row.title || '').trim();
+    const rawBody = String(row.summary || row.content || '').replace(/\s+/g, ' ').trim();
+    const merged = title && rawBody && !rawBody.includes(title) ? `${title}：${rawBody}` : rawBody || title;
+    if (merged.length < 3) continue;
+    const kind: BotNoteKind = /背景|口径|资料|标准|目录|模板/.test(title) ? 'background' : 'lesson';
+    try {
+      const res = upsertBotNoteForUser(appDb, tenantId, userId, botId, {
+        kind,
+        content: merged.slice(0, 210),
+        sourceQuote: `由旧版岗位笔记迁入（${title.slice(0, 40)}）`
+      });
+      if (res.created) migrated += 1;
+    } catch {
+      // Ignore malformed legacy rows
+    }
+  }
+  return migrated;
+}
+
+/**
+ * Extract a clean 1-line Chinese completion summary (<= 140 chars) from the assistant's final reply
+ * for the Member Config "做过的" work log without burning an extra LLM call.
+ */
+export function extractRunResultSummary(finalText: string): string {
+  const raw = String(finalText || '').replace(/\r\n/g, '\n');
+  if (!raw.trim()) return '';
+  const withoutRefs = raw.split(/\n(?:---\s*\n)?(?:#{1,4}\s*)?(?:参考来源|引用出处|参考文献)[：:\s]/i)[0] || raw;
+  const cleaned = withoutRefs
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^\s*#{1,6}\s*/gm, '')
+    .replace(/^\s*[-*•>\d.)、]+\s*/gm, '')
+    .replace(/[*_`~]/g, '')
+    .replace(/\|/g, ' ')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length >= 4 && !/^(?:结论|摘要|核查结论|总览|汇总|说明|回复)$/.test(l))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  return cleaned.length > 140 ? `${cleaned.slice(0, 139)}…` : cleaned;
+}
+
 export function formatBotNotesPromptBlock(notes: BotNoteDTO[], botName: string): string {
   if (!notes || notes.length === 0) return '';
   const rules = notes.filter((n) => n.kind === 'rule').slice(0, 12);
@@ -314,7 +428,46 @@ const SKILL_TRIGGER_RULES: SkillTriggerRule[] = [
   { slug: 'finance-bookkeeping-reconcile', patterns: [/记账|建账|对账|银行流水|发票[^\n。]{0,10}核对|收支台账|经费预算|报销[^\n。]{0,8}核对|应收应付/i], boost: 7 },
   { slug: 'finance-tax-budget-reminder', patterns: [/报税|纳税申报|增值税|个税|汇算清缴|工商年报|经费[^\n。]{0,10}(?:进度|关账|封账)|提醒[^\n。]{0,8}报税/i], boost: 7 },
   { slug: 'course-syllabus-handout', patterns: [/课程大纲|教学大纲|授课讲义|课程讲义|逐讲讲义|课程设计|写[^\n。]{0,8}讲义/i], boost: 7 },
-  { slug: 'quiz-grading-review', patterns: [/建题库|出题|组卷|双向细目表|批改[^\n。]{0,10}(?:作业|试卷)|错题讲评|成绩统计/i], boost: 7 }
+  { slug: 'quiz-grading-review', patterns: [/建题库|出题|组卷|双向细目表|批改[^\n。]{0,10}(?:作业|试卷)|错题讲评|成绩统计/i], boost: 7 },
+  { slug: 'sci-literature', patterns: [/查文献|找[^\n。]{0,8}论文|核对[^\n。]{0,8}参考文献|文献真实|转成\s*GB\/T\s*7714|\.bib|DOI\s*核/i], boost: 7 },
+  { slug: 'sci-review', patterns: [/文献综述|国内外研究现状|开题[^\n。]{0,6}综述|PRISMA|文献摘录矩阵/i], boost: 7 },
+  { slug: 'sci-writing', patterns: [/IMRaD|润色[^\n。]{0,8}(?:论文|英文|摘要)|中式英语|摘要翻成英文|引言[^\n。]{0,6}润色|学术写作/i], boost: 7 },
+  { slug: 'sci-rebuttal', patterns: [/审稿意见|response\s*letter|rebuttal|大修[^\n。]{0,8}回复|修改说明|逐条回[^\n。]{0,6}审稿/i], boost: 8 },
+  { slug: 'sci-journal', patterns: [/投哪个期刊|选刊|投稿期刊|北大核心|CSSCI|CSCD|中科院分区|审稿周期|预警期刊|版面费|APC/i], boost: 7 },
+  { slug: 'legal-triage-nda', patterns: [/快审[^\n。]{0,8}(?:保密|NDA)|保密协议[^\n。]{0,8}能签|NDA[^\n。]{0,8}(?:审|看|签)/i], boost: 8 },
+  { slug: 'legal-draft', patterns: [/起草[^\n。]{0,8}(?:合同|协议|函|通知)|催款函|解除[^\n。]{0,6}通知|律师函[^\n。]{0,6}回复|授权委托书|隐私政策/i], boost: 7 },
+  { slug: 'legal-compliance-check', patterns: [/合规初查|合不合规|这样做合规吗|数据出境|个保法|个人信息[^\n。]{0,8}合规|广告法|上线前[^\n。]{0,6}法律/i], boost: 7 },
+  { slug: 'legal-risk-assessment', patterns: [/法律风险评估|风险备忘录|扬言起诉|数据泄露[^\n。]{0,8}怎么办|突发快报|要不要找律师/i], boost: 7 },
+  { slug: 'legal-research', patterns: [/法律检索|法院[^\n。]{0,6}怎么判|类似[^\n。]{0,6}案例|指导性案例|司法解释|这条规定[^\n。]{0,6}有效/i], boost: 7 },
+  { slug: 'fin-budget', patterns: [/编(?:制)?[^\n。]{0,6}预算|预算编制|预算执行|预算偏差|执行偏差|超预算|调整预算|年度预算|季度预算/i], boost: 8 },
+  { slug: 'fin-forecast', patterns: [/现金流预测|钱还能撑多久|13\s*周现金|发薪缺口|三年财务模型|财务预测|融资要多少|打平月份/i], boost: 7 },
+  { slug: 'fin-check-anomalies', patterns: [/看异常|重复付款|支出异常|差异瀑布|可疑流水|票款不符|忘了停的订阅|查[^\n。]{0,6}账[^\n。]{0,6}不对劲/i], boost: 7 },
+  { slug: 'fin-statements', patterns: [/月度收支表|收支表|利润表|资产负债表|现金流量表|三表勾稽|做财务报表/i], boost: 7 },
+  { slug: 'fin-month-close', patterns: [/月底结账|月结清单|结账进度|结账到哪了|关账清单|月末结账/i], boost: 7 },
+  { slug: 'pm-prioritize', patterns: [/排[^\n。]{0,6}优先级|路线图|roadmap|下个迭代做什么|RICE|MoSCoW|需求延期/i], boost: 7 },
+  { slug: 'pm-synthesize-feedback', patterns: [/整理[^\n。]{0,6}反馈|用户反馈|访谈纪要|用户最在意什么|工单聚类|反馈洞察/i], boost: 7 },
+  { slug: 'review-tests', patterns: [/补[^\n。]{0,6}测试|测试方案|测试覆盖|写个测试复现|补单测|回归测试/i], boost: 7 },
+  { slug: 'oncall-postmortem', patterns: [/事故复盘|宕机复盘|故障复盘|写个事故报告|postmortem|五个为什么|为什么没报警/i], boost: 7 },
+  { slug: 'data-check', patterns: [/核数|核一下这些数|发之前[^\n。]{0,6}检查|两个数为什么对不上|数据口径核查|辛普森悖论/i], boost: 7 },
+  { slug: 'data-sql', patterns: [/写(?:个|一段)?\s*sql|\bsql\b[^\n。]{0,10}(?:报错|太慢|优化|怎么写|改成)|查询语句|MySQL|PostgreSQL|ClickHouse/i], boost: 7 },
+  { slug: 'bid-commercial', patterns: [/商务标|资格证明|资格文件|商务偏离表|承诺函|中小企业声明函|证照[^\n。]{0,6}有效期|业绩表/i], boost: 7 },
+  { slug: 'bid-grant', patterns: [/补贴[^\n。]{0,6}(?:能不|申)|政府[^\n。]{0,6}申报|高新(?:技术企业)?认定|专精特新|专项资金|产业专项|可行性报告/i], boost: 7 },
+  { slug: 'ppt-outline', patterns: [/ppt\s*大纲|幻灯片大纲|理一下讲什么|先给[^\n。]{0,6}框架|路演[^\n。]{0,6}ppt|deck\s*框架/i], boost: 7 },
+  { slug: 'ppt-data-slide', patterns: [/做成图表页|数据做成\s*ppt|加一页对比图|大数字页|趋势图放\s*ppt|excel\s*做成几页/i], boost: 7 },
+  { slug: 'research-sector', patterns: [/行业研究|赛道研究|竞争格局|行业周报|产业链拆解|可比公司对比/i], boost: 7 },
+  { slug: 'research-morning-note', patterns: [/出今天的晨报|每日晨报|跟踪简报|隔夜公告|每天早[^\n。]{0,6}简报/i], boost: 7 },
+  { slug: 'hr-hiring', patterns: [/写(?:个|份)?\s*jd|招聘需求|岗位描述|筛(?:一下)?简历|招聘进度|招人进度/i], boost: 7 },
+  { slug: 'hr-interview', patterns: [/准备面试|面试题|面试评分表|面试官分工|面试复盘|怎么面[^\n。]{0,6}岗位/i], boost: 7 },
+  { slug: 'hr-offer-onboarding', patterns: [/写(?:个|份)?\s*offer|录用通知书|试用期[^\n。]{0,6}(?:合法|约定)|入职清单|新人入职|30\/60\/90/i], boost: 7 },
+  { slug: 'hr-payroll', patterns: [/算(?:一下)?[^\n。]{0,6}工资|工资条|21\.75|个税[^\n。]{0,6}怎么算|累计预扣|社保基数|月中入职工资/i], boost: 8 },
+  { slug: 'hr-performance', patterns: [/自评模板|经理评语|绩效评语|校准会|转正评估|转正材料|绩效改进/i], boost: 7 },
+  { slug: 'hr-policy', patterns: [/员工手册|年假怎么算|考勤制度|制度问答|起草[^\n。]{0,6}制度|民主程序|出差能报哪些/i], boost: 7 },
+  { slug: 'admin-purchase', patterns: [/采购比价|供应商比价|找几家报价|比比价|续约还是换|这家供应商靠谱/i], boost: 7 },
+  { slug: 'admin-assets', patterns: [/资产台账|物资台账|领用[^\n。]{0,6}笔记本|离职[^\n。]{0,6}东西要还|盘点差异|快过保|补货单/i], boost: 7 },
+  { slug: 'admin-notice-event', patterns: [/放假通知|停水停电|行政通知|团建[^\n。]{0,6}方案|年会[^\n。]{0,6}清单|活动筹备|会议室[^\n。]{0,6}规矩/i], boost: 7 },
+  { slug: 'trans-glossary', patterns: [/术语表|翻译风格指南|统一译法|术语漂移|Crowdin/i], boost: 7 },
+  { slug: 'trans-localize', patterns: [/本地化|strings\.xml|\.xcstrings|字幕翻成|en\.json\s*翻成|界面[^\n。]{0,6}本地化|占位符/i], boost: 7 },
+  { slug: 'trans-review', patterns: [/审校译文|译稿[^\n。]{0,6}问题|机翻[^\n。]{0,6}改一遍|对照原文挑错|译文把关/i], boost: 7 }
 ];
 
 /**
@@ -338,6 +491,22 @@ export interface AutoInjectedSkillResult {
   promptBlock: string;
 }
 
+export function isSkillAllowedForBot(
+  bot: BotDTO | null | undefined,
+  skillSlugOrId: string
+): boolean {
+  if (!bot) return true;
+  const mode: CapabilityAccessMode = bot.capabilityPolicy?.unselectedSkills ?? 'enabled';
+  if (mode !== 'disabled') return true;
+  const raw = String(skillSlugOrId || '').trim().toLowerCase();
+  if (!raw) return false;
+  const stripped = raw.replace(/^sk-/, '');
+  return (bot.skillIds || []).some((s) => {
+    const low = String(s || '').trim().toLowerCase();
+    return low === raw || low === stripped || `sk-${low}` === raw;
+  });
+}
+
 export function selectAutoInjectedSkills(opts: {
   appDb: AppDatabase;
   tenantId: string;
@@ -359,12 +528,18 @@ export function selectAutoInjectedSkills(opts: {
   }
 
   const botSkillSet = new Set((bot?.skillIds || []).map((s) => s.toLowerCase()));
+  const unselectedMode: CapabilityAccessMode = bot?.capabilityPolicy?.unselectedSkills ?? 'enabled';
   const scored: Array<{ skill: SkillDTO; score: number }> = [];
 
   for (const sk of allEnabledSkills) {
     if (excludeSkillIds?.has(sk.id) || excludeSkillIds?.has(sk.slug)) continue;
     // Skip meta/generic skills that add noise when not explicitly requested
     if (sk.slug === 'skill-creator' || sk.slug === 'brainstorming') continue;
+
+    const isBotOwned = botSkillSet.has(sk.id.toLowerCase()) || botSkillSet.has(sk.slug.toLowerCase());
+    if (bot && (unselectedMode === 'disabled' || unselectedMode === 'on_demand') && !isBotOwned) {
+      continue;
+    }
 
     let score = 0;
     const rule = SKILL_TRIGGER_RULES.find((r) => r.slug === sk.slug);
@@ -378,7 +553,6 @@ export function selectAutoInjectedSkills(opts: {
     }
 
     // Domain skill match on bot's own primary skill when task is substantive
-    const isBotOwned = botSkillSet.has(sk.id.toLowerCase()) || botSkillSet.has(sk.slug.toLowerCase());
     if (isBotOwned && score > 0) {
       score += 3;
     }
@@ -439,7 +613,8 @@ export function selectAutoInjectedSkills(opts: {
 export function buildCompactSkillsSummary(
   orderedSkills: SkillDTO[],
   preferredSkillIds: string[],
-  alreadyLoadedIds: Set<string>
+  alreadyLoadedIds: Set<string>,
+  unselectedSkillsMode: CapabilityAccessMode = 'enabled'
 ): string {
   const prefSet = new Set(preferredSkillIds.map((s) => s.toLowerCase()));
   const primaryLines: string[] = [];
@@ -450,7 +625,7 @@ export function buildCompactSkillsSummary(
     const isPref = prefSet.has(s.id.toLowerCase()) || prefSet.has(s.slug.toLowerCase());
     if (isPref) {
       primaryLines.push(`- ${s.label} (${s.slug})：${s.desc.slice(0, 56)}`);
-    } else if (prefSet.size === 0) {
+    } else if (prefSet.size === 0 && unselectedSkillsMode === 'enabled') {
       otherNames.push(`${s.label}(${s.slug})`);
     }
   }
@@ -459,7 +634,7 @@ export function buildCompactSkillsSummary(
   if (primaryLines.length > 0) {
     parts.push(primaryLines.join('\n'));
   }
-  if (prefSet.size > 0) {
+  if (prefSet.size > 0 && primaryLines.length > 0) {
     parts.push('（按需用 `load_skill_guide` 读完整规程、用 `read_skill_reference` 读配套模板）');
   } else if (otherNames.length > 0) {
     parts.push(`可按需调用 load_skill_guide 读取的技能：${otherNames.slice(0, 18).join('、')}`);

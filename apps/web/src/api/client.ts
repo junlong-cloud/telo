@@ -7,6 +7,7 @@ import type {
   AgentRunDTO,
   ApiErrorResponse,
   AuthMeResponse,
+  BotActivityResponse,
   BotAvatarConfig,
   BotDTO,
   BotNoteDTO,
@@ -99,6 +100,7 @@ import type {
   TestMcpConnectorResponse,
   ToolApprovalDTO,
   ToolCatalogItemDTO,
+  UpdateBotNoteRequest,
   UpdateBotRequest,
   UpdateChannelRequest,
   UpdateKbEngineRequest,
@@ -816,6 +818,10 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload)
     }),
+  resetBotDefaults: (id: string) =>
+    requestJson<{ bot: BotDTO }>(`/api/bots/${encodeURIComponent(id)}/reset`, {
+      method: 'POST'
+    }),
   deleteBot: (id: string) =>
     requestJson<{ ok: true }>(`/api/bots/${encodeURIComponent(id)}`, {
       method: 'DELETE'
@@ -832,8 +838,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload)
     }),
+  updateBotNote: (id: string, noteId: string, payload: UpdateBotNoteRequest) =>
+    requestJson<{ note: BotNoteDTO }>(`/api/bots/${encodeURIComponent(id)}/notes/${encodeURIComponent(noteId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload)
+    }),
   deleteBotNote: (id: string, noteId: string) =>
     requestJson<{ ok: boolean }>(`/api/bots/${encodeURIComponent(id)}/notes/${encodeURIComponent(noteId)}`, {
+      method: 'DELETE'
+    }),
+  getBotActivity: (id: string) =>
+    requestJson<BotActivityResponse>(`/api/bots/${encodeURIComponent(id)}/activity`),
+  hideBotActivityItem: (id: string, runId: string) =>
+    requestJson<{ ok: boolean }>(`/api/bots/${encodeURIComponent(id)}/activity/${encodeURIComponent(runId)}`, {
       method: 'DELETE'
     }),
   installBotTeam: (slug: string) =>

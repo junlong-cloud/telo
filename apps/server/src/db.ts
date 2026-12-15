@@ -718,6 +718,12 @@ export function initDatabase(options?: { dataDir?: string; repoRoot?: string }):
   addColumnSafe("ALTER TABLE bots ADD COLUMN required_premises TEXT NOT NULL DEFAULT ''");
   addColumnSafe("ALTER TABLE bots ADD COLUMN done_means TEXT NOT NULL DEFAULT ''");
   addColumnSafe('ALTER TABLE bots ADD COLUMN prompt_version INTEGER NOT NULL DEFAULT 0');
+  addColumnSafe("ALTER TABLE bots ADD COLUMN capability_policy_json TEXT NOT NULL DEFAULT ''");
+  addColumnSafe("ALTER TABLE bots ADD COLUMN mcp_policy_json TEXT NOT NULL DEFAULT ''");
+  addColumnSafe("ALTER TABLE agent_runs ADD COLUMN result_summary TEXT NOT NULL DEFAULT ''");
+  addColumnSafe('ALTER TABLE agent_runs ADD COLUMN channel_id TEXT');
+  addColumnSafe('ALTER TABLE agent_runs ADD COLUMN task_session_id TEXT');
+  addColumnSafe('ALTER TABLE agent_runs ADD COLUMN hidden_in_notes INTEGER NOT NULL DEFAULT 0');
   addColumnSafe("ALTER TABLE scheduled_tasks ADD COLUMN schedule_config_json TEXT NOT NULL DEFAULT ''");
   if (addedChannelPinned) {
     try {
@@ -755,6 +761,8 @@ export function initDatabase(options?: { dataDir?: string; repoRoot?: string }):
       ON chat_sessions (tenant_id, user_id, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_project_files_project_updated
       ON project_files (tenant_id, project_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_runs_bot_lookup
+      ON agent_runs (tenant_id, user_id, bot_id, started_at DESC);
   `);
 
   try {

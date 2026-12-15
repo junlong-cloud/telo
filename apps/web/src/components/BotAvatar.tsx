@@ -1,14 +1,36 @@
-import React, { useId } from 'react';
+import React, { useId, useMemo, useRef } from 'react';
 import {
   BOT_AVATAR_PALETTES,
   resolveBotAvatarConfig,
   type BotAvatarAccessory,
   type BotAvatarConfig,
-  type BotAvatarExpression,
   type BotAvatarProp,
   type BotAvatarShape,
   type BotAvatarStyle
 } from '@teachcub/shared';
+import {
+  EYE_UNIT_SCALE,
+  baseExprToEyeConfig,
+  eyePathOf,
+  eyePoints
+} from '../avatar/ape-eyes';
+import type { ApeAction, ApeMotionState } from '../avatar/ape-motion';
+import type { ApeTemperament } from '../avatar/ape-performer';
+import {
+  useApeMotion,
+  type ApeAvatarHandle,
+  type ApeFollowMode,
+  type ApeMotionMode
+} from '../avatar/useApeMotion';
+
+export type {
+  ApeAction,
+  ApeAvatarHandle,
+  ApeFollowMode,
+  ApeMotionMode,
+  ApeMotionState,
+  ApeTemperament
+};
 
 interface ShapeGeometry {
   tilt: number;
@@ -32,7 +54,7 @@ const SHAPE_GEOMETRY: Record<BotAvatarShape, ShapeGeometry> = {
     earX: [30, 130],
     earY: 69,
     earR: 15,
-    body: 'M 80 26 C 108 26 125 45 137 76 C 149 106 158 132 158 158 V 182 H 2 V 158 C 2 132 11 106 23 76 C 35 45 52 26 80 26 Z'
+    body: 'M 80 26 C 108 26 125 45 137 76 C 149 106 158 132 158 158 V 196 H 2 V 158 C 2 132 11 106 23 76 C 35 45 52 26 80 26 Z'
   },
   upright: {
     tilt: 0,
@@ -43,7 +65,7 @@ const SHAPE_GEOMETRY: Record<BotAvatarShape, ShapeGeometry> = {
     earX: [29, 131],
     earY: 69,
     earR: 14.5,
-    body: 'M 80 25 C 107 25 124 44 136 76 C 148 106 157 132 157 158 V 182 H 3 V 158 C 3 132 12 106 24 76 C 36 44 53 25 80 25 Z'
+    body: 'M 80 25 C 107 25 124 44 136 76 C 148 106 157 132 157 158 V 196 H 3 V 158 C 3 132 12 106 24 76 C 36 44 53 25 80 25 Z'
   },
   chubby: {
     tilt: -5.5,
@@ -54,7 +76,7 @@ const SHAPE_GEOMETRY: Record<BotAvatarShape, ShapeGeometry> = {
     earX: [26, 134],
     earY: 71,
     earR: 15.8,
-    body: 'M 80 29 C 111 29 129 48 141 79 C 153 108 162 134 162 158 V 182 H -2 V 158 C -2 134 7 108 19 79 C 31 48 49 29 80 29 Z'
+    body: 'M 80 29 C 111 29 129 48 141 79 C 153 108 162 134 162 158 V 196 H -2 V 158 C -2 134 7 108 19 79 C 31 48 49 29 80 29 Z'
   },
   tall: {
     tilt: 4.5,
@@ -65,7 +87,7 @@ const SHAPE_GEOMETRY: Record<BotAvatarShape, ShapeGeometry> = {
     earX: [32, 128],
     earY: 67,
     earR: 13.5,
-    body: 'M 80 22 C 105 22 121 42 133 74 C 145 105 154 132 154 158 V 182 H 6 V 158 C 6 132 15 105 27 74 C 39 42 55 22 80 22 Z'
+    body: 'M 80 22 C 105 22 121 42 133 74 C 145 105 154 132 154 158 V 196 H 6 V 158 C 6 132 15 105 27 74 C 39 42 55 22 80 22 Z'
   },
   bigear: {
     tilt: -4,
@@ -76,91 +98,19 @@ const SHAPE_GEOMETRY: Record<BotAvatarShape, ShapeGeometry> = {
     earX: [26, 134],
     earY: 68,
     earR: 17.5,
-    body: 'M 80 26 C 108 26 125 45 137 76 C 149 106 158 132 158 158 V 182 H 2 V 158 C 2 132 11 106 23 76 C 35 45 52 26 80 26 Z'
+    body: 'M 80 26 C 108 26 125 45 137 76 C 149 106 158 132 158 158 V 196 H 2 V 158 C 2 132 11 106 23 76 C 35 45 52 26 80 26 Z'
   }
 };
 
 const FACE_PATH =
   'M 58 58 H 102 C 111 58 115.5 64 115.5 72 C 115.5 79.5 111.2 84.8 104.8 86.2 C 109.5 90.8 111.5 97 110.5 105 C 108.8 117.5 98.5 123 80 123 C 61.5 123 51.2 117.5 49.5 105 C 48.5 97 50.5 90.8 55.2 86.2 C 48.8 84.8 44.5 79.5 44.5 72 C 44.5 64 49 58 58 58 Z';
 
-function getEyeXs(eyeMode: ShapeGeometry['eyeMode']): [number, number] {
-  if (eyeMode === 'center') return [60, 90.8];
-  if (eyeMode === 'left') return [56.8, 87.8];
-  return [63, 94];
-}
+const clampVal = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
-function renderEyes(expr: BotAvatarExpression, eyeMode: ShapeGeometry['eyeMode'], fur: string) {
-  const [lx, rx] = getEyeXs(eyeMode);
-  const cxL = lx + 4.6;
-  const cxR = rx + 4.6;
-  const cy = 72.4;
-
-  switch (expr) {
-    case 'wink':
-      return (
-        <>
-          <rect x={lx} y={64.7} width={9.2} height={15.4} rx={4.6} fill={fur} />
-          <path
-            d={`M ${(cxR + 5.8).toFixed(1)} ${(cy - 5.2).toFixed(1)} L ${(cxR - 4.4).toFixed(1)} ${cy.toFixed(1)} L ${(cxR + 5.8).toFixed(1)} ${(cy + 5.2).toFixed(1)}`}
-            stroke={fur}
-            strokeWidth={4.8}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            fill="none"
-          />
-        </>
-      );
-    case 'happy':
-      return (
-        <>
-          <path
-            d={`M ${(cxL - 6.8).toFixed(1)} ${(cy + 2.4).toFixed(1)} Q ${cxL.toFixed(1)} ${(cy - 7.4).toFixed(1)} ${(cxL + 6.8).toFixed(1)} ${(cy + 2.4).toFixed(1)}`}
-            stroke={fur}
-            strokeWidth={4.8}
-            strokeLinecap="round"
-            fill="none"
-          />
-          <path
-            d={`M ${(cxR - 6.8).toFixed(1)} ${(cy + 2.4).toFixed(1)} Q ${cxR.toFixed(1)} ${(cy - 7.4).toFixed(1)} ${(cxR + 6.8).toFixed(1)} ${(cy + 2.4).toFixed(1)}`}
-            stroke={fur}
-            strokeWidth={4.8}
-            strokeLinecap="round"
-            fill="none"
-          />
-        </>
-      );
-    case 'focused':
-      return (
-        <>
-          <rect x={lx} y={66.2} width={9.2} height={13.8} rx={4.6} fill={fur} />
-          <rect x={rx} y={66.2} width={9.2} height={13.8} rx={4.6} fill={fur} />
-          <line x1={cxL - 6.4} y1={62.2} x2={cxL + 6.4} y2={63.4} stroke={fur} strokeWidth={3.4} strokeLinecap="round" />
-          <line x1={cxR - 6.4} y1={63.4} x2={cxR + 6.4} y2={62.2} stroke={fur} strokeWidth={3.4} strokeLinecap="round" />
-        </>
-      );
-    case 'dots':
-      return (
-        <>
-          <circle cx={cxL} cy={cy} r={6.2} fill={fur} />
-          <circle cx={cxR} cy={cy} r={6.2} fill={fur} />
-        </>
-      );
-    case 'look':
-      return (
-        <>
-          <rect x={lx + 3.2} y={63.2} width={9.2} height={15} rx={4.6} fill={fur} />
-          <rect x={rx + 3.2} y={63.2} width={9.2} height={15} rx={4.6} fill={fur} />
-        </>
-      );
-    case 'pills':
-    default:
-      return (
-        <>
-          <rect x={lx} y={64.7} width={9.2} height={15.4} rx={4.6} fill={fur} />
-          <rect x={rx} y={64.7} width={9.2} height={15.4} rx={4.6} fill={fur} />
-        </>
-      );
-  }
+function getEyeCenters(eyeMode: ShapeGeometry['eyeMode']): [number, number] {
+  if (eyeMode === 'center') return [64.6, 95.4];
+  if (eyeMode === 'left') return [61.4, 92.4];
+  return [67.6, 98.6];
 }
 
 function renderAccessoryBack(acc: BotAvatarAccessory, shape: ShapeGeometry, accent: string) {
@@ -179,10 +129,15 @@ function renderAccessoryBack(acc: BotAvatarAccessory, shape: ShapeGeometry, acce
   );
 }
 
-function renderAccessoryFront(acc: BotAvatarAccessory, shape: ShapeGeometry, fur: string, accent: string) {
-  const [lx, rx] = getEyeXs(shape.eyeMode);
-  const cxL = lx + 4.6 + shape.faceDx;
-  const cxR = rx + 4.6 + shape.faceDx;
+function renderAccessoryFaceOrTorso(
+  acc: BotAvatarAccessory,
+  shape: ShapeGeometry,
+  fur: string,
+  accent: string
+) {
+  const [rawL, rawR] = getEyeCenters(shape.eyeMode);
+  const cxL = rawL + shape.faceDx;
+  const cxR = rawR + shape.faceDx;
   const cy = 72.4;
 
   switch (acc) {
@@ -202,6 +157,28 @@ function renderAccessoryFront(acc: BotAvatarAccessory, shape: ShapeGeometry, fur
           <line x1={cxL + 11} y1={cy - 0.8} x2={cxR - 11} y2={cy - 0.8} strokeLinecap="round" />
         </g>
       );
+    case 'tie': {
+      const cx = 80 + shape.faceDx;
+      return (
+        <g transform={`translate(${cx}, 135)`}>
+          <path d="M -17 -7 L -2 0 L -17 7 C -19 4 -19 -4 -17 -7 Z" fill={accent} />
+          <path d="M 17 -7 L 2 0 L 17 7 C 19 4 19 -4 17 -7 Z" fill={accent} />
+          <circle cx={0} cy={0} r={4.8} fill="#FFFFFF" />
+        </g>
+      );
+    }
+    default:
+      return null;
+  }
+}
+
+function renderAccessoryTop(
+  acc: BotAvatarAccessory,
+  shape: ShapeGeometry,
+  fur: string,
+  accent: string
+) {
+  switch (acc) {
     case 'gradcap':
       return (
         <g transform="translate(0, 2)">
@@ -258,17 +235,6 @@ function renderAccessoryFront(acc: BotAvatarAccessory, shape: ShapeGeometry, fur
       );
     case 'hairtuft':
       return <path d="M 74 28 C 70 15 80 8 88 15 C 83 18 82 22 85 27 C 90 18 99 17 98 27 Z" fill={fur} />;
-    case 'tie': {
-      const cx = 80 + shape.faceDx;
-      return (
-        <g transform={`translate(${cx}, 135)`}>
-          <path d="M -17 -7 L -2 0 L -17 7 C -19 4 -19 -4 -17 -7 Z" fill={accent} />
-          <path d="M 17 -7 L 2 0 L 17 7 C 19 4 19 -4 17 -7 Z" fill={accent} />
-          <circle cx={0} cy={0} r={4.8} fill="#FFFFFF" />
-        </g>
-      );
-    }
-    case 'none':
     default:
       return null;
   }
@@ -399,85 +365,151 @@ function renderProp(prop: BotAvatarProp, accent: string, fur: string) {
   }
 }
 
-export const TeloLogo: React.FC<{ size?: number; className?: string }> = ({ size = 28, className }) => {
-  const uid = useId().replace(/:/g, '');
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 160 160"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className={className ? `telo-brand-mark ${className}` : 'telo-brand-mark'}
-      aria-hidden="true"
-    >
-      <defs>
-        <linearGradient id={`${uid}_bg`} x1="12" y1="8" x2="148" y2="156" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FCE068" />
-          <stop offset="100%" stopColor="#EEBC2F" />
-        </linearGradient>
-        <clipPath id={`${uid}_clip`}>
-          <rect width="160" height="160" rx="38" />
-        </clipPath>
-      </defs>
-      <g clipPath={`url(#${uid}_clip)`}>
-        <rect width="160" height="160" fill={`url(#${uid}_bg)`} />
-        <g transform="translate(77, 94) rotate(6.5) translate(-80, -88)">
-          <circle cx="30" cy="69" r="15" fill="#181513" />
-          <circle cx="130" cy="69" r="15" fill="#181513" />
-          <path d={SHAPE_GEOMETRY.classic.body} fill="#181513" />
-          <g transform="translate(2.5, 0)">
-            <path d={FACE_PATH} fill="#FFFFFF" />
-            <rect x="63" y="64.7" width="9.2" height="15.4" rx="4.6" fill="#181513" />
-            <rect x="94" y="64.7" width="9.2" height="15.4" rx="4.6" fill="#181513" />
-          </g>
-        </g>
-      </g>
-    </svg>
-  );
-};
-
-interface BotAvatarProps {
-  styleKey?: BotAvatarStyle;
-  avatarConfig?: Partial<BotAvatarConfig> | null;
-  text?: string;
-  size?: number;
-  isCoordinator?: boolean;
-  thinking?: boolean;
-  variant?: 'rounded' | 'circle';
+interface ApeSvgProps {
+  cfg: BotAvatarConfig;
+  size: number;
+  variant: 'rounded' | 'circle';
+  state: ApeMotionState;
+  motion: ApeMotionMode;
+  follow: ApeFollowMode;
+  temperament?: ApeTemperament;
+  seed?: number | string;
+  avatarRef?: React.Ref<ApeAvatarHandle>;
   showAiBadge?: boolean;
   className?: string;
+  ariaLabel?: string;
 }
 
-export const BotAvatar: React.FC<BotAvatarProps> = ({
-  styleKey = 'bot-blue',
-  avatarConfig,
-  size = 34,
-  isCoordinator = false,
-  thinking = false,
-  variant = 'rounded',
+const ApeSvg: React.FC<ApeSvgProps> = ({
+  cfg,
+  size,
+  variant,
+  state,
+  motion,
+  follow,
+  temperament,
+  seed,
+  avatarRef,
   showAiBadge = false,
-  className
+  className,
+  ariaLabel
 }) => {
   const uid = useId().replace(/:/g, '');
-  const cfg = resolveBotAvatarConfig(styleKey, avatarConfig, isCoordinator);
   const shape = SHAPE_GEOMETRY[cfg.shape] || SHAPE_GEOMETRY.classic;
-  const pal = BOT_AVATAR_PALETTES.find((p) => p.id === cfg.palette) || BOT_AVATAR_PALETTES[0];
+  const pal = BOT_AVATAR_PALETTES.find((p) => p.id === cfg.palette) || BOT_AVATAR_PALETTES[0]!;
 
-  const hasTopAcc =
+  const shrinkForTopAcc =
     cfg.acc === 'gradcap' ||
     cfg.acc === 'crown' ||
     cfg.acc === 'beret' ||
     cfg.acc === 'headphones' ||
     cfg.acc === 'hairtuft';
-  const scale = hasTopAcc ? 0.92 : 1;
-  const ty = hasTopAcc ? shape.ty + 6 : shape.ty;
-  const transformStr = `translate(${shape.tx}, ${ty}) rotate(${shape.tilt}) scale(${scale}) translate(-80, -88)`;
+  const movesHat = shrinkForTopAcc || cfg.acc === 'goggles';
+  const baseScale = shrinkForTopAcc ? 0.92 : 1;
+  const baseTy = shrinkForTopAcc ? shape.ty + 6 : shape.ty;
+  const [cxL, cxR] = getEyeCenters(shape.eyeMode);
+  const baseShiftX = (cxL + cxR) / 2 - 80;
+
+  const blushXL = clampVal(cxL - 3.6, 55.5, 68);
+  const blushXR = clampVal(cxR + 3.6, 92, 104.5);
+
+  const restEye = baseExprToEyeConfig(cfg.expr);
+  const initialEyePaths = useMemo(() => {
+    return {
+      left: eyePathOf(eyePoints(restEye.shape, -1)),
+      right: eyePathOf(eyePoints(restEye.shape, 1))
+    };
+  }, [restEye.shape]);
+
+  const initialBodyTransform = `translate(${shape.tx}, ${baseTy}) rotate(${shape.tilt}) scale(${baseScale}, ${baseScale}) translate(-80, -88)`;
+  const initialEyesTransform = `translate(${shape.faceDx + restEye.restGazeX}, ${restEye.restGazeY})`;
+  const initialBlushOn = restEye.shape === 'smile';
+
+  const hostRef = useRef<HTMLSpanElement | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const bodyRef = useRef<SVGGElement | null>(null);
+  const earLRef = useRef<SVGCircleElement | null>(null);
+  const earRRef = useRef<SVGCircleElement | null>(null);
+  const eyesWrapRef = useRef<SVGGElement | null>(null);
+  const eyeLRef = useRef<SVGPathElement | null>(null);
+  const eyeRRef = useRef<SVGPathElement | null>(null);
+  const blushRef = useRef<SVGGElement | null>(null);
+  const accTopRef = useRef<SVGGElement | null>(null);
+  const accBackRef = useRef<SVGGElement | null>(null);
+
+  const refs = useMemo(
+    () => ({
+      host: hostRef,
+      svg: svgRef,
+      body: bodyRef,
+      earL: earLRef,
+      earR: earRRef,
+      eyesWrap: eyesWrapRef,
+      eyeL: eyeLRef,
+      eyeR: eyeRRef,
+      blush: blushRef,
+      accTop: accTopRef,
+      accBack: accBackRef
+    }),
+    []
+  );
+
+  const layout = useMemo(
+    () => ({
+      shapeKey: cfg.shape,
+      tx: shape.tx,
+      baseTy,
+      tilt: shape.tilt,
+      baseScale,
+      faceDx: shape.faceDx,
+      earX: shape.earX,
+      earY: shape.earY,
+      cxL,
+      cxR,
+      baseShiftX,
+      hasTopAcc: shrinkForTopAcc,
+      movesHat
+    }),
+    [
+      cfg.shape,
+      shape.tx,
+      baseTy,
+      shape.tilt,
+      baseScale,
+      shape.faceDx,
+      shape.earX,
+      shape.earY,
+      cxL,
+      cxR,
+      baseShiftX,
+      shrinkForTopAcc,
+      movesHat
+    ]
+  );
+
+  const { isInteractive, containerProps } = useApeMotion({
+    refs,
+    layout,
+    size,
+    state,
+    baseExpr: cfg.expr,
+    motion,
+    follow,
+    temperament,
+    seed: seed ?? uid,
+    avatarRef
+  });
+
   const badgeSize = Math.max(12, Math.round(size * 0.34));
+  const combinedClass = `telo-bot-avatar${isInteractive ? ' is-interactive' : ''}${className ? ` ${className}` : ''}`;
 
   return (
     <span
-      className={`telo-bot-avatar${thinking ? ' is-thinking' : ''}${className ? ` ${className}` : ''}`}
+      ref={hostRef}
+      className={combinedClass}
+      data-ape-motion={motion}
+      data-ape-state={state}
+      aria-label={isInteractive ? ariaLabel || 'Telo 小猩猩' : undefined}
       style={{
         width: size,
         height: size,
@@ -487,8 +519,10 @@ export const BotAvatar: React.FC<BotAvatarProps> = ({
         position: 'relative',
         flexShrink: 0
       }}
+      {...containerProps}
     >
       <svg
+        ref={svgRef}
         width={size}
         height={size}
         viewBox="0 0 160 160"
@@ -507,18 +541,42 @@ export const BotAvatar: React.FC<BotAvatarProps> = ({
         </defs>
         <g clipPath={`url(#${uid}_clip)`}>
           <rect width="160" height="160" fill={`url(#${uid}_bg)`} />
-          <g transform={transformStr}>
-            {renderAccessoryBack(cfg.acc, shape, pal.accent)}
-            <circle cx={shape.earX[0]} cy={shape.earY} r={shape.earR} fill={pal.fur} />
-            <circle cx={shape.earX[1]} cy={shape.earY} r={shape.earR} fill={pal.fur} />
-            <path d={shape.body} fill={pal.fur} />
-            <g transform={`translate(${shape.faceDx}, 0)`}>
-              <path d={FACE_PATH} fill="#FFFFFF" />
-              {renderEyes(cfg.expr, shape.eyeMode, pal.fur)}
+          <g ref={bodyRef} data-ape-body="" transform={initialBodyTransform}>
+            <g ref={accBackRef} data-ape-acc-back="">
+              {renderAccessoryBack(cfg.acc, shape, pal.accent)}
             </g>
-            {renderAccessoryFront(cfg.acc, shape, pal.fur, pal.accent)}
+            <circle ref={earLRef} data-ape-ear="left" cx={shape.earX[0]} cy={shape.earY} r={shape.earR} fill={pal.fur} />
+            <circle ref={earRRef} data-ape-ear="right" cx={shape.earX[1]} cy={shape.earY} r={shape.earR} fill={pal.fur} />
+            <path data-ape-face="" d={shape.body} fill={pal.fur} />
+            <g data-ape-face="" transform={`translate(${shape.faceDx}, 0)`}>
+              <path d={FACE_PATH} fill="#FFFFFF" />
+            </g>
+            <g ref={eyesWrapRef} data-ape-eyes="" transform={initialEyesTransform}>
+              <g ref={blushRef} data-ape-blush="" display={initialBlushOn ? 'inline' : 'none'}>
+                <ellipse cx={blushXL} cy={84} rx={5.4} ry={2.7} fill="#FF9697" opacity={0.58} />
+                <ellipse cx={blushXR} cy={84} rx={5.4} ry={2.7} fill="#FF9697" opacity={0.58} />
+              </g>
+              <path
+                ref={eyeLRef}
+                data-ape-eye-side="left"
+                d={initialEyePaths.left}
+                fill={pal.fur}
+                transform={`translate(${cxL}, 72.4) scale(${EYE_UNIT_SCALE}, ${EYE_UNIT_SCALE})`}
+              />
+              <path
+                ref={eyeRRef}
+                data-ape-eye-side="right"
+                d={initialEyePaths.right}
+                fill={pal.fur}
+                transform={`translate(${cxR}, 72.4) scale(${EYE_UNIT_SCALE}, ${EYE_UNIT_SCALE})`}
+              />
+            </g>
+            {renderAccessoryFaceOrTorso(cfg.acc, shape, pal.fur, pal.accent)}
+            <g ref={accTopRef} data-ape-acc-top="">
+              {renderAccessoryTop(cfg.acc, shape, pal.fur, pal.accent)}
+            </g>
           </g>
-          {renderProp(cfg.prop, pal.accent, pal.fur)}
+          <g data-ape-prop="">{renderProp(cfg.prop, pal.accent, pal.fur)}</g>
         </g>
       </svg>
       {showAiBadge && (
@@ -555,6 +613,114 @@ export const BotAvatar: React.FC<BotAvatarProps> = ({
   );
 };
 
+const TELO_BRAND_CONFIG: BotAvatarConfig = {
+  shape: 'classic',
+  palette: 'brand',
+  expr: 'pills',
+  acc: 'none',
+  prop: 'none'
+};
+
+export interface TeloLogoProps {
+  size?: number;
+  className?: string;
+  state?: ApeMotionState;
+  motion?: ApeMotionMode;
+  follow?: ApeFollowMode;
+  temperament?: ApeTemperament;
+  seed?: number | string;
+  avatarRef?: React.Ref<ApeAvatarHandle>;
+}
+
+export const TeloLogo: React.FC<TeloLogoProps> = ({
+  size = 28,
+  className,
+  state = 'idle',
+  motion,
+  follow,
+  temperament,
+  seed,
+  avatarRef
+}) => {
+  const resolvedMotion: ApeMotionMode = motion ?? (state !== 'idle' ? 'alive' : 'static');
+  const resolvedFollow: ApeFollowMode =
+    follow ?? (resolvedMotion === 'interactive' ? 'local' : 'none');
+
+  return (
+    <ApeSvg
+      cfg={TELO_BRAND_CONFIG}
+      size={size}
+      variant="rounded"
+      state={state}
+      motion={resolvedMotion}
+      follow={resolvedFollow}
+      temperament={temperament}
+      seed={seed}
+      avatarRef={avatarRef}
+      className={className ? `telo-brand-mark ${className}` : 'telo-brand-mark'}
+      ariaLabel="Telo 官方小猩猩"
+    />
+  );
+};
+
+export interface BotAvatarProps {
+  styleKey?: BotAvatarStyle;
+  avatarConfig?: Partial<BotAvatarConfig> | null;
+  text?: string;
+  size?: number;
+  isCoordinator?: boolean;
+  thinking?: boolean;
+  state?: ApeMotionState;
+  motion?: ApeMotionMode;
+  follow?: ApeFollowMode;
+  temperament?: ApeTemperament;
+  seed?: number | string;
+  avatarRef?: React.Ref<ApeAvatarHandle>;
+  variant?: 'rounded' | 'circle';
+  showAiBadge?: boolean;
+  className?: string;
+}
+
+export const BotAvatar: React.FC<BotAvatarProps> = ({
+  styleKey = 'bot-blue',
+  avatarConfig,
+  size = 34,
+  isCoordinator = false,
+  thinking = false,
+  state,
+  motion,
+  follow,
+  temperament,
+  seed,
+  avatarRef,
+  variant = 'rounded',
+  showAiBadge = false,
+  className
+}) => {
+  const cfg = resolveBotAvatarConfig(styleKey, avatarConfig, isCoordinator);
+  const resolvedState: ApeMotionState = state ?? (thinking ? 'thinking' : 'idle');
+  const resolvedMotion: ApeMotionMode =
+    motion ?? (thinking || (state !== undefined && state !== 'idle') ? 'alive' : 'static');
+  const resolvedFollow: ApeFollowMode =
+    follow ?? (resolvedMotion === 'interactive' ? 'local' : 'none');
+
+  return (
+    <ApeSvg
+      cfg={cfg}
+      size={size}
+      variant={variant}
+      state={resolvedState}
+      motion={resolvedMotion}
+      follow={resolvedFollow}
+      temperament={temperament}
+      seed={seed}
+      avatarRef={avatarRef}
+      showAiBadge={showAiBadge}
+      className={className}
+    />
+  );
+};
+
 export interface GroupAvatarMember {
   id: string;
   avatarStyle?: BotAvatarStyle;
@@ -582,6 +748,7 @@ export const GroupAvatarCollage: React.FC<{
         text={only?.avatarText || only?.name?.slice(0, 1) || '群'}
         size={size}
         variant="circle"
+        motion="static"
         isCoordinator={only?.roleType === 'coordinator'}
       />
     );
@@ -600,6 +767,7 @@ export const GroupAvatarCollage: React.FC<{
       text={m.avatarText || m.name?.slice(0, 1) || 'T'}
       size={cell}
       variant="circle"
+      motion="static"
       isCoordinator={m.roleType === 'coordinator'}
     />
   );
