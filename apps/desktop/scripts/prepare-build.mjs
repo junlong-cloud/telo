@@ -1,5 +1,5 @@
 /**
- * Telo Desktop Build Preparation Script (v0.17.0 — Fast Single-File Server Bundle + Sandbox Libs)
+ * Telo Desktop Build Preparation Script (v0.18.0 — Fast Single-File Server Bundle + Sandbox Libs)
  *
  * 1. Renders official brand icon `apps/web/public/telo-logo.svg` into multi-size
  *    Windows `apps/desktop/build/icon.ico` + `apps/desktop/build/icon.png` (256x256).
@@ -144,7 +144,7 @@ async function stageTeloRuntime() {
     JSON.stringify(
       {
         name: 'telo-desktop-runtime',
-        version: '0.17.0',
+        version: '0.18.0',
         private: true,
         type: 'module'
       },
@@ -245,7 +245,7 @@ async function stageTeloRuntime() {
     JSON.stringify(
       {
         name: 'telo-desktop',
-        version: desktopPkg.version || '0.17.0',
+        version: desktopPkg.version || '0.18.0',
         private: true,
         type: 'module',
         main: 'main.mjs',

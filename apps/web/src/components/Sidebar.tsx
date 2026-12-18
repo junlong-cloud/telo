@@ -66,8 +66,10 @@ interface SidebarProps {
   onLogout: () => void;
 }
 
+type SessionRowScope = 'recent' | 'archived' | 'project';
+
 type ContextMenuState =
-  | { kind: 'session'; session: SessionDTO; x: number; y: number }
+  | { kind: 'session'; session: SessionDTO; scope: SessionRowScope; x: number; y: number }
   | { kind: 'project'; project: ProjectDTO; x: number; y: number }
   | null;
 
@@ -102,15 +104,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onEditProject,
   onDeleteProject
 }) => {
-  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingSessionTarget, setEditingSessionTarget] = useState<{
+    id: string;
+    scope: SessionRowScope;
+    originalTitle: string;
+  } | null>(null);
   const [editingSessionTitle, setEditingSessionTitle] = useState('');
-  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
+  const renameSessionInputRef = useRef<HTMLInputElement>(null);
+  const renameSessionCommittedRef = useRef(false);
+  const [editingGroupTarget, setEditingGroupTarget] = useState<{
+    id: string;
+    originalName: string;
+  } | null>(null);
   const [editingGroupName, setEditingGroupName] = useState('');
+  const renameGroupInputRef = useRef<HTMLInputElement>(null);
+  const renameGroupCommittedRef = useRef(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [menu, setMenu] = useState<ContextMenuState>(null);
   const [moveSubmenuOpen, setMoveSubmenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
+  const submenuCloseTimerRef = useRef<number | null>(null);
 
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     try {
@@ -154,8 +168,34 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   }, [sidebarWidth]);
 
+  const clearSubmenuCloseTimer = () => {
+    if (submenuCloseTimerRef.current !== null) {
+      window.clearTimeout(submenuCloseTimerRef.current);
+      submenuCloseTimerRef.current = null;
+    }
+  };
+
+  const openMoveSubmenu = () => {
+    clearSubmenuCloseTimer();
+    setMoveSubmenuOpen(true);
+  };
+
+  const closeMoveSubmenuNow = () => {
+    clearSubmenuCloseTimer();
+    setMoveSubmenuOpen(false);
+  };
+
+  const scheduleCloseMoveSubmenu = () => {
+    clearSubmenuCloseTimer();
+    submenuCloseTimerRef.current = window.setTimeout(() => {
+      submenuCloseTimerRef.current = null;
+      setMoveSubmenuOpen(false);
+    }, 140);
+  };
+
   useEffect(() => {
     if (!menu) {
+      clearSubmenuCloseTimer();
       setMoveSubmenuOpen(false);
       return;
     }
@@ -170,42 +210,87 @@ export const Sidebar: React.FC<SidebarProps> = ({
     window.addEventListener('mousedown', handleOutside);
     window.addEventListener('keydown', handleEsc);
     return () => {
+      clearSubmenuCloseTimer();
       window.removeEventListener('mousedown', handleOutside);
       window.removeEventListener('keydown', handleEsc);
     };
   }, [menu]);
+
+  useEffect(() => {
+    if (!editingSessionTarget) return;
+    const raf = window.requestAnimationFrame(() => {
+      const input = renameSessionInputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [editingSessionTarget?.id, editingSessionTarget?.scope]);
+
+  useEffect(() => {
+    if (!editingGroupTarget) return;
+    const raf = window.requestAnimationFrame(() => {
+      const input = renameGroupInputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [editingGroupTarget?.id]);
 
   const openMenuAt = (next: NonNullable<ContextMenuState>) => {
     const menuWidth = 186;
     const menuHeight = next.kind === 'session' ? 270 : 220;
     const x = Math.min(window.innerWidth - menuWidth - 12, Math.max(8, next.x));
     const y = Math.min(window.innerHeight - menuHeight - 12, Math.max(8, next.y));
-    setMoveSubmenuOpen(false);
+    closeMoveSubmenuNow();
     setMenu({ ...next, x, y });
   };
 
-  const startRenameSession = (s: SessionDTO) => {
-    setEditingSessionId(s.id);
+  const startRenameSession = (s: SessionDTO, scope: SessionRowScope) => {
+    renameSessionCommittedRef.current = false;
+    setEditingSessionTarget({ id: s.id, scope, originalTitle: s.title });
     setEditingSessionTitle(s.title);
   };
 
-  const commitRenameSession = async (sessionId: string) => {
+  const cancelRenameSession = () => {
+    renameSessionCommittedRef.current = true;
+    setEditingSessionTarget(null);
+  };
+
+  const commitRenameSession = async () => {
+    if (renameSessionCommittedRef.current) return;
+    const target = editingSessionTarget;
+    if (!target) return;
+    renameSessionCommittedRef.current = true;
     const trimmed = editingSessionTitle.trim();
-    setEditingSessionId(null);
-    if (!trimmed) return;
-    await onRenameSession(sessionId, trimmed);
+    setEditingSessionTarget(null);
+    if (!trimmed || trimmed === target.originalTitle.trim()) return;
+    await onRenameSession(target.id, trimmed);
   };
 
   const startRenameGroup = (g: ProjectGroupDTO) => {
-    setEditingGroupId(g.id);
+    renameGroupCommittedRef.current = false;
+    setEditingGroupTarget({ id: g.id, originalName: g.name });
     setEditingGroupName(g.name);
   };
 
-  const commitRenameGroup = async (groupId: string) => {
+  const cancelRenameGroup = () => {
+    renameGroupCommittedRef.current = true;
+    setEditingGroupTarget(null);
+  };
+
+  const commitRenameGroup = async () => {
+    if (renameGroupCommittedRef.current) return;
+    const target = editingGroupTarget;
+    if (!target) return;
+    renameGroupCommittedRef.current = true;
     const trimmed = editingGroupName.trim();
-    setEditingGroupId(null);
-    if (!trimmed) return;
-    await onRenameGroup(groupId, trimmed);
+    setEditingGroupTarget(null);
+    if (!trimmed || trimmed === target.originalName.trim()) return;
+    await onRenameGroup(target.id, trimmed);
   };
 
   const activeSessions = sessions.filter((s) => !s.archived);
@@ -215,26 +300,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const manualProjects = projects.filter((p) => !p.isBotWorkspace || p.id === activeProjectId);
   const ungroupedProjects = manualProjects.filter((p) => !p.groupId || !groupIds.has(p.groupId));
 
-  const renderSessionRow = (s: SessionDTO, opts?: { inProject?: boolean }) => {
-    const inProject = Boolean(opts?.inProject);
+  const renderSessionRow = (s: SessionDTO, scope: SessionRowScope) => {
+    const inProject = scope === 'project';
     const isActive = route === 'chat' && activeSessionId === s.id;
-    const isEditing = editingSessionId === s.id;
+    const isEditing = editingSessionTarget?.id === s.id && editingSessionTarget.scope === scope;
+    const rowKey = inProject ? `proj-${s.projectId}-${s.id}` : s.id;
 
     if (isEditing) {
       return (
-        <div key={s.id} className="thread-item-wrap active">
+        <div key={rowKey} className={`thread-item-wrap active ${inProject ? 'in-project' : ''}`}>
           <input
+            ref={renameSessionInputRef}
             className="sidebar-inline-input"
             value={editingSessionTitle}
             onChange={(e) => setEditingSessionTitle(e.target.value)}
-            autoFocus
-            onBlur={() => void commitRenameSession(s.id)}
+            onBlur={() => void commitRenameSession()}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                 e.preventDefault();
-                void commitRenameSession(s.id);
+                void commitRenameSession();
               } else if (e.key === 'Escape') {
-                setEditingSessionId(null);
+                e.preventDefault();
+                cancelRenameSession();
               }
             }}
           />
@@ -247,11 +334,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
     return (
       <div
-        key={inProject ? `proj-${s.projectId}-${s.id}` : s.id}
+        key={rowKey}
         className={`thread-item-wrap ${isActive ? 'active' : ''} ${s.pinned ? 'is-pinned' : ''} ${inProject ? 'in-project' : ''}`}
         onContextMenu={(e) => {
           e.preventDefault();
-          openMenuAt({ kind: 'session', session: s, x: e.clientX, y: e.clientY });
+          openMenuAt({ kind: 'session', session: s, scope, x: e.clientX, y: e.clientY });
         }}
       >
         <button
@@ -284,7 +371,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onClick={(e) => {
               e.stopPropagation();
               const rect = e.currentTarget.getBoundingClientRect();
-              openMenuAt({ kind: 'session', session: s, x: rect.right + 4, y: rect.top });
+              openMenuAt({ kind: 'session', session: s, scope, x: rect.right + 4, y: rect.top });
             }}
           >
             <MoreHorizontal size={14} />
@@ -372,7 +459,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
         {projectSessions.length > 0 && isExpanded && (
           <div className="project-sessions-list" aria-label={`${p.name} 下的对话`}>
-            {projectSessions.map((s) => renderSessionRow(s, { inProject: true }))}
+            {projectSessions.map((s) => renderSessionRow(s, 'project'))}
           </div>
         )}
       </div>
@@ -380,7 +467,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   const submenuLeft =
-    menu && menu.x + 190 + 210 > window.innerWidth ? Math.max(8, menu.x - 214) : (menu?.x ?? 0) + 188;
+    menu && menu.x + 186 + 206 > window.innerWidth ? Math.max(8, menu.x - 204) : (menu?.x ?? 0) + 184;
 
   return (
     <aside
@@ -430,7 +517,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {activeSessions.length === 0 ? (
             <div className="sidebar-empty-hint">暂无会话，点击上方「新建任务」开始</div>
           ) : (
-            activeSessions.map((s) => renderSessionRow(s))
+            activeSessions.map((s) => renderSessionRow(s, 'recent'))
           )}
 
           {archivedSessions.length > 0 && (
@@ -446,7 +533,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </button>
               {archivedOpen && (
                 <div className="sidebar-archived-list">
-                  {archivedSessions.map((s) => renderSessionRow(s))}
+                  {archivedSessions.map((s) => renderSessionRow(s, 'archived'))}
                 </div>
               )}
             </div>
@@ -485,24 +572,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
           {groups.map((g) => {
             const groupProjects = manualProjects.filter((p) => p.groupId === g.id);
-            const isEditingGroup = editingGroupId === g.id;
+            const isEditingGroup = editingGroupTarget?.id === g.id;
 
             return (
               <div key={g.id} className={`proj-group ${g.collapsed ? 'collapsed' : ''}`}>
                 <div className="proj-group-header">
                   {isEditingGroup ? (
                     <input
+                      ref={renameGroupInputRef}
                       className="sidebar-inline-input"
                       value={editingGroupName}
                       onChange={(e) => setEditingGroupName(e.target.value)}
-                      autoFocus
-                      onBlur={() => void commitRenameGroup(g.id)}
+                      onBlur={() => void commitRenameGroup()}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                           e.preventDefault();
-                          void commitRenameGroup(g.id);
+                          void commitRenameGroup();
                         } else if (e.key === 'Escape') {
-                          setEditingGroupId(null);
+                          e.preventDefault();
+                          cancelRenameGroup();
                         }
                       }}
                     />
@@ -599,6 +687,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 type="button"
                 role="menuitem"
                 className="sb-ctx-item"
+                onMouseEnter={closeMoveSubmenuNow}
                 onClick={() => {
                   onTogglePinSession(menu.session);
                   setMenu(null);
@@ -611,8 +700,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 type="button"
                 role="menuitem"
                 className="sb-ctx-item"
+                onMouseEnter={closeMoveSubmenuNow}
                 onClick={() => {
-                  startRenameSession(menu.session);
+                  startRenameSession(menu.session, menu.scope);
                   setMenu(null);
                 }}
               >
@@ -621,13 +711,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </button>
               <div
                 className="sb-ctx-sub-trigger-wrap"
-                onMouseEnter={() => setMoveSubmenuOpen(true)}
+                onMouseEnter={openMoveSubmenu}
+                onMouseLeave={scheduleCloseMoveSubmenu}
               >
                 <button
                   type="button"
                   role="menuitem"
                   className={`sb-ctx-item has-sub ${moveSubmenuOpen ? 'active' : ''}`}
-                  onClick={() => setMoveSubmenuOpen((v) => !v)}
+                  onClick={() => (moveSubmenuOpen ? closeMoveSubmenuNow() : openMoveSubmenu())}
                 >
                   <FolderInput size={14} />
                   <span>移动到项目</span>
@@ -637,6 +728,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <div
                     className="sb-ctx-menu sb-ctx-submenu"
                     role="menu"
+                    onMouseEnter={openMoveSubmenu}
+                    onMouseLeave={scheduleCloseMoveSubmenu}
                     style={{
                       left: submenuLeft,
                       top: Math.min(window.innerHeight - 280, Math.max(8, menu.y + 40))
@@ -694,6 +787,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 type="button"
                 role="menuitem"
                 className="sb-ctx-item"
+                onMouseEnter={closeMoveSubmenuNow}
                 onClick={() => {
                   onOpenSessionFolder(menu.session);
                   setMenu(null);
@@ -707,6 +801,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 type="button"
                 role="menuitem"
                 className="sb-ctx-item"
+                onMouseEnter={closeMoveSubmenuNow}
                 onClick={() => {
                   onToggleArchiveSession(menu.session);
                   setMenu(null);
@@ -719,6 +814,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 type="button"
                 role="menuitem"
                 className="sb-ctx-item danger"
+                onMouseEnter={closeMoveSubmenuNow}
                 onClick={() => {
                   onDeleteSession(menu.session);
                   setMenu(null);

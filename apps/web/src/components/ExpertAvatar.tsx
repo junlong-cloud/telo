@@ -258,6 +258,7 @@ export const ExpertAvatar: React.FC<{
 
 export type SkillCategoryKey =
   | 'all'
+  | 'custom'
   | 'office'
   | 'academic'
   | 'review'
@@ -266,6 +267,7 @@ export type SkillCategoryKey =
 
 export const SKILL_CATEGORIES: Array<{ key: SkillCategoryKey; label: string }> = [
   { key: 'all', label: '全部' },
+  { key: 'custom', label: '我的技能' },
   { key: 'office', label: '办公文档' },
   { key: 'academic', label: '教研教学' },
   { key: 'review', label: '评审核验' },
@@ -274,6 +276,9 @@ export const SKILL_CATEGORIES: Array<{ key: SkillCategoryKey; label: string }> =
 ];
 
 export function getSkillCategory(skill: SkillDTO): Exclude<SkillCategoryKey, 'all'> {
+  if (skill.source === 'user' || skill.source === 'linked') {
+    return 'custom';
+  }
   const s = skill.slug;
   if (
     [
@@ -365,20 +370,22 @@ export const SkillLogo: React.FC<{ skill: SkillDTO; size?: number }> = ({ skill,
   return (
     <span
       className="wb-skill-logo"
-      style={{
-        width: size,
-        height: size,
-        borderRadius: Math.round(size * 0.25),
-        background: vis.bg,
-        color: vis.fg,
-        fontSize: Math.round(size * 0.44),
-        fontWeight: 700,
-        display: 'inline-flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        flexShrink: 0,
-        letterSpacing: '-0.02em'
-      }}
+      style={
+        {
+          width: size,
+          height: size,
+          borderRadius: Math.round(size * 0.25),
+          '--skill-bg': vis.bg,
+          '--skill-fg': vis.fg,
+          fontSize: Math.round(size * 0.44),
+          fontWeight: 700,
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          flexShrink: 0,
+          letterSpacing: '-0.02em'
+        } as React.CSSProperties
+      }
       aria-hidden="true"
     >
       {vis.glyph}

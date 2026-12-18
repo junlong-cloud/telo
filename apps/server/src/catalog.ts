@@ -1,19 +1,27 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Router } from 'express';
+import multer from 'multer';
 import type {
+  DiscoveredLocalSkillDTO,
   ExpertDetailResponse,
   ExpertDTO,
   ExpertKind,
   ExpertStepDTO,
+  LocalSkillImportResponse,
+  LocalSkillSourceDirDTO,
+  LocalSkillsScanResponse,
   SkillDetailResponse,
   SkillDTO,
-  SkillKind
+  SkillKind,
+  SkillSourceType
 } from '@teachcub/shared';
 import type { AppDatabase } from './db.js';
 import type { AuthedRequest } from './auth.js';
 import { getTenantGovernance, getUserPolicyRow } from './admin.js';
+import { readZipArchive } from './pptx-studio.js';
 
 interface ExpertMeta {
   id: string;
@@ -536,11 +544,563 @@ const DOMAIN_ROLE_SKILLS: DomainRoleSkillMeta[] = [
   }
 ];
 
+interface ParsedSkillFrontmatter {
+  name: string;
+  label: string;
+  description: string;
+  version: string;
+  domainLabel: string;
+}
+
+function parseSkillFrontmatter(md: string): ParsedSkillFrontmatter {
+  const result: ParsedSkillFrontmatter = {
+    name: '',
+    label: '',
+    description: '',
+    version: '',
+    domainLabel: ''
+  };
+  const fmMatch = md.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (fmMatch) {
+    const lines = fmMatch[1].split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i] || '';
+      const kv = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
+      if (!kv) continue;
+      const key = kv[1].toLowerCase();
+      let val = (kv[2] || '').trim();
+      if (val === '>' || val === '|' || val === '>-' || val === '|-') {
+        const blockLines: string[] = [];
+        while (i + 1 < lines.length && /^[ \t]+/.test(lines[i + 1] || '')) {
+          i += 1;
+          blockLines.push((lines[i] || '').trim());
+        }
+        val = blockLines.filter(Boolean).join(' ');
+      } else {
+        val = val.replace(/^["']|["']$/g, '').trim();
+      }
+      if (key === 'name' && !result.name) result.name = val;
+      else if ((key === 'label' || key === 'title') && !result.label) result.label = val;
+      else if (key === 'description' && !result.description) result.description = val;
+      else if (key === 'version' && !result.version) result.version = val;
+      else if ((key === 'domain' || key === 'domainlabel' || key === 'category') && !result.domainLabel) {
+        result.domainLabel = val;
+      }
+    }
+  }
+
+  const body = fmMatch ? md.slice(fmMatch[0].length) : md;
+  if (!result.label) {
+    const h1 = body.match(/^\s*#\s+(.+?)\s*$/m);
+    if (h1?.[1]) {
+      result.label = h1[1].replace(/[`*_#]/g, '').trim().slice(0, 48);
+    }
+  }
+  if (!result.description) {
+    const para = body
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l && !l.startsWith('#') && !l.startsWith('```') && !l.startsWith('---') && !l.startsWith('>'));
+    if (para) {
+      result.description = para.replace(/[`*_]/g, '').trim().slice(0, 140);
+    }
+  }
+  return result;
+}
+
 function parseFrontmatterDescription(md: string): string {
-  const m = md.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-  if (!m) return '';
-  const descMatch = m[1].match(/^description:\s*["']?(.+?)["']?\s*$/m);
-  return descMatch ? descMatch[1].trim() : '';
+  return parseSkillFrontmatter(md).description;
+}
+
+interface SkillInstallMeta {
+  installedAt: string;
+  updatedAt: string;
+  origin: 'upload-zip' | 'upload-md' | 'local-folder' | 'local-scan';
+  originLabel: string;
+  label?: string;
+  sourcePath?: string;
+  sourceMtimeMs?: number;
+}
+
+const SKILL_META_FILENAME = '.telo-skill-meta.json';
+const MAX_SKILL_FILES = 200;
+const MAX_SKILL_TOTAL_BYTES = 20 * 1024 * 1024;
+const SKIPPED_COPY_NAMES = new Set([
+  '.git',
+  'node_modules',
+  '__pycache__',
+  '.DS_Store',
+  'Thumbs.db',
+  SKILL_META_FILENAME
+]);
+
+export function isLocalSkillsScanAllowed(): boolean {
+  return process.env.TELO_RUNTIME_TARGET === 'desktop' || process.env.TELO_ALLOW_LOCAL_SKILLS_SCAN === '1';
+}
+
+function getLocalSkillScanHome(): string {
+  return (process.env.TELO_LOCAL_SKILL_SCAN_HOME || '').trim() || os.homedir();
+}
+
+function sanitizePathSegment(raw: string): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]/g, '_');
+  return cleaned || 'default';
+}
+
+export function getUserSkillsRoot(
+  appDb: AppDatabase,
+  tenantId: string,
+  userId: string,
+  ensure = false
+): string {
+  const dir =
+    process.env.TELO_RUNTIME_TARGET === 'desktop'
+      ? path.join(appDb.dataDir, 'skills')
+      : path.join(appDb.dataDir, 'user-skills', sanitizePathSegment(tenantId), sanitizePathSegment(userId));
+  if (ensure) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+
+export function normalizeSkillSlug(raw: string): string {
+  const stripped = String(raw || '')
+    .trim()
+    .replace(/\.(?:zip|md|markdown)$/i, '')
+    .replace(/[\s/\\:*?"<>|]+/g, '-')
+    .replace(/[^\w\u4e00-\u9fff-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 60);
+  if (!stripped || stripped === '.' || stripped === '..') return '';
+  return stripped.toLowerCase();
+}
+
+function decodeUploadFilename(raw: string): string {
+  const input = String(raw || '').trim();
+  if (!input) return 'skill';
+  try {
+    const decoded = Buffer.from(input, 'latin1').toString('utf8');
+    if (decoded && !decoded.includes('\uFFFD') && /[\u4e00-\u9fff]/.test(decoded)) {
+      return decoded;
+    }
+  } catch {
+    // ignore
+  }
+  return input;
+}
+
+function readSkillInstallMeta(skillDir: string): SkillInstallMeta | null {
+  const metaPath = path.join(skillDir, SKILL_META_FILENAME);
+  if (!fs.existsSync(metaPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<SkillInstallMeta>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      installedAt: typeof parsed.installedAt === 'string' ? parsed.installedAt : '',
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+      origin:
+        parsed.origin === 'upload-zip' ||
+        parsed.origin === 'upload-md' ||
+        parsed.origin === 'local-folder' ||
+        parsed.origin === 'local-scan'
+          ? parsed.origin
+          : 'upload-md',
+      originLabel: typeof parsed.originLabel === 'string' ? parsed.originLabel : '自定义技能',
+      label: typeof parsed.label === 'string' ? parsed.label : undefined,
+      sourcePath: typeof parsed.sourcePath === 'string' ? parsed.sourcePath : undefined,
+      sourceMtimeMs: typeof parsed.sourceMtimeMs === 'number' ? parsed.sourceMtimeMs : undefined
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeSkillInstallMeta(skillDir: string, meta: SkillInstallMeta): void {
+  fs.writeFileSync(path.join(skillDir, SKILL_META_FILENAME), JSON.stringify(meta, null, 2), 'utf8');
+}
+
+function getDirLatestMtimeMs(dirPath: string, depth = 0): number {
+  if (depth > 4 || !fs.existsSync(dirPath)) return 0;
+  let latest = 0;
+  try {
+    const st = fs.statSync(dirPath);
+    latest = Math.max(latest, st.mtimeMs || 0);
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (SKIPPED_COPY_NAMES.has(entry.name) || entry.name.startsWith('.')) continue;
+      const full = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        latest = Math.max(latest, getDirLatestMtimeMs(full, depth + 1));
+      } else if (entry.isFile()) {
+        latest = Math.max(latest, fs.statSync(full).mtimeMs || 0);
+      }
+    }
+  } catch {
+    // ignore unreadable sub-entries
+  }
+  return latest;
+}
+
+function hasSubdirFiles(dirPath: string, subName: string): boolean {
+  const target = path.join(dirPath, subName);
+  try {
+    return fs.existsSync(target) && fs.statSync(target).isDirectory() && fs.readdirSync(target).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function copySkillDirSafe(srcDir: string, destDir: string): void {
+  const realSrc = fs.realpathSync(srcDir);
+  if (!fs.existsSync(path.join(realSrc, 'SKILL.md'))) {
+    throw new Error('源目录中未找到 SKILL.md，无法作为技能导入');
+  }
+
+  let fileCount = 0;
+  let totalBytes = 0;
+  const filesToCopy: Array<{ rel: string; src: string }> = [];
+
+  const collect = (curDir: string, relPrefix = '', depth = 0) => {
+    if (depth > 6) return;
+    for (const entry of fs.readdirSync(curDir, { withFileTypes: true })) {
+      if (SKIPPED_COPY_NAMES.has(entry.name)) continue;
+      if (entry.name.startsWith('.') && entry.name !== '.env.example') continue;
+      const fullPath = path.join(curDir, entry.name);
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isSymbolicLink()) {
+        try {
+          const targetReal = fs.realpathSync(fullPath);
+          if (!targetReal.startsWith(realSrc + path.sep) && targetReal !== realSrc) {
+            continue;
+          }
+          const targetStat = fs.statSync(targetReal);
+          if (targetStat.isDirectory()) {
+            collect(targetReal, rel, depth + 1);
+          } else if (targetStat.isFile()) {
+            fileCount += 1;
+            totalBytes += targetStat.size;
+            if (fileCount > MAX_SKILL_FILES) throw new Error(`技能包文件数量超过上限（最多 ${MAX_SKILL_FILES} 个）`);
+            if (totalBytes > MAX_SKILL_TOTAL_BYTES) throw new Error('技能包体积超过 20 MB 上限');
+            filesToCopy.push({ rel, src: targetReal });
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message.includes('上限')) throw err;
+          continue;
+        }
+        continue;
+      }
+      if (entry.isDirectory()) {
+        collect(fullPath, rel, depth + 1);
+      } else if (entry.isFile()) {
+        const st = fs.statSync(fullPath);
+        fileCount += 1;
+        totalBytes += st.size;
+        if (fileCount > MAX_SKILL_FILES) throw new Error(`技能包文件数量超过上限（最多 ${MAX_SKILL_FILES} 个）`);
+        if (totalBytes > MAX_SKILL_TOTAL_BYTES) throw new Error('技能包体积超过 20 MB 上限');
+        filesToCopy.push({ rel, src: fullPath });
+      }
+    }
+  };
+  collect(realSrc);
+
+  const parentDir = path.dirname(destDir);
+  fs.mkdirSync(parentDir, { recursive: true });
+  const stageDir = path.join(parentDir, `.stage-${path.basename(destDir)}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  try {
+    fs.mkdirSync(stageDir, { recursive: true });
+    const stageResolved = path.resolve(stageDir);
+    for (const item of filesToCopy) {
+      const target = path.resolve(stageResolved, item.rel);
+      if (!target.startsWith(stageResolved + path.sep)) {
+        throw new Error('检测到非法文件路径，已拒绝导入');
+      }
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.copyFileSync(item.src, target);
+    }
+    if (fs.existsSync(destDir)) {
+      fs.rmSync(destDir, { recursive: true, force: true });
+    }
+    fs.renameSync(stageDir, destDir);
+  } catch (err) {
+    fs.rmSync(stageDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+interface PresetLocalSkillDir {
+  dirPath: string;
+  label: string;
+  alwaysShow: boolean;
+}
+
+function getPresetLocalSkillDirs(): PresetLocalSkillDir[] {
+  const home = getLocalSkillScanHome();
+  return [
+    { dirPath: path.join(home, '.agents', 'skills'), label: '通用 Agent 技能 (~/.agents/skills)', alwaysShow: true },
+    { dirPath: path.join(home, '.claude', 'skills'), label: 'Claude Code 技能 (~/.claude/skills)', alwaysShow: true },
+    { dirPath: path.join(home, '.codex', 'skills'), label: 'Codex 技能 (~/.codex/skills)', alwaysShow: true },
+    { dirPath: path.join(home, '.telo', 'skills'), label: 'Telo 外部技能 (~/.telo/skills)', alwaysShow: true },
+    { dirPath: path.join(home, '.cursor', 'skills'), label: 'Cursor 技能 (~/.cursor/skills)', alwaysShow: false },
+    { dirPath: path.join(home, '.openclaw', 'skills'), label: 'OpenClaw 技能 (~/.openclaw/skills)', alwaysShow: false }
+  ];
+}
+
+function normalizeComparablePath(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+interface SkillSourceDbRow {
+  dir_path: string;
+  label: string;
+  live_link: number;
+  is_custom: number;
+}
+
+function loadUserSkillSourceRows(appDb: AppDatabase, tenantId: string, userId: string): SkillSourceDbRow[] {
+  return appDb.db
+    .prepare(
+      `SELECT dir_path, label, live_link, is_custom
+       FROM user_skill_sources
+       WHERE tenant_id = ? AND user_id = ?
+       ORDER BY is_custom ASC, created_at ASC`
+    )
+    .all(tenantId, userId) as unknown as SkillSourceDbRow[];
+}
+
+interface ResolvedSkillEntry {
+  skill: SkillDTO;
+  assetDir: string;
+}
+
+function buildCustomSkillEntry(opts: {
+  slug: string;
+  skillDir: string;
+  source: SkillSourceType;
+  sourceLabel: string;
+  removable: boolean;
+  overridesBuiltin: boolean;
+  toggleMap: Map<string, boolean>;
+  meta?: SkillInstallMeta | null;
+}): ResolvedSkillEntry | null {
+  const skillMdPath = path.join(opts.skillDir, 'SKILL.md');
+  if (!fs.existsSync(skillMdPath)) return null;
+  let md = '';
+  try {
+    md = fs.readFileSync(skillMdPath, 'utf8');
+  } catch {
+    return null;
+  }
+  const fm = parseSkillFrontmatter(md);
+  const id = `sk-${opts.slug}`;
+  const hasScripts = hasSubdirFiles(opts.skillDir, 'scripts');
+  const label = (opts.meta?.label || fm.label || fm.name || opts.slug).trim() || opts.slug;
+  const desc = (fm.description || '用户导入的自定义技能规程包。').slice(0, 140);
+  const version = fm.version || 'v1.0';
+  const tag =
+    opts.source === 'linked'
+      ? '外部联动'
+      : opts.meta?.origin === 'local-scan'
+        ? '本机导入'
+        : '自定义技能';
+
+  return {
+    assetDir: opts.skillDir,
+    skill: {
+      id,
+      slug: opts.slug,
+      name: opts.slug,
+      label,
+      kind: 'skill',
+      version,
+      tag,
+      desc,
+      enabled: opts.toggleMap.has(id) ? opts.toggleMap.get(id)! : true,
+      hasScripts,
+      group: 'universal',
+      domainLabel: fm.domainLabel || '我的技能',
+      source: opts.source,
+      sourceLabel: opts.sourceLabel,
+      sourcePath: opts.skillDir,
+      removable: opts.removable,
+      overridesBuiltin: opts.overridesBuiltin || undefined,
+      installedAt: opts.meta?.installedAt || undefined
+    }
+  };
+}
+
+function resolveAllSkillsForUser(
+  appDb: AppDatabase,
+  tenantId: string,
+  userId: string
+): { entries: ResolvedSkillEntry[]; builtinSlugs: Set<string>; userSlugs: Set<string> } {
+  const toggleRows = appDb.db
+    .prepare('SELECT skill_id, enabled FROM user_skills WHERE tenant_id = ? AND user_id = ?')
+    .all(tenantId, userId) as Array<{ skill_id: string; enabled: number }>;
+  const toggleMap = new Map<string, boolean>(toggleRows.map((r) => [r.skill_id, Boolean(r.enabled)]));
+
+  const bySlug = new Map<string, ResolvedSkillEntry>();
+  const builtinSlugs = new Set<string>();
+  const userSlugs = new Set<string>();
+
+  // Layer 1: Built-in universal skills (assets/skills)
+  const skillsDir = path.join(appDb.repoRoot, 'assets', 'skills');
+  if (fs.existsSync(skillsDir)) {
+    const dirs = fs
+      .readdirSync(skillsDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name)
+      .sort((a, b) => a.localeCompare(b));
+
+    for (const slug of dirs) {
+      const id = `sk-${slug}`;
+      const assetDir = path.join(skillsDir, slug);
+      const skillMdPath = path.join(assetDir, 'SKILL.md');
+      const hasScripts = hasSubdirFiles(assetDir, 'scripts');
+      const override = SKILL_OVERRIDES[slug];
+      let desc = override?.desc || '';
+      if (!desc && fs.existsSync(skillMdPath)) {
+        desc = parseFrontmatterDescription(fs.readFileSync(skillMdPath, 'utf8')).slice(0, 120);
+      }
+      const defaultEnabled = override?.defaultEnabled ?? true;
+      const key = slug.toLowerCase();
+      builtinSlugs.add(key);
+      bySlug.set(key, {
+        assetDir,
+        skill: {
+          id,
+          slug,
+          name: slug,
+          label: override?.label || slug,
+          kind: 'skill',
+          version: override?.version || 'v1.0',
+          tag: '通用技能',
+          desc: desc || '高校与办公通用技能规范包。',
+          enabled: toggleMap.has(id) ? toggleMap.get(id)! : defaultEnabled,
+          hasScripts,
+          group: 'universal',
+          domainLabel: UNIVERSAL_SKILL_DOMAINS[slug] || '通用能力',
+          source: 'builtin',
+          sourceLabel: '官方内置',
+          removable: false
+        }
+      });
+    }
+  }
+
+  // Layer 1b: Built-in domain skills (assets/roles)
+  for (const dom of DOMAIN_ROLE_SKILLS) {
+    const assetDir = path.join(appDb.repoRoot, 'assets', 'roles', dom.roleAssetSlug);
+    const hasScripts = hasSubdirFiles(assetDir, 'scripts');
+    const key = dom.slug.toLowerCase();
+    builtinSlugs.add(key);
+    bySlug.set(key, {
+      assetDir,
+      skill: {
+        id: dom.id,
+        slug: dom.slug,
+        name: dom.slug,
+        label: dom.label,
+        kind: 'skill',
+        version: dom.version,
+        tag: '领域技能',
+        desc: dom.desc,
+        enabled: toggleMap.has(dom.id) ? toggleMap.get(dom.id)! : true,
+        hasScripts,
+        group: 'domain',
+        domainLabel: dom.domainLabel,
+        source: 'builtin',
+        sourceLabel: '官方内置',
+        removable: false
+      }
+    });
+  }
+
+  // Layer 2: User persistent skills directory (highest priority — survives Telo upgrades!)
+  const userSkillsRoot = getUserSkillsRoot(appDb, tenantId, userId, false);
+  if (fs.existsSync(userSkillsRoot)) {
+    const userDirs = fs
+      .readdirSync(userSkillsRoot, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
+      .map((d) => d.name)
+      .sort((a, b) => a.localeCompare(b));
+
+    for (const folder of userDirs) {
+      const slug = normalizeSkillSlug(folder);
+      if (!slug) continue;
+      const skillDir = path.join(userSkillsRoot, folder);
+      const meta = readSkillInstallMeta(skillDir);
+      const key = slug.toLowerCase();
+      const entry = buildCustomSkillEntry({
+        slug,
+        skillDir,
+        source: 'user',
+        sourceLabel: meta?.originLabel || '持久化技能',
+        removable: true,
+        overridesBuiltin: builtinSlugs.has(key),
+        toggleMap,
+        meta
+      });
+      if (!entry) continue;
+      userSlugs.add(key);
+      bySlug.set(key, entry);
+    }
+  }
+
+  // Layer 3: Optional live-linked external directories (desktop/local only; never clobbers user or builtin)
+  if (isLocalSkillsScanAllowed()) {
+    const sourceRows = loadUserSkillSourceRows(appDb, tenantId, userId).filter((r) => Boolean(r.live_link));
+    const userRootNorm = normalizeComparablePath(userSkillsRoot);
+    for (const src of sourceRows) {
+      const dirPath = path.resolve(src.dir_path);
+      if (normalizeComparablePath(dirPath) === userRootNorm) continue;
+      if (!fs.existsSync(dirPath)) continue;
+      let entriesInDir: fs.Dirent[];
+      try {
+        entriesInDir = fs.readdirSync(dirPath, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const d of entriesInDir) {
+        if (!d.isDirectory() || d.name.startsWith('.') || d.name === 'node_modules') continue;
+        const slug = normalizeSkillSlug(d.name);
+        if (!slug) continue;
+        const key = slug.toLowerCase();
+        if (bySlug.has(key)) continue; // Priority: user > builtin > linked
+        const skillDir = path.join(dirPath, d.name);
+        const dirLabel = src.label || path.basename(dirPath);
+        const entry = buildCustomSkillEntry({
+          slug,
+          skillDir,
+          source: 'linked',
+          sourceLabel: `联动 · ${dirLabel}`,
+          removable: false,
+          overridesBuiltin: false,
+          toggleMap
+        });
+        if (entry) {
+          bySlug.set(key, entry);
+        }
+      }
+    }
+  }
+
+  const allEntries = Array.from(bySlug.values());
+  const sourceRank = (s?: SkillSourceType) => (s === 'user' ? 0 : s === 'linked' ? 1 : 2);
+  allEntries.sort((a, b) => {
+    const rankDiff = sourceRank(a.skill.source) - sourceRank(b.skill.source);
+    if (rankDiff !== 0) return rankDiff;
+    if (a.skill.source === 'builtin' && b.skill.source === 'builtin') {
+      const gA = a.skill.group === 'domain' ? 1 : 0;
+      const gB = b.skill.group === 'domain' ? 1 : 0;
+      if (gA !== gB) return gA - gB;
+    }
+    return a.skill.slug.localeCompare(b.skill.slug);
+  });
+
+  return { entries: allEntries, builtinSlugs, userSlugs };
 }
 
 function getValidatorScriptPath(repoRoot: string, validator: string): string | null {
@@ -624,81 +1184,7 @@ export function loadExpertPromptContext(repoRoot: string, expertId: string | nul
 }
 
 export function listSkillsForUser(appDb: AppDatabase, tenantId: string, userId: string): SkillDTO[] {
-  const toggleRows = appDb.db
-    .prepare('SELECT skill_id, enabled FROM user_skills WHERE tenant_id = ? AND user_id = ?')
-    .all(tenantId, userId) as Array<{ skill_id: string; enabled: number }>;
-  const toggleMap = new Map<string, boolean>(toggleRows.map(r => [r.skill_id, Boolean(r.enabled)]));
-
-  const skillsDir = path.join(appDb.repoRoot, 'assets', 'skills');
-  const results: SkillDTO[] = [];
-
-  if (fs.existsSync(skillsDir)) {
-    const dirs = fs
-      .readdirSync(skillsDir, { withFileTypes: true })
-      .filter(d => d.isDirectory())
-      .map(d => d.name)
-      .sort((a, b) => a.localeCompare(b));
-
-    for (const slug of dirs) {
-      const id = `sk-${slug}`;
-      const skillMdPath = path.join(skillsDir, slug, 'SKILL.md');
-      const scriptsDir = path.join(skillsDir, slug, 'scripts');
-      const hasScripts = fs.existsSync(scriptsDir) && fs.readdirSync(scriptsDir).length > 0;
-      const override = SKILL_OVERRIDES[slug];
-      let desc = override?.desc || '';
-      if (!desc && fs.existsSync(skillMdPath)) {
-        desc = parseFrontmatterDescription(fs.readFileSync(skillMdPath, 'utf8')).slice(0, 120);
-      }
-      const defaultEnabled = override?.defaultEnabled ?? true;
-      results.push({
-        id,
-        slug,
-        name: slug,
-        label: override?.label || slug,
-        kind: 'skill',
-        version: override?.version || 'v1.0',
-        tag: '通用技能',
-        desc: desc || '高校与办公通用技能规范包。',
-        enabled: toggleMap.has(id) ? toggleMap.get(id)! : defaultEnabled,
-        hasScripts,
-        group: 'universal',
-        domainLabel: UNIVERSAL_SKILL_DOMAINS[slug] || '通用能力'
-      });
-    }
-  }
-
-  // Promote the 11 battle-tested university & office SOP packs into first-class domain Skills
-  for (const dom of DOMAIN_ROLE_SKILLS) {
-    const roleScriptsDir = path.join(appDb.repoRoot, 'assets', 'roles', dom.roleAssetSlug, 'scripts');
-    const hasScripts = fs.existsSync(roleScriptsDir) && fs.readdirSync(roleScriptsDir).length > 0;
-    results.push({
-      id: dom.id,
-      slug: dom.slug,
-      name: dom.slug,
-      label: dom.label,
-      kind: 'skill',
-      version: dom.version,
-      tag: '领域技能',
-      desc: dom.desc,
-      enabled: toggleMap.has(dom.id) ? toggleMap.get(dom.id)! : true,
-      hasScripts,
-      group: 'domain',
-      domainLabel: dom.domainLabel
-    });
-  }
-
-  return results;
-}
-
-function resolveSkillAssetDir(repoRoot: string, skill: SkillDTO): string | null {
-  const domMeta = DOMAIN_ROLE_SKILLS.find(d => d.id === skill.id || d.slug === skill.slug);
-  if (domMeta) {
-    return path.join(repoRoot, 'assets', 'roles', domMeta.roleAssetSlug);
-  }
-  if (skill.kind === 'skill') {
-    return path.join(repoRoot, 'assets', 'skills', skill.slug);
-  }
-  return null;
+  return resolveAllSkillsForUser(appDb, tenantId, userId).entries.map((e) => e.skill);
 }
 
 function listSkillReferencesInDir(assetDir: string | null): string[] {
@@ -723,14 +1209,17 @@ export function getSkillDetailForUser(
   userId: string,
   skillId: string
 ): SkillDetailResponse | null {
-  const all = listSkillsForUser(appDb, tenantId, userId);
+  const { entries } = resolveAllSkillsForUser(appDb, tenantId, userId);
   const needle = String(skillId || '').trim().toLowerCase();
-  const skill = all.find(
-    s => s.id.toLowerCase() === needle || s.slug.toLowerCase() === needle || s.name.toLowerCase() === needle
+  const found = entries.find(
+    ({ skill }) =>
+      skill.id.toLowerCase() === needle ||
+      skill.slug.toLowerCase() === needle ||
+      skill.name.toLowerCase() === needle
   );
-  if (!skill) return null;
+  if (!found) return null;
 
-  const assetDir = resolveSkillAssetDir(appDb.repoRoot, skill);
+  const { skill, assetDir } = found;
   let skillMd = '';
   if (assetDir) {
     const mdPath = path.join(assetDir, 'SKILL.md');
@@ -752,11 +1241,18 @@ export function readSkillReferenceForUser(
   skillId: string,
   refPath: string
 ): { ok: true; skill: SkillDTO; refPath: string; content: string } | { ok: false; error: string; availableReferences?: string[] } {
-  const detail = getSkillDetailForUser(appDb, tenantId, userId, skillId);
-  if (!detail) {
+  const { entries } = resolveAllSkillsForUser(appDb, tenantId, userId);
+  const needle = String(skillId || '').trim().toLowerCase();
+  const found = entries.find(
+    ({ skill }) =>
+      skill.id.toLowerCase() === needle ||
+      skill.slug.toLowerCase() === needle ||
+      skill.name.toLowerCase() === needle
+  );
+  if (!found) {
     return { ok: false, error: `未找到技能：${skillId}` };
   }
-  const available = detail.references || [];
+  const available = listSkillReferencesInDir(found.assetDir);
   const rawRel = String(refPath || '')
     .trim()
     .replace(/\\/g, '/')
@@ -767,7 +1263,7 @@ export function readSkillReferenceForUser(
       ok: false,
       error: available.length > 0
         ? `请指定参考资料文件名，可用文件：${available.join('、')}`
-        : `技能「${detail.skill.label}」未包含 references 参考资料。`,
+        : `技能「${found.skill.label}」未包含 references 参考资料。`,
       availableReferences: available
     };
   }
@@ -775,11 +1271,10 @@ export function readSkillReferenceForUser(
     return { ok: false, error: '安全拦截：参考资料路径不得越出当前技能 references 目录。', availableReferences: available };
   }
 
-  const assetDir = resolveSkillAssetDir(appDb.repoRoot, detail.skill);
-  if (!assetDir) {
-    return { ok: false, error: `技能「${detail.skill.label}」无本地参考资料目录。`, availableReferences: available };
+  if (!found.assetDir) {
+    return { ok: false, error: `技能「${found.skill.label}」无本地参考资料目录。`, availableReferences: available };
   }
-  const refsRoot = path.resolve(assetDir, 'references');
+  const refsRoot = path.resolve(found.assetDir, 'references');
   const resolved = path.resolve(refsRoot, rawRel);
   if (!resolved.startsWith(refsRoot + path.sep) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
     return {
@@ -791,7 +1286,468 @@ export function readSkillReferenceForUser(
     };
   }
   const content = fs.readFileSync(resolved, 'utf8');
-  return { ok: true, skill: detail.skill, refPath: rawRel, content };
+  return { ok: true, skill: found.skill, refPath: rawRel, content };
+}
+
+export function scanLocalSkillSources(
+  appDb: AppDatabase,
+  tenantId: string,
+  userId: string
+): LocalSkillsScanResponse {
+  const userSkillsDir = getUserSkillsRoot(appDb, tenantId, userId, process.env.TELO_RUNTIME_TARGET === 'desktop');
+  if (!isLocalSkillsScanAllowed()) {
+    return {
+      supported: false,
+      userSkillsDir,
+      directories: [],
+      discovered: []
+    };
+  }
+
+  const { entries, builtinSlugs } = resolveAllSkillsForUser(appDb, tenantId, userId);
+  const installedBySlug = new Map<string, ResolvedSkillEntry>(
+    entries.map((e) => [e.skill.slug.toLowerCase(), e])
+  );
+  const dbRows = loadUserSkillSourceRows(appDb, tenantId, userId);
+  const dbRowMap = new Map<string, SkillSourceDbRow>(
+    dbRows.map((r) => [normalizeComparablePath(r.dir_path), r])
+  );
+  const userRootNorm = normalizeComparablePath(userSkillsDir);
+
+  const dirEntries: Array<{ dirPath: string; label: string; isPreset: boolean; liveLink: boolean; exists: boolean }> = [];
+  const seenDirNorms = new Set<string>();
+
+  for (const preset of getPresetLocalSkillDirs()) {
+    const resolved = path.resolve(preset.dirPath);
+    const norm = normalizeComparablePath(resolved);
+    if (norm === userRootNorm) continue;
+    const exists = fs.existsSync(resolved) && fs.statSync(resolved).isDirectory();
+    const saved = dbRowMap.get(norm);
+    if (!preset.alwaysShow && !exists && !saved) continue;
+    seenDirNorms.add(norm);
+    dirEntries.push({
+      dirPath: resolved,
+      label: saved?.label || preset.label,
+      isPreset: true,
+      liveLink: Boolean(saved?.live_link),
+      exists
+    });
+  }
+
+  for (const row of dbRows) {
+    const resolved = path.resolve(row.dir_path);
+    const norm = normalizeComparablePath(resolved);
+    if (seenDirNorms.has(norm) || norm === userRootNorm) continue;
+    seenDirNorms.add(norm);
+    let exists = false;
+    try {
+      exists = fs.existsSync(resolved) && fs.statSync(resolved).isDirectory();
+    } catch {
+      exists = false;
+    }
+    dirEntries.push({
+      dirPath: resolved,
+      label: row.label || path.basename(resolved) || resolved,
+      isPreset: false,
+      liveLink: Boolean(row.live_link),
+      exists
+    });
+  }
+
+  const directories: LocalSkillSourceDirDTO[] = [];
+  const discovered: DiscoveredLocalSkillDTO[] = [];
+
+  for (const dirInfo of dirEntries) {
+    let count = 0;
+    if (dirInfo.exists) {
+      let children: fs.Dirent[] = [];
+      try {
+        children = fs.readdirSync(dirInfo.dirPath, { withFileTypes: true });
+      } catch {
+        children = [];
+      }
+      for (const child of children) {
+        if (!child.isDirectory() || child.name.startsWith('.') || child.name === 'node_modules') continue;
+        const skillPath = path.join(dirInfo.dirPath, child.name);
+        const mdPath = path.join(skillPath, 'SKILL.md');
+        if (!fs.existsSync(mdPath)) continue;
+        const slug = normalizeSkillSlug(child.name);
+        if (!slug) continue;
+        let md = '';
+        try {
+          md = fs.readFileSync(mdPath, 'utf8');
+        } catch {
+          continue;
+        }
+        count += 1;
+        const fm = parseSkillFrontmatter(md);
+        const key = slug.toLowerCase();
+        const existing = installedBySlug.get(key);
+        const extMtimeMs = getDirLatestMtimeMs(skillPath);
+
+        let status: DiscoveredLocalSkillDTO['status'] = 'new';
+        if (existing?.skill.source === 'user') {
+          const meta = readSkillInstallMeta(existing.assetDir);
+          if (
+            meta?.sourcePath &&
+            normalizeComparablePath(meta.sourcePath) === normalizeComparablePath(skillPath) &&
+            typeof meta.sourceMtimeMs === 'number' &&
+            extMtimeMs > meta.sourceMtimeMs + 1000
+          ) {
+            status = 'update_available';
+          } else {
+            status = 'imported';
+          }
+        } else if (
+          existing?.skill.source === 'linked' &&
+          normalizeComparablePath(existing.assetDir) === normalizeComparablePath(skillPath)
+        ) {
+          status = 'live_linked';
+        } else if (builtinSlugs.has(key)) {
+          status = 'builtin_conflict';
+        }
+
+        discovered.push({
+          slug,
+          name: slug,
+          label: (fm.label || fm.name || slug).trim(),
+          desc: (fm.description || '本机外部工具已安装的技能规程包。').slice(0, 140),
+          sourceDir: dirInfo.dirPath,
+          sourceDirLabel: dirInfo.label,
+          skillPath,
+          hasScripts: hasSubdirFiles(skillPath, 'scripts'),
+          hasReferences: hasSubdirFiles(skillPath, 'references'),
+          status,
+          installedSource: existing?.skill.source,
+          updatedAt: extMtimeMs ? new Date(extMtimeMs).toISOString() : new Date().toISOString()
+        });
+      }
+    }
+
+    directories.push({
+      dirPath: dirInfo.dirPath,
+      label: dirInfo.label,
+      exists: dirInfo.exists,
+      isPreset: dirInfo.isPreset,
+      liveLink: dirInfo.liveLink,
+      skillCount: count
+    });
+  }
+
+  return {
+    supported: true,
+    userSkillsDir,
+    directories,
+    discovered
+  };
+}
+
+function enableSkillInDb(appDb: AppDatabase, tenantId: string, userId: string, skillId: string): void {
+  const now = new Date().toISOString();
+  appDb.db
+    .prepare(
+      `INSERT INTO user_skills (tenant_id, user_id, skill_id, enabled, updated_at)
+       VALUES (?, ?, ?, 1, ?)
+       ON CONFLICT(tenant_id, user_id, skill_id) DO UPDATE SET enabled = 1, updated_at = excluded.updated_at`
+    )
+    .run(tenantId, userId, skillId, now);
+}
+
+function installUploadedSkill(
+  appDb: AppDatabase,
+  tenantId: string,
+  userId: string,
+  file: Express.Multer.File,
+  opts: { slugOverride?: string; labelOverride?: string; overwrite: boolean }
+):
+  | { ok: true; skill: SkillDTO; overwritten: boolean }
+  | { ok: false; status: number; error: string; code?: string; slug?: string; existingLabel?: string; isBuiltin?: boolean } {
+  const decodedName = decodeUploadFilename(file.originalname || 'skill');
+  const ext = path.extname(decodedName).toLowerCase();
+  if (ext !== '.zip' && ext !== '.md' && ext !== '.markdown') {
+    return { ok: false, status: 400, error: '仅支持上传 .zip 技能包或单个 .md 技能文件' };
+  }
+
+  const { entries } = resolveAllSkillsForUser(appDb, tenantId, userId);
+  const existingMap = new Map(entries.map((e) => [e.skill.slug.toLowerCase(), e.skill]));
+  const userSkillsRoot = getUserSkillsRoot(appDb, tenantId, userId, true);
+  const now = new Date().toISOString();
+
+  if (ext === '.md' || ext === '.markdown') {
+    const mdContent = file.buffer.toString('utf8');
+    if (!mdContent.trim()) {
+      return { ok: false, status: 400, error: '上传的 Markdown 技能文件内容为空' };
+    }
+    const fm = parseSkillFrontmatter(mdContent);
+    const baseNameNoExt = path.basename(decodedName, ext);
+    const candidateSlug =
+      normalizeSkillSlug(opts.slugOverride || '') ||
+      normalizeSkillSlug(fm.name) ||
+      normalizeSkillSlug(baseNameNoExt.toLowerCase() === 'skill' ? fm.label : baseNameNoExt);
+    if (!candidateSlug) {
+      return { ok: false, status: 400, error: '无法从文件名或内容识别技能标识，请填写技能名称后再导入' };
+    }
+
+    const existing = existingMap.get(candidateSlug.toLowerCase());
+    if (existing && !opts.overwrite) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'SKILL_EXISTS',
+        slug: candidateSlug,
+        existingLabel: existing.label,
+        isBuiltin: existing.source === 'builtin',
+        error: `已存在同名技能「${existing.label}」（${candidateSlug}），确认覆盖更新吗？`
+      };
+    }
+
+    const destDir = path.join(userSkillsRoot, candidateSlug);
+    const prevMeta = fs.existsSync(destDir) ? readSkillInstallMeta(destDir) : null;
+    fs.mkdirSync(destDir, { recursive: true });
+    fs.writeFileSync(path.join(destDir, 'SKILL.md'), mdContent, 'utf8');
+    writeSkillInstallMeta(destDir, {
+      installedAt: prevMeta?.installedAt || now,
+      updatedAt: now,
+      origin: 'upload-md',
+      originLabel: '上传 Markdown',
+      label: opts.labelOverride?.trim() || fm.label || undefined
+    });
+    enableSkillInDb(appDb, tenantId, userId, `sk-${candidateSlug}`);
+    const detail = getSkillDetailForUser(appDb, tenantId, userId, `sk-${candidateSlug}`);
+    if (!detail) {
+      return { ok: false, status: 500, error: '技能落盘后未能读取，请重试' };
+    }
+    return { ok: true, skill: detail.skill, overwritten: Boolean(existing) };
+  }
+
+  // ZIP archive upload
+  let archiveMap: Map<string, Buffer>;
+  try {
+    archiveMap = readZipArchive(file.buffer);
+  } catch {
+    return { ok: false, status: 400, error: '无法解析 .zip 压缩包，请确认文件未损坏' };
+  }
+  if (archiveMap.size === 0) {
+    return { ok: false, status: 400, error: '压缩包为空，未包含任何技能文件' };
+  }
+
+  const normalizedFiles: Array<{ rel: string; buf: Buffer }> = [];
+  let totalBytes = 0;
+  for (const [rawEntryName, buf] of archiveMap.entries()) {
+    const cleanRel = rawEntryName
+      .replace(/\\/g, '/')
+      .replace(/^\/+/, '');
+    if (!cleanRel || cleanRel.endsWith('/')) continue;
+    if (cleanRel.startsWith('__MACOSX/') || cleanRel.includes('/__MACOSX/')) continue;
+    const parts = cleanRel.split('/').filter(Boolean);
+    if (parts.some((p) => p === '..' || p === '.' || /^[a-zA-Z]:/.test(p))) {
+      return { ok: false, status: 400, error: '安全拦截：压缩包包含非法路径（.. 或绝对路径）' };
+    }
+    if (parts.some((p) => SKIPPED_COPY_NAMES.has(p))) continue;
+    totalBytes += buf.length;
+    if (normalizedFiles.length + 1 > MAX_SKILL_FILES) {
+      return { ok: false, status: 400, error: `技能包文件数量超过上限（最多 ${MAX_SKILL_FILES} 个）` };
+    }
+    if (totalBytes > MAX_SKILL_TOTAL_BYTES) {
+      return { ok: false, status: 400, error: '技能包解压后体积超过 20 MB 上限' };
+    }
+    normalizedFiles.push({ rel: parts.join('/'), buf });
+  }
+
+  // Locate SKILL.md at root OR inside a single top-level wrapper folder
+  let strippedFiles = normalizedFiles;
+  let wrapperFolderName = '';
+  const hasRootSkillMd = normalizedFiles.some((f) => f.rel.toLowerCase() === 'skill.md');
+  if (!hasRootSkillMd) {
+    const topFolders = new Set(normalizedFiles.map((f) => f.rel.split('/')[0]).filter(Boolean));
+    if (topFolders.size === 1) {
+      const onlyTop = Array.from(topFolders)[0]!;
+      const inner = normalizedFiles
+        .filter((f) => f.rel.startsWith(`${onlyTop}/`))
+        .map((f) => ({ rel: f.rel.slice(onlyTop.length + 1), buf: f.buf }))
+        .filter((f) => Boolean(f.rel));
+      if (inner.some((f) => f.rel.toLowerCase() === 'skill.md')) {
+        wrapperFolderName = onlyTop;
+        strippedFiles = inner;
+      }
+    }
+  }
+
+  const skillMdFile = strippedFiles.find((f) => f.rel.toLowerCase() === 'skill.md');
+  if (!skillMdFile) {
+    return {
+      ok: false,
+      status: 400,
+      error: '压缩包内未找到 SKILL.md（请放在压缩包根目录或单个技能子文件夹下）'
+    };
+  }
+
+  const fm = parseSkillFrontmatter(skillMdFile.buf.toString('utf8'));
+  const candidateSlug =
+    normalizeSkillSlug(opts.slugOverride || '') ||
+    normalizeSkillSlug(fm.name) ||
+    normalizeSkillSlug(wrapperFolderName) ||
+    normalizeSkillSlug(path.basename(decodedName, ext));
+  if (!candidateSlug) {
+    return { ok: false, status: 400, error: '无法识别技能标识，请填写技能名称后再导入' };
+  }
+
+  const existing = existingMap.get(candidateSlug.toLowerCase());
+  if (existing && !opts.overwrite) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'SKILL_EXISTS',
+      slug: candidateSlug,
+      existingLabel: existing.label,
+      isBuiltin: existing.source === 'builtin',
+      error: `已存在同名技能「${existing.label}」（${candidateSlug}），确认覆盖更新吗？`
+    };
+  }
+
+  const destDir = path.join(userSkillsRoot, candidateSlug);
+  const prevMeta = fs.existsSync(destDir) ? readSkillInstallMeta(destDir) : null;
+  const stageDir = path.join(
+    userSkillsRoot,
+    `.stage-${candidateSlug}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+  );
+  try {
+    fs.mkdirSync(stageDir, { recursive: true });
+    const stageResolved = path.resolve(stageDir);
+    for (const item of strippedFiles) {
+      const targetRel = item.rel.toLowerCase() === 'skill.md' ? 'SKILL.md' : item.rel;
+      const targetPath = path.resolve(stageResolved, targetRel);
+      if (!targetPath.startsWith(stageResolved + path.sep)) {
+        throw new Error('安全拦截：检测到越界文件路径');
+      }
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      fs.writeFileSync(targetPath, item.buf);
+    }
+    writeSkillInstallMeta(stageDir, {
+      installedAt: prevMeta?.installedAt || now,
+      updatedAt: now,
+      origin: 'upload-zip',
+      originLabel: '上传技能包',
+      label: opts.labelOverride?.trim() || fm.label || undefined
+    });
+    if (fs.existsSync(destDir)) {
+      fs.rmSync(destDir, { recursive: true, force: true });
+    }
+    fs.renameSync(stageDir, destDir);
+  } catch (err) {
+    fs.rmSync(stageDir, { recursive: true, force: true });
+    return { ok: false, status: 400, error: err instanceof Error ? err.message : '解包技能失败' };
+  }
+
+  enableSkillInDb(appDb, tenantId, userId, `sk-${candidateSlug}`);
+  const detail = getSkillDetailForUser(appDb, tenantId, userId, `sk-${candidateSlug}`);
+  if (!detail) {
+    return { ok: false, status: 500, error: '技能安装后未能读取，请重试' };
+  }
+  return { ok: true, skill: detail.skill, overwritten: Boolean(existing) };
+}
+
+function importLocalSkillPaths(
+  appDb: AppDatabase,
+  tenantId: string,
+  userId: string,
+  requests: Array<{ skillPath: string; slug?: string; overwrite?: boolean; originLabel?: string; origin?: 'local-scan' | 'local-folder' }>
+): LocalSkillImportResponse {
+  const userSkillsRoot = getUserSkillsRoot(appDb, tenantId, userId, true);
+  const { entries } = resolveAllSkillsForUser(appDb, tenantId, userId);
+  const existingMap = new Map(entries.map((e) => [e.skill.slug.toLowerCase(), e.skill]));
+
+  const imported: SkillDTO[] = [];
+  const conflicts: LocalSkillImportResponse['conflicts'] = [];
+  const skipped: LocalSkillImportResponse['skipped'] = [];
+
+  // Expand a picked folder if it's a parent container holding skill subfolders (without root SKILL.md)
+  const expanded: typeof requests = [];
+  for (const reqItem of requests) {
+    const abs = path.resolve(String(reqItem.skillPath || '').trim());
+    if (!abs || !fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
+      skipped.push({ skillPath: reqItem.skillPath, reason: '目录不存在或不是有效文件夹' });
+      continue;
+    }
+    if (fs.existsSync(path.join(abs, 'SKILL.md'))) {
+      expanded.push({ ...reqItem, skillPath: abs });
+      continue;
+    }
+    const subSkillDirs = fs
+      .readdirSync(abs, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && !d.name.startsWith('.') && fs.existsSync(path.join(abs, d.name, 'SKILL.md')))
+      .map((d) => path.join(abs, d.name));
+    if (subSkillDirs.length === 0) {
+      skipped.push({ skillPath: abs, reason: '所选文件夹及其一级子目录中未找到 SKILL.md' });
+      continue;
+    }
+    for (const sub of subSkillDirs) {
+      expanded.push({
+        skillPath: sub,
+        overwrite: reqItem.overwrite,
+        origin: reqItem.origin,
+        originLabel: reqItem.originLabel
+      });
+    }
+  }
+
+  for (const item of expanded) {
+    const absSrc = path.resolve(item.skillPath);
+    const mdPath = path.join(absSrc, 'SKILL.md');
+    let fm: ParsedSkillFrontmatter;
+    try {
+      fm = parseSkillFrontmatter(fs.readFileSync(mdPath, 'utf8'));
+    } catch {
+      skipped.push({ skillPath: absSrc, reason: '读取 SKILL.md 失败' });
+      continue;
+    }
+    const slug = normalizeSkillSlug(item.slug || '') || normalizeSkillSlug(path.basename(absSrc)) || normalizeSkillSlug(fm.name);
+    if (!slug) {
+      skipped.push({ skillPath: absSrc, reason: '无法识别合法技能标识' });
+      continue;
+    }
+    const existing = existingMap.get(slug.toLowerCase());
+    const destDir = path.join(userSkillsRoot, slug);
+    if (normalizeComparablePath(absSrc) === normalizeComparablePath(destDir)) {
+      skipped.push({ skillPath: absSrc, reason: '该技能已在 Telo 持久化目录中' });
+      continue;
+    }
+
+    if (existing && existing.source !== 'linked' && !item.overwrite) {
+      conflicts.push({
+        slug,
+        label: existing.label,
+        isBuiltin: existing.source === 'builtin',
+        skillPath: absSrc
+      });
+      continue;
+    }
+
+    try {
+      const prevMeta = fs.existsSync(destDir) ? readSkillInstallMeta(destDir) : null;
+      const now = new Date().toISOString();
+      copySkillDirSafe(absSrc, destDir);
+      writeSkillInstallMeta(destDir, {
+        installedAt: prevMeta?.installedAt || now,
+        updatedAt: now,
+        origin: item.origin || 'local-scan',
+        originLabel: item.originLabel || path.basename(path.dirname(absSrc)) || '本机导入',
+        label: fm.label || undefined,
+        sourcePath: absSrc,
+        sourceMtimeMs: getDirLatestMtimeMs(absSrc)
+      });
+      enableSkillInDb(appDb, tenantId, userId, `sk-${slug}`);
+      const detail = getSkillDetailForUser(appDb, tenantId, userId, `sk-${slug}`);
+      if (detail) {
+        imported.push(detail.skill);
+        existingMap.set(slug.toLowerCase(), detail.skill);
+      }
+    } catch (err) {
+      skipped.push({ skillPath: absSrc, reason: err instanceof Error ? err.message : '导入复制失败' });
+    }
+  }
+
+  return { imported, conflicts, skipped };
 }
 
 export function runRoleValidatorScript(
@@ -849,6 +1805,10 @@ export function runRoleValidatorScript(
 
 export function createCatalogRouter(appDb: AppDatabase): Router {
   const router = Router();
+  const skillUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 25 * 1024 * 1024 }
+  });
 
   router.get('/experts', (req: AuthedRequest, res) => {
     const user = req.authUser!;
@@ -881,13 +1841,173 @@ export function createCatalogRouter(appDb: AppDatabase): Router {
   router.get('/skills', (req: AuthedRequest, res) => {
     const user = req.authUser!;
     const all = listSkillsForUser(appDb, user.tenantId, user.id);
+    const localScanSupported = isLocalSkillsScanAllowed();
+    const userSkillsDir = getUserSkillsRoot(
+      appDb,
+      user.tenantId,
+      user.id,
+      process.env.TELO_RUNTIME_TARGET === 'desktop'
+    );
     if (user.role === 'admin') {
-      res.json({ skills: all });
+      res.json({ skills: all, userSkillsDir, localScanSupported });
       return;
     }
     const gov = getTenantGovernance(appDb, user.tenantId);
     const disabledSet = new Set(gov.disabledSkillIds);
-    res.json({ skills: all.filter(s => !disabledSet.has(s.id)) });
+    res.json({
+      skills: all.filter((s) => s.source === 'user' || !disabledSet.has(s.id)),
+      userSkillsDir: localScanSupported ? userSkillsDir : undefined,
+      localScanSupported
+    });
+  });
+
+  router.post('/skills/upload', (req: AuthedRequest, res) => {
+    skillUpload.single('file')(req, res, (uploadErr) => {
+      if (uploadErr) {
+        res.status(400).json({ error: uploadErr instanceof Error ? uploadErr.message : '技能文件上传失败' });
+        return;
+      }
+      const user = req.authUser!;
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: '请选择要上传的 .zip 技能包或 .md 技能文件' });
+        return;
+      }
+      const body = (req.body || {}) as { slug?: string; label?: string; overwrite?: string | boolean };
+      const overwrite = body.overwrite === true || body.overwrite === 'true' || body.overwrite === '1';
+      const result = installUploadedSkill(appDb, user.tenantId, user.id, file, {
+        slugOverride: typeof body.slug === 'string' ? body.slug : undefined,
+        labelOverride: typeof body.label === 'string' ? body.label : undefined,
+        overwrite
+      });
+      if (!result.ok) {
+        res.status(result.status).json({
+          error: result.error,
+          code: result.code,
+          slug: result.slug,
+          existingLabel: result.existingLabel,
+          isBuiltin: result.isBuiltin
+        });
+        return;
+      }
+      res.status(201).json({ skill: result.skill, overwritten: result.overwritten });
+    });
+  });
+
+  router.get('/skills/local/scan', (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const result = scanLocalSkillSources(appDb, user.tenantId, user.id);
+    res.json(result);
+  });
+
+  router.post('/skills/local/directories', (req: AuthedRequest, res) => {
+    if (!isLocalSkillsScanAllowed()) {
+      res.status(403).json({ error: '当前为网页端服务模式，仅桌面端/本机环境支持扫描本机技能目录' });
+      return;
+    }
+    const user = req.authUser!;
+    const body = (req.body || {}) as { dirPath?: string; label?: string; liveLink?: boolean };
+    const rawPath = String(body.dirPath || '').trim();
+    if (!rawPath) {
+      res.status(400).json({ error: '请指定本机技能目录路径' });
+      return;
+    }
+    const resolved = path.resolve(rawPath);
+    const presetMatch = getPresetLocalSkillDirs().find(
+      (p) => normalizeComparablePath(p.dirPath) === normalizeComparablePath(resolved)
+    );
+    if (!presetMatch && (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory())) {
+      res.status(400).json({ error: `目录不存在或无法访问：${resolved}` });
+      return;
+    }
+    const userRootNorm = normalizeComparablePath(getUserSkillsRoot(appDb, user.tenantId, user.id, false));
+    if (normalizeComparablePath(resolved) === userRootNorm) {
+      res.status(400).json({ error: '该路径已经是 Telo 持久化技能目录，无需重复添加' });
+      return;
+    }
+
+    const existingRows = loadUserSkillSourceRows(appDb, user.tenantId, user.id);
+    const existing = existingRows.find(
+      (r) => normalizeComparablePath(r.dir_path) === normalizeComparablePath(resolved)
+    );
+    const storagePath = existing?.dir_path || resolved;
+    const label = String(body.label || existing?.label || presetMatch?.label || path.basename(resolved) || resolved).trim();
+    const liveLink = typeof body.liveLink === 'boolean' ? (body.liveLink ? 1 : 0) : existing ? existing.live_link : 0;
+    const isCustom = presetMatch ? 0 : 1;
+    const now = new Date().toISOString();
+
+    appDb.db
+      .prepare(
+        `INSERT INTO user_skill_sources (tenant_id, user_id, dir_path, label, live_link, is_custom, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tenant_id, user_id, dir_path) DO UPDATE SET
+           label = excluded.label,
+           live_link = excluded.live_link,
+           updated_at = excluded.updated_at`
+      )
+      .run(user.tenantId, user.id, storagePath, label, liveLink, isCustom, now, now);
+
+    res.json(scanLocalSkillSources(appDb, user.tenantId, user.id));
+  });
+
+  router.delete('/skills/local/directories', (req: AuthedRequest, res) => {
+    if (!isLocalSkillsScanAllowed()) {
+      res.status(403).json({ error: '当前为网页端服务模式，不支持本机技能目录管理' });
+      return;
+    }
+    const user = req.authUser!;
+    const body = (req.body || {}) as { dirPath?: string };
+    const rawPath = String(body.dirPath || req.query.dirPath || '').trim();
+    if (!rawPath) {
+      res.status(400).json({ error: '缺少目录路径 dirPath' });
+      return;
+    }
+    const targetNorm = normalizeComparablePath(path.resolve(rawPath));
+    const existingRows = loadUserSkillSourceRows(appDb, user.tenantId, user.id);
+    const matched = existingRows.find((r) => normalizeComparablePath(r.dir_path) === targetNorm);
+    if (matched) {
+      appDb.db
+        .prepare('DELETE FROM user_skill_sources WHERE tenant_id = ? AND user_id = ? AND dir_path = ?')
+        .run(user.tenantId, user.id, matched.dir_path);
+    }
+    res.json(scanLocalSkillSources(appDb, user.tenantId, user.id));
+  });
+
+  router.post('/skills/local/import', (req: AuthedRequest, res) => {
+    if (!isLocalSkillsScanAllowed()) {
+      res.status(403).json({ error: '当前为网页端服务模式，仅桌面端/本机环境支持从本机目录导入技能' });
+      return;
+    }
+    const user = req.authUser!;
+    const body = (req.body || {}) as {
+      folderPath?: string;
+      overwrite?: boolean;
+      items?: Array<{ skillPath: string; slug?: string; overwrite?: boolean; sourceDirLabel?: string }>;
+    };
+    const list = Array.isArray(body.items) && body.items.length > 0
+      ? body.items.map((it) => ({
+          skillPath: String(it.skillPath || ''),
+          slug: it.slug,
+          overwrite: Boolean(it.overwrite ?? body.overwrite),
+          origin: 'local-scan' as const,
+          originLabel: it.sourceDirLabel || '本机导入'
+        }))
+      : body.folderPath
+        ? [
+            {
+              skillPath: String(body.folderPath),
+              overwrite: Boolean(body.overwrite),
+              origin: 'local-folder' as const,
+              originLabel: '本机文件夹'
+            }
+          ]
+        : [];
+    if (list.length === 0) {
+      res.status(400).json({ error: '请先选择至少一个要导入的本机技能目录' });
+      return;
+    }
+    const result = importLocalSkillPaths(appDb, user.tenantId, user.id, list);
+    res.json(result);
   });
 
   router.get('/skills/:id', (req: AuthedRequest, res) => {
@@ -918,6 +2038,44 @@ export function createCatalogRouter(appDb: AppDatabase): Router {
       .run(user.tenantId, user.id, detail.skill.id, enabled ? 1 : 0, now);
 
     res.json({ skill: { ...detail.skill, enabled } });
+  });
+
+  router.delete('/skills/:id', (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const { entries } = resolveAllSkillsForUser(appDb, user.tenantId, user.id);
+    const needle = String(req.params.id || '').trim().toLowerCase();
+    const found = entries.find(
+      ({ skill }) =>
+        skill.id.toLowerCase() === needle ||
+        skill.slug.toLowerCase() === needle ||
+        skill.name.toLowerCase() === needle
+    );
+    if (!found) {
+      res.status(404).json({ error: '未找到该技能' });
+      return;
+    }
+    if (found.skill.source !== 'user') {
+      res.status(400).json({
+        error:
+          found.skill.source === 'linked'
+            ? '外部实时联动技能为只读，请在「扫描本机技能」中关闭对应目录联动'
+            : '官方内置技能不可删除，可通过开关停用'
+      });
+      return;
+    }
+    const userRoot = path.resolve(getUserSkillsRoot(appDb, user.tenantId, user.id, false));
+    const targetDir = path.resolve(found.assetDir);
+    if (!targetDir.startsWith(userRoot + path.sep)) {
+      res.status(400).json({ error: '安全拦截：不允许删除用户技能目录以外的路径' });
+      return;
+    }
+    fs.rmSync(targetDir, { recursive: true, force: true });
+    if (!found.skill.overridesBuiltin) {
+      appDb.db
+        .prepare('DELETE FROM user_skills WHERE tenant_id = ? AND user_id = ? AND skill_id = ?')
+        .run(user.tenantId, user.id, found.skill.id);
+    }
+    res.json({ ok: true, restoredBuiltin: Boolean(found.skill.overridesBuiltin) });
   });
 
   return router;

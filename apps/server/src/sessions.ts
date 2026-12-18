@@ -139,6 +139,50 @@ function mapMessage(row: MessageRow): MessageDTO {
   };
 }
 
+function extractSessionPreviewText(rawContent: string): string {
+  const match = /^<!--TELO_ATT:([\s\S]*?)-->\r?\n?/.exec(rawContent || '');
+  if (!match) return (rawContent || '').trim();
+  const rest = rawContent.slice(match[0].length).trim();
+  if (rest) return rest;
+  try {
+    const items = JSON.parse(match[1] || '[]') as Array<{ name?: string }>;
+    if (Array.isArray(items)) {
+      const names = items
+        .map((it) => (typeof it?.name === 'string' ? it.name.trim() : ''))
+        .filter(Boolean);
+      if (names.length > 0) return `[附件] ${names.join('、')}`;
+    }
+  } catch {
+    // ignore malformed marker
+  }
+  return '';
+}
+
+function isDefaultSessionTitleForAutoName(
+  row: Pick<SessionRow, 'title' | 'project_id' | 'project_name'>,
+  rawContent: string,
+  isFirstMessage: boolean
+): boolean {
+  const title = (row.title || '').trim();
+  if (!title || title === '新建任务' || title === '新对话' || title === '未命名会话') {
+    return true;
+  }
+  const projectName = (row.project_name || '').trim();
+  if (projectName && (title === `${projectName} 对话` || title === `${projectName} 新对话`)) {
+    return true;
+  }
+  if (!isFirstMessage) return false;
+  const previewText = extractSessionPreviewText(rawContent);
+  const optimisticFromPreview =
+    previewText.length > 26 ? `${previewText.slice(0, 26)}…` : previewText;
+  const optimisticFromRaw =
+    rawContent.length > 26 ? `${rawContent.slice(0, 26)}…` : rawContent;
+  return Boolean(
+    (optimisticFromPreview && title === optimisticFromPreview) ||
+      (optimisticFromRaw && title === optimisticFromRaw)
+  );
+}
+
 function mapApproval(row: ApprovalRow): ToolApprovalDTO {
   return {
     id: row.id,
@@ -494,6 +538,7 @@ export function createSessionsRouter(
     let history: MessageDTO[];
     let userMsg: MessageDTO;
     let nextTitle = row.title;
+    let shouldAutoName = false;
     const removedIds: string[] = [];
     const now = new Date().toISOString();
 
@@ -520,6 +565,7 @@ export function createSessionsRouter(
       userMsg = mapMessage(targetUserRow);
     } else {
       history = prevRows.map(mapMessage);
+      const isFirstMessage = history.length === 0;
 
       // Save user message
       const userMsgId = newId('msg');
@@ -531,18 +577,10 @@ export function createSessionsRouter(
         .run(userMsgId, user.tenantId, user.id, row.id, content, now);
 
       // Auto-name session if still default (uses Settings -> autoTitleModel; never overrides user-renamed titles)
-      const msgCountBefore = (
-        appDb.db
-          .prepare('SELECT COUNT(*) AS cnt FROM chat_messages WHERE session_id = ?')
-          .get(row.id) as { cnt: number }
-      ).cnt;
-      if (row.title === '新建任务' || (msgCountBefore <= 1 && row.title === (content.length > 26 ? `${content.slice(0, 26)}…` : content))) {
-        const smartTitle = await runtime.generateShortTitle(user, content);
-        nextTitle = smartTitle || (row.title === '新建任务' ? content.slice(0, 18) : row.title);
-      }
+      shouldAutoName = isDefaultSessionTitleForAutoName(row, content, isFirstMessage);
       appDb.db
-        .prepare('UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ?')
-        .run(nextTitle, now, row.id);
+        .prepare('UPDATE chat_sessions SET updated_at = ? WHERE id = ?')
+        .run(now, row.id);
 
       userMsg = {
         id: userMsgId,
@@ -570,6 +608,39 @@ export function createSessionsRouter(
         runtime.abortSession(row.id);
       },
       execute: async ({ emit }) => {
+        const originalTitle = row.title;
+        let runEnded = false;
+        const titleTask = shouldAutoName
+          ? runtime
+              .generateShortTitle(user, content)
+              .then((smartTitle) => {
+                const fallbackTitle =
+                  originalTitle === '新建任务'
+                    ? extractSessionPreviewText(content).slice(0, 18) || originalTitle
+                    : originalTitle;
+                const resolvedTitle = (smartTitle || fallbackTitle || '').trim();
+                if (!resolvedTitle || resolvedTitle === originalTitle) return;
+                const latest = loadSessionRow(user.tenantId, user.id, row.id);
+                if (!latest || latest.title !== originalTitle) return;
+                const titledAt = new Date().toISOString();
+                appDb.db
+                  .prepare('UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ?')
+                  .run(resolvedTitle, titledAt, row.id);
+                nextTitle = resolvedTitle;
+                if (!runEnded) {
+                  const refreshed = loadSessionRow(user.tenantId, user.id, row.id);
+                  if (refreshed) {
+                    emit('session_updated', { session: mapSession(refreshed) });
+                  }
+                }
+              })
+              .catch(() => {
+                // Non-fatal: keep existing title when auto-naming fails
+              })
+          : Promise.resolve();
+
+        try {
+
         let selectedKbIds: string[] = [];
         try {
           selectedKbIds = JSON.parse(row.selected_kb_ids_json) as string[];
@@ -688,6 +759,7 @@ export function createSessionsRouter(
           attachments: outcome.attachments.length ? outcome.attachments : undefined,
           createdAt: doneAt
         };
+        await titleTask;
         const updatedSession = mapSession(loadSessionRow(user.tenantId, user.id, row.id)!);
         emit('done', { message: asstMsg, session: updatedSession });
 
@@ -706,6 +778,9 @@ export function createSessionsRouter(
             .catch(() => {
               // non-fatal
             });
+        }
+        } finally {
+          runEnded = true;
         }
       }
     });

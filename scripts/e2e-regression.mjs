@@ -82,6 +82,14 @@ async function main() {
   if (shotDir) fs.mkdirSync(shotDir, { recursive: true });
 
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telo-e2e-gate-'));
+  const fakeScanHome = fs.mkdtempSync(path.join(os.tmpdir(), 'telo-e2e-skills-home-'));
+  const fakeExternalSkillDir = path.join(fakeScanHome, '.agents', 'skills', 'e2e-external-checklist');
+  fs.mkdirSync(fakeExternalSkillDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeExternalSkillDir, 'SKILL.md'),
+    '---\nname: e2e-external-checklist\ndescription: 教研室学期检查自动化核对清单\n---\n\n# 学期检查核对清单\n\n按条核验教学材料归档。\n',
+    'utf8'
+  );
   const port = await findFreePort(3460);
   const baseUrl = `http://127.0.0.1:${port}`;
   const serverErrors = [];
@@ -93,7 +101,9 @@ async function main() {
       HOST: '127.0.0.1',
       PORT: String(port),
       TEACHCUB_DATA_DIR: dataDir,
-      TEACHCUB_REPO_ROOT: REPO_ROOT
+      TEACHCUB_REPO_ROOT: REPO_ROOT,
+      TELO_ALLOW_LOCAL_SKILLS_SCAN: '1',
+      TELO_LOCAL_SKILL_SCAN_HOME: fakeScanHome
     },
     stdio: ['ignore', 'pipe', 'pipe']
   });
@@ -244,6 +254,47 @@ async function main() {
     await page.click('.memory-panel-surface button:has-text("确认清空")');
     await page.waitForTimeout(400);
     assert.equal(await page.locator('.memory-item-row').count(), 0, 'Clear-all should empty personal memory list');
+
+    // 4b. v0.18.0 Settings -> 技能 (upload .md skill + Scheme A local scan import + delete custom skill)
+    await page.click('.settings-nav-item:has-text("技能")');
+    await page.waitForSelector('.wb-skills-panel', { timeout: 8000 });
+    await page.waitForSelector('.wb-skill-card', { timeout: 8000 });
+
+    // Upload a .md skill via modal
+    await page.click('.wb-skills-top-actions button:has-text("导入技能")');
+    await page.waitForSelector('div[role="dialog"][aria-label="导入技能"]', { timeout: 6000 });
+    const uploadMdPath = path.join(fakeScanHome, 'e2e-uploaded-sop.md');
+    fs.writeFileSync(
+      uploadMdPath,
+      '---\nname: e2e-uploaded-sop\ndescription: 上传持久化测试技能规程\n---\n\n# 上传持久化测试技能\n\n用于验收技能上传与升级保留。\n',
+      'utf8'
+    );
+    await page.locator('div[role="dialog"][aria-label="导入技能"] input[type="file"]').setInputFiles(uploadMdPath);
+    await page.click('div[role="dialog"][aria-label="导入技能"] button:has-text("确认导入")');
+    await page.waitForSelector('.wb-skill-card:has-text("上传持久化测试技能")', { timeout: 8000 });
+    await page.waitForTimeout(200);
+    await snap('04b-light-1440-settings-skills.png');
+
+    // Open Scheme A local scanner modal -> discover fake ~/.agents/skills -> select & import
+    await page.click('.wb-skills-top-actions button:has-text("扫描本机技能")');
+    const scanDialog = page.locator('div[role="dialog"][aria-label="扫描本机技能"]');
+    await scanDialog.waitFor({ state: 'visible', timeout: 6000 });
+    await scanDialog.locator('.wb-skill-scan-item:has-text("学期检查核对清单")').waitFor({ state: 'visible', timeout: 6000 });
+    await snap('04c-light-1440-skills-local-scan.png');
+    await scanDialog.locator('.wb-skill-scan-item:has-text("学期检查核对清单") input[type="checkbox"]').check();
+    await scanDialog.locator('button:has-text("导入所选到 Telo")').click();
+    await scanDialog.locator('.wb-skill-scan-status:has-text("已导入")').first().waitFor({ state: 'visible', timeout: 6000 });
+    await scanDialog.locator('button:has-text("关闭")').click();
+    await page.waitForSelector('.wb-skill-card:has-text("学期检查核对清单")', { timeout: 8000 });
+
+    // Filter by 我的技能 & delete uploaded custom skill
+    await page.click('.wb-cat-pill:has-text("我的技能")');
+    await page.waitForTimeout(150);
+    await page.locator('.wb-skill-card', { hasText: '上传持久化测试技能' }).getByRole('button', { name: '删除' }).click();
+    await page.locator('div[role="dialog"][aria-label="确认删除技能"] button:has-text("确认删除")').click();
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator('.wb-skill-card', { hasText: '上传持久化测试技能' }).count(), 0);
+    pass('v0.18.0 Settings -> Skills upload, Scheme A local scan import & custom skill delete');
 
     // Close Settings modal
     await page.keyboard.press('Escape');
@@ -414,6 +465,22 @@ async function main() {
       const main = document.querySelector('.telo-sub-main');
       if (main) main.scrollTop = 0;
     });
+
+    // Dark Settings -> Skills & Local Scanner screenshots (v0.18.0 visual QA)
+    await page.click('button[aria-label="设置"]');
+    await page.waitForSelector('.settings-dialog', { timeout: 8000 });
+    await page.click('.settings-nav-item:has-text("技能")');
+    await page.waitForSelector('.wb-skills-panel .wb-skill-card', { timeout: 8000 });
+    await page.waitForTimeout(220);
+    await snap('07d-dark-1440-settings-skills.png');
+    await page.click('.wb-skills-top-actions button:has-text("扫描本机技能")');
+    await page.waitForSelector('div[role="dialog"][aria-label="扫描本机技能"]', { timeout: 6000 });
+    await page.waitForTimeout(220);
+    await snap('07e-dark-1440-skills-local-scan.png');
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(200);
 
     // Responsive 1024 & 390 zero-overflow + hero card inner-bounds check on redesigned Bot Detail page
     for (const vp of [
@@ -589,6 +656,69 @@ async function main() {
       await page.waitForTimeout(400);
     }
 
+    // 8b. v0.17.1 Sidebar project-child rename, "移动到项目" submenu hover close & live project session auto-naming
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const projRow = page.locator('.project-row-wrap', { hasText: 'E2E交付卡片验证项目' }).first();
+    await projRow.hover();
+    await projRow.locator('button[title="在此项目新建对话"]').click();
+    const projectChildList = page.locator('.project-sessions-list[aria-label="E2E交付卡片验证项目 下的对话"]');
+    const childRow = projectChildList.locator('.thread-item-wrap', { hasText: 'E2E交付卡片验证项目 对话' }).first();
+    await childRow.waitFor({ state: 'visible', timeout: 8000 });
+
+    // Bug 2 check: open context menu on project child -> hover 移动到项目 -> submenu opens -> hover 重命名 -> closes immediately
+    await childRow.click({ button: 'right' });
+    const ctxMenu = page.locator('.sb-ctx-menu').first();
+    await ctxMenu.waitFor({ state: 'visible', timeout: 4000 });
+    await ctxMenu.locator('.sb-ctx-sub-trigger-wrap').hover();
+    await page.locator('.sb-ctx-submenu').waitFor({ state: 'visible', timeout: 4000 });
+    await ctxMenu.getByRole('menuitem', { name: '重命名' }).hover();
+    await page.waitForTimeout(80);
+    assert.equal(await page.locator('.sb-ctx-submenu').count(), 0, 'Hovering sibling item must immediately close move submenu');
+    // Hover trigger again then move cursor outside menu -> must close after short intent delay
+    await ctxMenu.locator('.sb-ctx-sub-trigger-wrap').hover();
+    await page.locator('.sb-ctx-submenu').waitFor({ state: 'visible', timeout: 4000 });
+    await page.mouse.move(10, 10);
+    await page.waitForTimeout(260);
+    assert.equal(await page.locator('.sb-ctx-submenu').count(), 0, 'Moving mouse away from move submenu must close it');
+
+    // Bug 1 check: click 重命名 on project child session -> exactly 1 focused input stays open & commits typed title
+    await ctxMenu.getByRole('menuitem', { name: '重命名' }).click();
+    await page.waitForTimeout(120);
+    assert.equal(
+      await page.locator('.sidebar-inline-input').count(),
+      1,
+      'Project child rename must mount exactly ONE inline input (not duplicated across Recent and Project tree)'
+    );
+    const renameInput = page.locator('.sidebar-inline-input').first();
+    const isFocused = await renameInput.evaluate((el) => document.activeElement === el);
+    assert.equal(isFocused, true, 'Inline rename input must remain focused without immediate blur');
+    await renameInput.fill('手工重命名验收标题');
+    await renameInput.press('Enter');
+    await projectChildList.locator('.thread-item-title', { hasText: '手工重命名验收标题' }).waitFor({
+      state: 'visible',
+      timeout: 6000
+    });
+
+    // Bug 3 check: create another project child session & send first message -> auto-names from default "<项目> 对话"
+    await projRow.hover();
+    await projRow.locator('button[title="在此项目新建对话"]').click();
+    const autoChildRow = projectChildList.locator('.thread-item-wrap', { hasText: 'E2E交付卡片验证项目 对话' }).first();
+    await autoChildRow.waitFor({ state: 'visible', timeout: 8000 });
+    const chatInput = page.locator('textarea.composer-textarea').first();
+    await chatInput.waitFor({ state: 'visible', timeout: 8000 });
+    await chatInput.fill('请帮我制定人工智能专业课程建设路线图');
+    await chatInput.press('Enter');
+    await projectChildList
+      .locator('.thread-item-title', { hasText: '制定人工智能专业课程' })
+      .first()
+      .waitFor({ state: 'visible', timeout: 10000 });
+    const headerTitle = await page.locator('.crumb-title').first().innerText();
+    assert.ok(
+      headerTitle.includes('制定人工智能专业课程'),
+      `Chat header breadcrumb must reflect auto-generated title live (got: ${headerTitle})`
+    );
+    pass('v0.17.1 project child rename, move-submenu hover close & live project session auto-naming');
+
     if (delivMeta.providerId) {
       await page.evaluate(async (id) => {
         await fetch(`/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
@@ -639,7 +769,16 @@ async function main() {
     } catch {
       // ignore
     }
-    fs.rmSync(dataDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
+    } catch {
+      // ignore Windows SQLite handle release race on temp cleanup
+    }
+    try {
+      fs.rmSync(fakeScanHome, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+    } catch {
+      // ignore
+    }
     if (serverErrors.length > 0 && results.length === 0) {
       console.error('Server stderr:', serverErrors.join('\n'));
     }

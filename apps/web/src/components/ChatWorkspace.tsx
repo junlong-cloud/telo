@@ -659,17 +659,27 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     stickBottomRef.current = distanceFromBottom < 120;
   };
 
+  const renameCommittedRef = useRef(false);
+
   const beginInlineRename = () => {
     if (!activeSession) return;
+    renameCommittedRef.current = false;
     setTitleInput(activeSession.title);
     setRenamingTitle(true);
   };
 
+  const cancelInlineRename = () => {
+    renameCommittedRef.current = true;
+    setRenamingTitle(false);
+  };
+
   const commitInlineRename = async () => {
+    if (renameCommittedRef.current) return;
+    renameCommittedRef.current = true;
     setRenamingTitle(false);
     if (!activeSession) return;
     const trimmed = titleInput.trim();
-    if (!trimmed || trimmed === activeSession.title) return;
+    if (!trimmed || trimmed === activeSession.title.trim()) return;
     await onRenameSession(activeSession.id, trimmed);
   };
 
@@ -757,11 +767,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 autoFocus
                 onBlur={() => void commitInlineRename()}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void commitInlineRename();
                   } else if (e.key === 'Escape') {
-                    setRenamingTitle(false);
+                    e.preventDefault();
+                    cancelInlineRename();
                   }
                 }}
               />

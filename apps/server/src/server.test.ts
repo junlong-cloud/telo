@@ -3172,3 +3172,230 @@ test('Suite 36 (v0.9.0): dual-mode browser engine (e1/e2 refs, multi-tab, persis
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v0.17.1 project session auto-naming, attachment stripping, and hy4flash mini-task retry', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telo-v171-autotitle-'));
+  const bundle = createServer({ dataDir: tmpDir });
+  const httpServer = http.createServer(bundle.app);
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+  const base = `http://127.0.0.1:${(httpServer.address() as AddressInfo).port}`;
+
+  // Local mock OpenAI-compatible relay simulating workbuddy/hy4flash-free:
+  // 1st call returns HTTP 200 with empty content (e.g. reasoning consumed max_tokens),
+  // 2nd retry call (higher max_tokens, no thinking hint) returns <think>...</think>\n标题：人工智能培养方案
+  const seenPayloads: Array<Record<string, unknown>> = [];
+  let miniCallCount = 0;
+  const mockLlmSrv = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}') as Record<string, unknown>;
+        seenPayloads.push(parsed);
+        miniCallCount += 1;
+        res.setHeader('Content-Type', 'application/json');
+        if (miniCallCount === 1) {
+          res.end(
+            JSON.stringify({
+              id: 'mock-1',
+              choices: [{ message: { role: 'assistant', content: '' } }]
+            })
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            id: 'mock-2',
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '<think>分析一下用户的首条提问</think>\n标题：人工智能培养方案'
+                }
+              }
+            ]
+          })
+        );
+      });
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+  await new Promise<void>((resolve) => mockLlmSrv.listen(0, '127.0.0.1', () => resolve()));
+  const mockLlmBase = `http://127.0.0.1:${(mockLlmSrv.address() as AddressInfo).port}/v1`;
+
+  async function reqJson(
+    urlPath: string,
+    opts: { method?: string; cookie?: string; body?: unknown } = {}
+  ): Promise<{ status: number; json: any; cookie: string }> {
+    const headers: Record<string, string> = {};
+    if (opts.cookie) headers.Cookie = opts.cookie;
+    if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
+    const resp = await fetch(`${base}${urlPath}`, {
+      method: opts.method || 'GET',
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined
+    });
+    const setCookie = resp.headers.get('set-cookie') || '';
+    const cookie = setCookie ? setCookie.split(';')[0] || '' : '';
+    const json = await resp.json().catch(() => null);
+    return { status: resp.status, json, cookie };
+  }
+
+  try {
+    const login = await reqJson('/api/auth/login', {
+      method: 'POST',
+      body: { username: 'admin', password: 'admin123' }
+    });
+    assert.equal(login.status, 200);
+    const cookie = login.cookie;
+
+    // Configure default mock provider for main chat streaming
+    const mockProv = await reqJson('/api/providers', {
+      method: 'POST',
+      cookie,
+      body: {
+        name: 'Mock Main Provider',
+        baseUrl: 'mock://teachcub-local',
+        models: ['mock-pi-v1'],
+        isDefault: true
+      }
+    });
+    assert.equal(mockProv.status, 201);
+    await reqJson('/api/settings', {
+      method: 'PATCH',
+      cookie,
+      body: { defaultModel: 'mock-pi-v1' }
+    });
+
+    // Create project "测试1"
+    const proj = await reqJson('/api/projects', {
+      method: 'POST',
+      cookie,
+      body: { name: '测试1' }
+    });
+    assert.equal(proj.status, 201);
+    const projectId = proj.json.project.id as string;
+
+    // 1) Project session with default title "测试1 对话" auto-names cleanly & emits session_updated
+    const sess1 = await reqJson('/api/sessions', {
+      method: 'POST',
+      cookie,
+      body: { projectId, title: '测试1 对话' }
+    });
+    assert.equal(sess1.status, 201);
+    const sse1Raw = await fetch(`${base}/api/sessions/${sess1.json.session.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ content: '请帮我起草2026人工智能专业实践课方案' })
+    }).then((r) => r.text());
+    const sse1Events = parseSseChunk(sse1Raw);
+    const updatedEv1 = sse1Events.find((e) => e.event === 'session_updated');
+    assert.ok(updatedEv1?.data?.session?.title, 'project session auto-title must emit session_updated SSE');
+    assert.notEqual(updatedEv1.data.session.title, '测试1 对话');
+    assert.ok(String(updatedEv1.data.session.title).includes('起草2026人工智能'));
+
+    // 2) Attachment-prefixed and attachment-only messages strip <!--TELO_ATT:...--> cleanly
+    const sessAtt = await reqJson('/api/sessions', {
+      method: 'POST',
+      cookie,
+      body: { projectId, title: '测试1 对话' }
+    });
+    const attOnlyContent = '<!--TELO_ATT:[{"id":"a1","name":"实训设备采购预算.xlsx","ext":"XLSX","isImage":false}]-->';
+    await fetch(`${base}/api/sessions/${sessAtt.json.session.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ content: attOnlyContent })
+    }).then((r) => r.text());
+    const sessAttAfter = await reqJson(`/api/sessions/${sessAtt.json.session.id}`, { cookie });
+    assert.ok(
+      !String(sessAttAfter.json.session.title).includes('TELO_ATT'),
+      `attachment marker must never leak into title (got: ${sessAttAfter.json.session.title})`
+    );
+    assert.ok(
+      String(sessAttAfter.json.session.title).includes('实训设备采购预算'),
+      `attachment-only message should name from attachment file (got: ${sessAttAfter.json.session.title})`
+    );
+
+    // 3) Manually renamed project session must NEVER be overwritten on first message
+    const sessManual = await reqJson('/api/sessions', {
+      method: 'POST',
+      cookie,
+      body: { projectId, title: '人工定好的标题' }
+    });
+    await fetch(`${base}/api/sessions/${sessManual.json.session.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ content: '帮我整理下学期课程安排' })
+    }).then((r) => r.text());
+    const sessManualAfter = await reqJson(`/api/sessions/${sessManual.json.session.id}`, { cookie });
+    assert.equal(sessManualAfter.json.session.title, '人工定好的标题');
+
+    // 4) When autoTitleModel === 'off', project default title stays untouched
+    await reqJson('/api/settings', {
+      method: 'PATCH',
+      cookie,
+      body: { autoTitleModel: 'off' }
+    });
+    const sessOff = await reqJson('/api/sessions', {
+      method: 'POST',
+      cookie,
+      body: { projectId, title: '测试1 对话' }
+    });
+    await fetch(`${base}/api/sessions/${sessOff.json.session.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ content: '帮我整理实训室安全制度' })
+    }).then((r) => r.text());
+    const sessOffAfter = await reqJson(`/api/sessions/${sessOff.json.session.id}`, { cookie });
+    assert.equal(sessOffAfter.json.session.title, '测试1 对话');
+
+    // 5) Live mini-task provider with workbuddy/hy4flash-free:
+    //    sends enable_thinking: false first, retries on empty 200 content with higher max_tokens, strips <think> & prefix
+    const provRes = await reqJson('/api/providers', {
+      method: 'POST',
+      cookie,
+      body: {
+        name: 'Mock WorkBuddy',
+        presetId: 'custom',
+        baseUrl: mockLlmBase,
+        apiKey: 'sk-mock-wb',
+        models: ['workbuddy/hy4flash-free']
+      }
+    });
+    assert.equal(provRes.status, 201);
+    await reqJson('/api/settings', {
+      method: 'PATCH',
+      cookie,
+      body: { autoTitleModel: 'workbuddy/hy4flash-free' }
+    });
+    const sessLive = await reqJson('/api/sessions', {
+      method: 'POST',
+      cookie,
+      body: { projectId, title: '测试1 对话' }
+    });
+    await fetch(`${base}/api/sessions/${sessLive.json.session.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ content: '帮我做一份高职人工智能技术应用专业人才培养方案框架' })
+    }).then((r) => r.text());
+    const sessLiveAfter = await reqJson(`/api/sessions/${sessLive.json.session.id}`, { cookie });
+    assert.equal(sessLiveAfter.json.session.title, '人工智能培养方案');
+    const titlePayloads = seenPayloads.filter((p) =>
+      JSON.stringify(p.messages || []).includes('简洁中文对话标题')
+    );
+    assert.equal(titlePayloads.length, 2, 'must retry once when HTTP 200 returns empty content');
+    assert.equal(titlePayloads[0]?.enable_thinking, false, 'hy4flash must send enable_thinking: false');
+    assert.equal(titlePayloads[0]?.max_tokens, 64);
+    assert.equal('enable_thinking' in (titlePayloads[1] || {}), false, 'retry must omit thinking hint');
+    assert.ok(Number(titlePayloads[1]?.max_tokens || 0) >= 160, 'retry must raise max_tokens');
+  } finally {
+    await new Promise<void>((resolve) => mockLlmSrv.close(() => resolve()));
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    bundle.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

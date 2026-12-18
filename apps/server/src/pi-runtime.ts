@@ -6526,15 +6526,21 @@ export class PiRuntimeManager {
 
     const isAnthropic =
       provider.presetId === 'anthropic' || /anthropic\.com|\/anthropic/i.test(provider.baseUrl);
-    const lowThinkingHint: Record<string, unknown> = isAnthropic
+    const sig = `${provider.baseUrl} ${actualModel}`.toLowerCase();
+    const thinkingOffHint: Record<string, unknown> = isAnthropic
       ? { thinking: { type: 'disabled' } }
-      : /dashscope|qwen|siliconflow|deepseek/i.test(`${provider.baseUrl} ${actualModel}`)
-        ? { enable_thinking: false }
-        : /volces\.com|bigmodel\.cn|zhipu|doubao/i.test(`${provider.baseUrl} ${actualModel}`)
-          ? { thinking: { type: 'disabled' } }
-          : { reasoning_effort: 'low' };
+      : /openrouter\.ai/.test(sig)
+        ? { reasoning: { effort: 'none' } }
+        : /dashscope|qwen|siliconflow|hy4|hunyuan/.test(sig)
+          ? { enable_thinking: false }
+          : /deepseek|volces\.com|bigmodel\.cn|zhipu|glm|zcode|doubao/.test(sig)
+            ? { thinking: { type: 'disabled' } }
+            : { reasoning_effort: 'none' };
 
-    const sendOnce = async (withLowThinking: boolean): Promise<{ ok: boolean; status: number; text: string }> => {
+    const sendOnce = async (
+      withThinkingOff: boolean,
+      maxTokens: number
+    ): Promise<{ ok: boolean; status: number; text: string }> => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
       try {
@@ -6548,9 +6554,9 @@ export class PiRuntimeManager {
             },
             body: JSON.stringify({
               model: actualModel,
-              max_tokens: opts.maxTokens,
+              max_tokens: maxTokens,
               temperature: opts.temperature,
-              ...(withLowThinking ? lowThinkingHint : {}),
+              ...(withThinkingOff ? thinkingOffHint : {}),
               system: opts.systemPrompt,
               messages: [{ role: 'user', content: opts.userContent }]
             }),
@@ -6562,6 +6568,7 @@ export class PiRuntimeManager {
             .filter((c) => c.type === 'text' && c.text)
             .map((c) => c.text)
             .join('\n')
+            .replace(/<think>[\s\S]*?<\/think>/gi, '')
             .trim();
           return { ok: Boolean(out), status: resp.status, text: out };
         }
@@ -6575,8 +6582,8 @@ export class PiRuntimeManager {
           body: JSON.stringify({
             model: actualModel,
             temperature: opts.temperature,
-            max_tokens: opts.maxTokens,
-            ...(withLowThinking ? lowThinkingHint : {}),
+            max_tokens: maxTokens,
+            ...(withThinkingOff ? thinkingOffHint : {}),
             messages: [
               { role: 'system', content: opts.systemPrompt },
               { role: 'user', content: opts.userContent }
@@ -6586,7 +6593,9 @@ export class PiRuntimeManager {
         });
         if (!resp.ok) return { ok: false, status: resp.status, text: '' };
         const data = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> };
-        const out = (data.choices?.[0]?.message?.content || '').trim();
+        const out = (data.choices?.[0]?.message?.content || '')
+          .replace(/<think>[\s\S]*?<\/think>/gi, '')
+          .trim();
         return { ok: Boolean(out), status: resp.status, text: out };
       } finally {
         clearTimeout(timer);
@@ -6594,12 +6603,12 @@ export class PiRuntimeManager {
     };
 
     try {
-      const first = await sendOnce(true);
+      const first = await sendOnce(true, opts.maxTokens);
       if (first.ok && first.text) {
         return { text: first.text, usedModel: actualModel };
       }
-      if (first.status === 400 || first.status === 422) {
-        const retry = await sendOnce(false);
+      if (first.status === 400 || first.status === 422 || first.status === 200) {
+        const retry = await sendOnce(false, Math.max(opts.maxTokens, 160));
         if (retry.ok && retry.text) {
           return { text: retry.text, usedModel: actualModel };
         }
@@ -6648,27 +6657,55 @@ export class PiRuntimeManager {
     const rawSetting = (userSettings.autoTitleModel ?? '').trim();
     if (rawSetting === 'off') return null;
 
-    const cleaned = firstUserText
+    let textBody = firstUserText || '';
+    let attachmentNames: string[] = [];
+    const attMatch = /^<!--TELO_ATT:([\s\S]*?)-->\r?\n?/.exec(textBody);
+    if (attMatch) {
+      textBody = textBody.slice(attMatch[0].length);
+      try {
+        const items = JSON.parse(attMatch[1] || '[]') as Array<{ name?: string }>;
+        if (Array.isArray(items)) {
+          attachmentNames = items
+            .map((it) => (typeof it?.name === 'string' ? it.name.trim() : ''))
+            .filter(Boolean);
+        }
+      } catch {
+        // ignore malformed attachment marker
+      }
+    }
+
+    const cleaned = textBody
       .replace(/^[\s]*(?:请|麻烦|帮忙|帮我|你能帮我|请你帮我|请帮我|能不能帮我)+/u, '')
       .replace(/\s+/g, ' ')
       .trim();
-    if (!cleaned) return null;
+    const effectiveSource =
+      cleaned || (attachmentNames.length > 0 ? `分析 ${attachmentNames.slice(0, 2).join('、')}` : '');
+    if (!effectiveSource) return null;
 
     const live = await this.callMiniTaskModel(user, {
       preferredModel: rawSetting,
       systemPrompt:
-        '根据用户首条消息提炼一个 6 到 14 字的简洁中文对话标题。只输出标题本身，不要引号和多余标点。',
-      userContent: cleaned.slice(0, 260),
+        '根据用户首条消息提炼一个 6 到 14 字的简洁中文对话标题。只输出标题本身，不要引号、前缀和多余标点。',
+      userContent: effectiveSource.slice(0, 260),
       temperature: 0.2,
-      maxTokens: 36,
-      timeoutMs: 5000
+      maxTokens: 64,
+      timeoutMs: 8000
     });
     if (live?.text) {
-      const raw = live.text.replace(/^[「"“'《]+|[」"”'》.。!！]+$/gu, '').trim();
+      const firstLine =
+        live.text
+          .replace(/<think>[\s\S]*?<\/think>/gi, '')
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .find(Boolean) || '';
+      const raw = firstLine
+        .replace(/^(?:标题|会话标题|对话标题)\s*[:：]\s*/u, '')
+        .replace(/^[「"“'《*#\-•\s]+|[」"”'》.。!！?？*\s]+$/gu, '')
+        .trim();
       if (raw.length >= 2) return raw.slice(0, 20);
     }
 
-    const firstClause = cleaned.split(/[。！？\n；;，,]/u)[0]?.trim() || cleaned;
+    const firstClause = effectiveSource.split(/[。！？\n；;，,]/u)[0]?.trim() || effectiveSource;
     return firstClause.length > 16 ? `${firstClause.slice(0, 15)}…` : firstClause;
   }
 
@@ -6681,7 +6718,10 @@ export class PiRuntimeManager {
     if (!userSettings.predictNextInput) {
       return { prediction: '', usedModel: 'disabled' };
     }
-    const cleanUser = userText.replace(/\s+/g, ' ').trim();
+    const cleanUser = (userText || '')
+      .replace(/^<!--TELO_ATT:[\s\S]*?-->\r?\n?/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
     const cleanAssistant = assistantText.trim();
     if (!cleanUser || !cleanAssistant || cleanAssistant.length < 24) {
       return { prediction: '', usedModel: 'skipped' };
@@ -6707,12 +6747,16 @@ export class PiRuntimeManager {
       userContent: `问：${userSnippet}\n答尾：${assistantTail}`,
       temperature: 0.3,
       maxTokens: 32,
-      timeoutMs: 4500
+      timeoutMs: 7000
     });
     if (live?.text) {
-      const out = live.text
-        .split(/\r?\n/)[0]!
-        .trim()
+      const firstLine =
+        live.text
+          .replace(/<think>[\s\S]*?<\/think>/gi, '')
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .find(Boolean) || '';
+      const out = firstLine
         .replace(/^["“'「\-\d.、\s]+|["”'」]+$/gu, '')
         .trim();
       if (out.length >= 4 && out.length <= 30) {

@@ -1051,6 +1051,13 @@ export const App: React.FC = () => {
                   void handleWorkspaceUpdated(payload.scopes);
                 }
               },
+              onSessionUpdated: ({ session }) => {
+                setSessions((prev) =>
+                  prev.some((s) => s.id === session.id)
+                    ? prev.map((s) => (s.id === session.id ? session : s))
+                    : [session, ...prev]
+                );
+              },
               onDone: ({ message, session }) => {
                 reattachedDone = true;
                 void notifyDesktop({
@@ -2085,6 +2092,13 @@ export const App: React.FC = () => {
             const snippet =
               memory.content.length > 28 ? `${memory.content.slice(0, 28)}…` : memory.content;
             notify(`已保存个人记忆：${snippet}`);
+          },
+          onSessionUpdated: ({ session }) => {
+            setSessions((prev) =>
+              prev.some((s) => s.id === session.id)
+                ? prev.map((s) => (s.id === session.id ? session : s))
+                : [session, ...prev]
+            );
           },
           onDone: ({ message, session }) => {
             completedNormally = true;

@@ -242,6 +242,18 @@ export function initDatabase(options?: { dataDir?: string; repoRoot?: string }):
       PRIMARY KEY (tenant_id, user_id, skill_id)
     );
 
+    CREATE TABLE IF NOT EXISTS user_skill_sources (
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      dir_path TEXT NOT NULL,
+      label TEXT NOT NULL DEFAULT '',
+      live_link INTEGER NOT NULL DEFAULT 0,
+      is_custom INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, user_id, dir_path)
+    );
+
     CREATE TABLE IF NOT EXISTS knowledge_bases (
       id TEXT PRIMARY KEY,
       tenant_id TEXT NOT NULL,

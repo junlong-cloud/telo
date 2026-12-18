@@ -1389,7 +1389,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="telo-settings-sec-head" style={{ marginTop: 18 }}>
                 <div className="telo-settings-sec-title">后台小任务模型</div>
                 <div className="telo-settings-sec-sub">
-                  给会话起名、预测下一条输入、增强提示词与记忆提炼等轻活用到的模型；后台默认以低思考强度快速运行，省时省额度
+                  给会话起名、预测下一条输入、增强提示词与记忆提炼等轻活用到的模型；自动命名与预测下一句固定关闭思考以极速响应，省时省额度
                 </div>
               </div>
 
@@ -2651,7 +2651,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ? `v${desktopInfo.version.replace(/^v/i, '')}`
                     : health?.version
                       ? `v${health.version.replace(/^v/i, '')}`
-                      : 'v0.17.0'}
+                      : 'v0.18.0'}
                 </span>
               </div>
 
@@ -2662,7 +2662,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="settings-row">
                     <div className="settings-row-info">
                       <div className="settings-row-label">
-                        当前桌面端版本：v{desktopInfo?.version || '0.17.0'}
+                        当前桌面端版本：v{desktopInfo?.version || '0.18.0'}
                       </div>
                       <div className="storage-path-sub">
                         {updateState?.message ||

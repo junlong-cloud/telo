@@ -95,8 +95,12 @@ import type {
   ScheduledTaskRunDTO,
   SessionDetailResponse,
   SessionDTO,
+  LocalSkillImportResponse,
+  LocalSkillsScanResponse,
   SkillDetailResponse,
   SkillDTO,
+  SkillListResponse,
+  SkillUploadResponse,
   SteerSessionResponse,
   StorageInfoDTO,
   TenantGovernanceDTO,
@@ -133,12 +137,14 @@ import type {
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
+  readonly details?: Record<string, unknown>;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(message: string, status: number, code?: string, details?: Record<string, unknown>) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -147,9 +153,10 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
   try {
     const contentType = res.headers.get('content-type') || '';
     if (contentType.includes('application/json')) {
-      const data = (await res.json()) as Partial<ApiErrorResponse> & { message?: string };
+      const data = (await res.json()) as Partial<ApiErrorResponse> &
+        Record<string, unknown> & { message?: string };
       const msg = data.error || data.message || fallback;
-      return new ApiError(msg, res.status, data.code);
+      return new ApiError(msg, res.status, data.code, data);
     }
     const text = (await res.text()).trim();
     return new ApiError(text || fallback, res.status);
@@ -196,6 +203,7 @@ export interface StreamEventHandlers {
   onBrowserUpdated?: (state: BrowserStateDTO) => void;
   onMemorySaved?: (payload: { memory: MemoryItemDTO }) => void;
   onWorkspaceUpdated?: (payload: WorkspaceUpdatedEventDTO) => void;
+  onSessionUpdated?: (payload: { session: SessionDTO }) => void;
   onDone?: (payload: { message: MessageDTO; session: SessionDTO }) => void;
   onRunQueued?: (payload: { runId: string; queuePosition: number; maxConcurrent: number; message: string }) => void;
   onRunStarted?: (payload: { runId: string }) => void;
@@ -289,6 +297,9 @@ function dispatchSseBlock(block: string, handlers: StreamEventHandlers): void {
       break;
     case 'workspace_updated':
       handlers.onWorkspaceUpdated?.(parsed as WorkspaceUpdatedEventDTO);
+      break;
+    case 'session_updated':
+      handlers.onSessionUpdated?.(parsed as { session: SessionDTO });
       break;
     case 'done':
       handlers.onDone?.(parsed as { message: MessageDTO; session: SessionDTO });
@@ -507,13 +518,52 @@ export const api = {
   listExperts: () => requestJson<{ experts: ExpertDTO[] }>('/api/experts'),
   getExpert: (id: string) =>
     requestJson<ExpertDetailResponse>(`/api/experts/${encodeURIComponent(id)}`),
-  listSkills: () => requestJson<{ skills: SkillDTO[] }>('/api/skills'),
+  listSkills: () => requestJson<SkillListResponse>('/api/skills'),
   getSkill: (id: string) =>
     requestJson<SkillDetailResponse>(`/api/skills/${encodeURIComponent(id)}`),
   toggleSkill: (id: string, enabled: boolean) =>
     requestJson<{ skill: SkillDTO }>(`/api/skills/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify({ enabled })
+    }),
+  uploadSkill: (
+    file: File,
+    opts?: { slug?: string; label?: string; overwrite?: boolean }
+  ) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    if (opts?.slug?.trim()) fd.append('slug', opts.slug.trim());
+    if (opts?.label?.trim()) fd.append('label', opts.label.trim());
+    if (opts?.overwrite) fd.append('overwrite', 'true');
+    return requestJson<SkillUploadResponse>('/api/skills/upload', {
+      method: 'POST',
+      body: fd
+    });
+  },
+  deleteSkill: (id: string) =>
+    requestJson<{ ok: true; restoredBuiltin?: boolean }>(
+      `/api/skills/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+  scanLocalSkills: () => requestJson<LocalSkillsScanResponse>('/api/skills/local/scan'),
+  upsertLocalSkillDirectory: (body: { dirPath: string; label?: string; liveLink?: boolean }) =>
+    requestJson<LocalSkillsScanResponse>('/api/skills/local/directories', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  removeLocalSkillDirectory: (dirPath: string) =>
+    requestJson<LocalSkillsScanResponse>(
+      `/api/skills/local/directories?dirPath=${encodeURIComponent(dirPath)}`,
+      { method: 'DELETE' }
+    ),
+  importLocalSkills: (body: {
+    folderPath?: string;
+    overwrite?: boolean;
+    items?: Array<{ skillPath: string; slug?: string; overwrite?: boolean; sourceDirLabel?: string }>;
+  }) =>
+    requestJson<LocalSkillImportResponse>('/api/skills/local/import', {
+      method: 'POST',
+      body: JSON.stringify(body)
     }),
 
   // v0.2.0: Knowledge Bases & Document Retrieval Engine

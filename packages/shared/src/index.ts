@@ -408,6 +408,8 @@ export interface ExpertDetailResponse {
 
 export type SkillKind = 'skill' | 'plugin' | 'mcp';
 
+export type SkillSourceType = 'builtin' | 'user' | 'linked';
+
 export interface SkillDTO {
   id: string;
   slug: string;
@@ -421,12 +423,66 @@ export interface SkillDTO {
   hasScripts: boolean;
   group?: 'universal' | 'domain';
   domainLabel?: string;
+  source?: SkillSourceType;
+  sourceLabel?: string;
+  sourcePath?: string;
+  removable?: boolean;
+  overridesBuiltin?: boolean;
+  installedAt?: string;
+}
+
+export interface SkillListResponse {
+  skills: SkillDTO[];
+  userSkillsDir?: string;
+  localScanSupported?: boolean;
 }
 
 export interface SkillDetailResponse {
   skill: SkillDTO;
   skillMd: string;
   references?: string[];
+}
+
+export interface LocalSkillSourceDirDTO {
+  dirPath: string;
+  label: string;
+  exists: boolean;
+  isPreset: boolean;
+  liveLink: boolean;
+  skillCount: number;
+}
+
+export interface DiscoveredLocalSkillDTO {
+  slug: string;
+  name: string;
+  label: string;
+  desc: string;
+  sourceDir: string;
+  sourceDirLabel: string;
+  skillPath: string;
+  hasScripts: boolean;
+  hasReferences: boolean;
+  status: 'new' | 'imported' | 'update_available' | 'builtin_conflict' | 'live_linked';
+  installedSource?: SkillSourceType;
+  updatedAt: string;
+}
+
+export interface LocalSkillsScanResponse {
+  supported: boolean;
+  userSkillsDir: string;
+  directories: LocalSkillSourceDirDTO[];
+  discovered: DiscoveredLocalSkillDTO[];
+}
+
+export interface SkillUploadResponse {
+  skill: SkillDTO;
+  overwritten: boolean;
+}
+
+export interface LocalSkillImportResponse {
+  imported: SkillDTO[];
+  conflicts: Array<{ slug: string; label: string; isBuiltin: boolean; skillPath: string }>;
+  skipped: Array<{ skillPath: string; reason: string }>;
 }
 
 export type KbScope = 'personal' | 'shared';
