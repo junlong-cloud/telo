@@ -209,12 +209,52 @@ export function makeWikiSlug(title: string): string {
   return cleaned.slice(0, 48) || `page-${Date.now().toString(36)}`;
 }
 
+function stripAttachmentMarkersForMemory(raw: string): string {
+  return String(raw || '')
+    .replace(/<!--TELO_ATT:[\s\S]*?-->\r?\n?/g, '')
+    .replace(/<!--TELO_ATT:[\s\S]*$/g, '')
+    .trim();
+}
+
+function isPlaceholderMemorySummary(summary: string): boolean {
+  const s = (summary || '').trim();
+  if (!s) return true;
+  if (/^(?:核心事实与口径|最近沉淀备注|核心要点|摘要)$/u.test(s)) return true;
+  if (s.includes('TELO_ATT')) return true;
+  return false;
+}
+
 export function makeSummary(content: string): string {
-  const first = content
-    .split('\n')
-    .map((l) => l.replace(/^#+\s*/, '').replace(/^[-*]\s*/, '').trim())
-    .find((l) => l.length >= 4);
-  return (first || content.trim()).slice(0, 120);
+  const lines = String(content || '')
+    .split(/\r?\n/)
+    .map((raw) => raw.trim())
+    .filter(Boolean);
+
+  const facts: string[] = [];
+  for (const raw of lines) {
+    if (/^#+\s*/.test(raw)) continue;
+    const cleaned = stripAttachmentMarkersForMemory(
+      raw
+        .replace(/^[-*•]\s*/, '')
+        .replace(/^来源「[^」]+」（\d{4}-\d{2}-\d{2}）[：:]\s*/, '')
+        .replace(/[*`]+/g, '')
+    ).trim();
+    if (!cleaned || cleaned.length < 4) continue;
+    if (/^(?:核心事实与口径|最近沉淀备注)$/u.test(cleaned)) continue;
+    facts.push(cleaned);
+    if (facts.length >= 2) break;
+  }
+
+  if (facts.length > 0) {
+    return facts.join('；').slice(0, 140);
+  }
+  const fallback = stripAttachmentMarkersForMemory(
+    String(content || '')
+      .replace(/^#+\s*/gm, '')
+      .replace(/^[-*•]\s*/gm, '')
+      .replace(/\s+/g, ' ')
+  );
+  return fallback.slice(0, 140);
 }
 
 function mapWikiPageRow(appDb: AppDatabase, r: WikiPageRow): WikiPageDTO {
@@ -234,7 +274,7 @@ function mapWikiPageRow(appDb: AppDatabase, r: WikiPageRow): WikiPageDTO {
     id: r.id,
     slug: r.slug,
     title: r.title,
-    summary: r.summary || makeSummary(r.content),
+    summary: isPlaceholderMemorySummary(r.summary) ? makeSummary(r.content) : r.summary,
     content: r.content,
     tags: parseStrArr(r.tags_json),
     origin: r.origin === 'manual' ? 'manual' : 'ai',
@@ -454,7 +494,8 @@ export function loadRecentWikiMemorySummaryBlock(
     for (const r of globalRows) {
       const tags = parseStrArr(r.tags_json).slice(0, 4);
       const tagStr = tags.length > 0 ? ` [${tags.join(' / ')}]` : '';
-      const plainSummary = stripMarkdownToPlain(r.summary || makeSummary(r.content)).slice(0, 140);
+      const rawSummary = isPlaceholderMemorySummary(r.summary) ? makeSummary(r.content) : r.summary;
+      const plainSummary = stripMarkdownToPlain(rawSummary).slice(0, 140);
       lines.push(`- **${r.title}**${tagStr}：${plainSummary || '（已记录主题）'}`);
     }
     sections.push(lines.join('\n'));
@@ -467,7 +508,8 @@ export function loadRecentWikiMemorySummaryBlock(
     for (const r of botRows) {
       const tags = parseStrArr(r.tags_json).slice(0, 4);
       const tagStr = tags.length > 0 ? ` [${tags.join(' / ')}]` : '';
-      const plainSummary = stripMarkdownToPlain(r.summary || makeSummary(r.content)).slice(0, 160);
+      const rawSummary = isPlaceholderMemorySummary(r.summary) ? makeSummary(r.content) : r.summary;
+      const plainSummary = stripMarkdownToPlain(rawSummary).slice(0, 160);
       lines.push(`- **${r.title}**${tagStr}：${plainSummary || '（已记录经验）'}`);
     }
     sections.push(lines.join('\n'));
@@ -603,7 +645,7 @@ export async function autoExtractWikiAfterTurn(params: {
   const userSettings = getUserSettings(appDb, user.id);
   if (userSettings.memoryEnabled === false) return null;
 
-  const cleanUser = userText.replace(/\s+/g, ' ').trim();
+  const cleanUser = stripAttachmentMarkersForMemory(userText).replace(/\s+/g, ' ').trim();
   const plainReply = stripMarkdownToPlain(assistantReply);
   if (cleanUser.length < 12) return null;
 
@@ -633,8 +675,8 @@ export async function autoExtractWikiAfterTurn(params: {
         existingPages: allRows.slice(0, 16).map((r) => ({
           id: r.id,
           title: r.title,
-          summary: r.summary || '',
-          preview: stripMarkdownToPlain(r.content).slice(0, 180)
+          summary: isPlaceholderMemorySummary(r.summary) ? makeSummary(r.content) : r.summary,
+          preview: stripMarkdownToPlain(stripAttachmentMarkersForMemory(r.content)).slice(0, 180)
         }))
       })
     : null;
@@ -664,6 +706,22 @@ export async function autoExtractWikiAfterTurn(params: {
     llmConflict = llmInsight.conflict || null;
   } else {
     // 2. Strict deterministic offline fallback (only fires on explicit personal facts / decisions / confirmed metrics!)
+    // Skip one-off skill / script / tool operational commands so temporary workflow instructions never pollute long-term memory.
+    if (
+      /(?:使用\s+[a-z0-9_-]+\s+技能|read_skill_reference|run_project_script|export_office_document|不要调用|不要再分段|render_[a-z0-9_]+\.(?:cjs|mjs|js|py))/i.test(
+        cleanUser
+      )
+    ) {
+      return null;
+    }
+    const hasExplicitRememberIntent = /(?:记住|记一下|我的偏好|我习惯|我负责|我主讲|我是[^，。]{1,12}(?:老师|教授|辅导员|主任|院长))/.test(
+      cleanUser
+    );
+    // When a real live LLM is configured and returned null (transient failure/timeout), do NOT dump raw truncated prompt text
+    // unless the user explicitly asked to remember a personal preference/role.
+    if (runtime && !runtime.isMockModelForUser(user, userSettings.defaultModel || '') && !hasExplicitRememberIntent) {
+      return null;
+    }
     const strictFactAnchor =
       /(?:记住|记一下|我的偏好|我习惯|我负责|我主讲|我是[^，。]{1,12}(?:老师|教授|辅导员|主任|院长)|定稿|拍板|正式实施|改为|调整为|变更为|更新为|(?:总)?(?:学分|学时|课时|占比|比重|人数|页数)[^\d]{0,8}\d+|(?:截止|提交)[^\d]{0,8}\d{1,4}[-年/.]\d{1,2})/.test(
         cleanUser
@@ -715,12 +773,6 @@ export async function autoExtractWikiAfterTurn(params: {
     targetRow = allRows.find((r) => r.title === derivedTitle);
     if (!targetRow && bookMatch) {
       targetRow = allRows.find((r) => r.title.includes(bookMatch[1]!) || r.content.includes(bookMatch[1]!));
-    }
-    if (!targetRow) {
-      targetRow = allRows.find((r) => {
-        const rTags = parseStrArr(r.tags_json);
-        return uniqueTags.length > 0 && rTags.includes(uniqueTags[0]!);
-      });
     }
   }
 
@@ -880,9 +932,10 @@ export async function autoExtractWikiAfterTurn(params: {
   const mergedTags = Array.from(new Set([...parseStrArr(targetRow.tags_json), ...uniqueTags]));
   const appendedLines = freshFacts.map((f) => `- ${f}（${now.slice(0, 10)}）`).join('\n');
   const nextContent = `${targetRow.content.trim()}\n${appendedLines}`;
+  const nextSummary = makeSummary(nextContent) || targetRow.summary;
   appDb.db
     .prepare('UPDATE wiki_pages SET content = ?, summary = ?, tags_json = ?, updated_at = ? WHERE id = ?')
-    .run(nextContent, makeSummary(nextContent), JSON.stringify(mergedTags), now, targetRow.id);
+    .run(nextContent, nextSummary, JSON.stringify(mergedTags), now, targetRow.id);
 
   return {
     kind: 'updated',

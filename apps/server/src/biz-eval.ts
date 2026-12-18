@@ -1335,9 +1335,9 @@ export function computeMultiTrialMetrics(
 function resolveCurrentPackageVersion(repoRoot: string): string {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as { version?: string };
-    return pkg.version || '0.18.0';
+    return pkg.version || '0.18.1';
   } catch {
-    return '0.18.0';
+    return '0.18.1';
   }
 }
 
@@ -1351,7 +1351,7 @@ function renderMarkdownReport(
     multiTrial?: MultiTrialMetrics | null;
   }
 ): string {
-  const ver = opts?.version || '0.18.0';
+  const ver = opts?.version || '0.18.1';
   const total = results.length;
   const fullPass = results.filter((r) => r.passed).length;
   const sumScore = results.reduce((acc, r) => acc + r.scores.total, 0);

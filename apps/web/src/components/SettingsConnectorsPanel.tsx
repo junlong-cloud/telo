@@ -523,21 +523,16 @@ export const SettingsConnectorsPanel: React.FC<SettingsConnectorsPanelProps> = (
     <div className="telo-conn-panel">
       {/* Top Action Bar */}
       <div className="telo-conn-toprow">
-        <div className="telo-conn-lead">
-          <div className="wb-skills-lead-hint">
-            接入标准 MCP 远程服务（HTTP / SSE），开启后全部助手与会话自动继承已发现工具。
-          </div>
+        <div className="wb-search-wrap" style={{ flex: '1 1 200px', maxWidth: 280 }}>
+          <Search size={13} className="wb-search-ico" />
+          <input
+            className="wb-search-input"
+            placeholder="搜索连接器或工具..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
         </div>
         <div className="telo-conn-top-actions">
-          <div className="wb-search-wrap">
-            <Search size={13} className="wb-search-ico" />
-            <input
-              className="wb-search-input"
-              placeholder="搜索连接器或工具..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </div>
           <button
             type="button"
             className="icon-btn"

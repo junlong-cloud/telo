@@ -7,6 +7,7 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createServer } from './app.js';
 import { readSkillReferenceForUser } from './catalog.js';
+import { autoExtractWikiAfterTurn, makeSummary } from './library.js';
 import { buildZipArchive } from './pptx-studio.js';
 
 async function startTestServer(dataDir: string) {
@@ -142,7 +143,7 @@ test('Suite 56.1 (v0.18.0): autoTitle & predictNextUserInput hard-disable thinki
     const dsCall = seen.find((s) => s.model === 'workbuddy/deepseek-v4.1-flash');
     assert.deepEqual(dsCall?.payload.thinking, { type: 'disabled' });
 
-    // 3. Hunyuan 4 Flash -> enable_thinking: false
+    // 3. Hunyuan 4 Flash -> enable_thinking: false (plus forced-thinking retry with >=768 tokens & skill-boilerplate fallback guard)
     await srv.api('/api/settings', {
       method: 'PATCH',
       cookie,
@@ -158,6 +159,19 @@ test('Suite 56.1 (v0.18.0): autoTitle & predictNextUserInput hard-disable thinki
     });
     const hyCall = seen.find((s) => s.model === 'workbuddy/hy4flash-free');
     assert.equal(hyCall?.payload.enable_thinking, false);
+
+    // 4. Deterministic fallback strips "请使用 xxx-skill 技能，基于我上传的..." boilerplate instead of producing "使用 xxx-…"
+    await srv.api('/api/settings', {
+      method: 'PATCH',
+      cookie,
+      body: { autoTitleModel: 'nonexistent-offline-model' }
+    });
+    const fallbackTitle = await srv.bundle.runtime.generateShortTitle(
+      adminUser,
+      '请使用 shanke-plan-revise 技能，基于我上传的 2025 级软件技术专业基准稿和 courses.json，开展 2026 级年度修订。'
+    );
+    assert.ok(fallbackTitle && !fallbackTitle.includes('shanke-plan'), `Fallback title must strip skill slug boilerplate (got: ${fallbackTitle})`);
+    assert.ok(fallbackTitle.includes('软件技术'), `Fallback title should focus on real topic (got: ${fallbackTitle})`);
   } finally {
     await srv.close();
     await new Promise<void>((resolve) => mockLlm.close(() => resolve()));
@@ -435,5 +449,263 @@ test('Suite 56.2 (v0.18.0): persistent user skills upload (.md/.zip), conflict/o
     fs.rmSync(tmpData, { recursive: true, force: true });
     fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(tmpCustomDir, { recursive: true, force: true });
+  }
+});
+
+test('Suite 56.3 (v0.18.1): personal memory summary skips headings/attachments, prevents cross-major merge & operational command pollution', async () => {
+  // 1. makeSummary skips ## headings and strips <!--TELO_ATT:...--> (complete & truncated)
+  const messyContent = [
+    '## 核心事实与口径',
+    '',
+    '- <!--TELO_ATT:[{"id":"att_1","name":"2025级新能源汽车.md","ext":"MD"',
+    '- 高职专科新能源汽车技术专业，三年制，总学时 2860 学时。',
+    '- 生产制造方向实践占比 55.06%，新增《800V 高压超充与热管理技术》。',
+    '',
+    '## 最近沉淀备注',
+    '- 来源「会话 · 测试1 对话」（2026-12-17）：已核查基准稿。'
+  ].join('\n');
+  const sum = makeSummary(messyContent);
+  assert.ok(!sum.includes('核心事实与口径'), `makeSummary must skip heading line (got: ${sum})`);
+  assert.ok(!sum.includes('TELO_ATT'), `makeSummary must strip truncated attachment marker (got: ${sum})`);
+  assert.ok(sum.includes('高职专科新能源汽车技术专业'), `makeSummary must extract real facts (got: ${sum})`);
+
+  // 2. End-to-end DB & API checks: legacy corrupted summary self-heals on read, operational command blocked, cross-major not merged
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telo-v181-mem-'));
+  const srv = await startTestServer(tmpDir);
+  try {
+    const login = await srv.api('/api/auth/login', {
+      method: 'POST',
+      body: { username: 'admin', password: 'admin123' }
+    });
+    assert.equal(login.status, 200);
+    const cookie = login.cookie;
+    const adminUser = login.json.user;
+
+    // Seed a legacy dirty wiki memory with summary === '核心事实与口径' and truncated TELO_ATT
+    const now = new Date().toISOString();
+    srv.bundle.appDb.db
+      .prepare(
+        `INSERT INTO wiki_pages (id, tenant_id, user_id, slug, title, summary, content, tags_json, origin, linked_ids_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ai', '[]', ?, ?)`
+      )
+      .run(
+        'wiki_legacy_dirty',
+        adminUser.tenantId,
+        adminUser.id,
+        'legacy-ev',
+        '新能源汽车技术培养方案口径',
+        '核心事实与口径',
+        messyContent,
+        JSON.stringify(['培养方案']),
+        now,
+        now
+      );
+
+    const list1 = await srv.api('/api/wiki/pages', { cookie });
+    const legacy = list1.json.pages.find((p: any) => p.id === 'wiki_legacy_dirty');
+    assert.ok(legacy, 'Legacy wiki page should be returned');
+    assert.notEqual(legacy.summary, '核心事实与口径', 'Corrupted placeholder summary must auto-heal on read');
+    assert.ok(legacy.summary.includes('高职专科新能源汽车技术专业'));
+
+    // Operational skill/script command must NOT pollute memory
+    const opNotice = await autoExtractWikiAfterTurn({
+      appDb: srv.bundle.appDb,
+      user: adminUser,
+      sourceType: 'chat',
+      sourceId: 'sess_op',
+      sourceTitle: '测试对话',
+      userText:
+        '请继续严格使用 shanke-plan-revise 技能，用 1 次 run_project_script 调用 render_shanke_docx.cjs 导出 Word，总学时 2860 学时。',
+      assistantReply: '已完成导出。'
+    });
+    assert.equal(opNotice, null, 'One-off skill/script operational instruction must not be stored in memory');
+
+    // Different major with same broad tag ('培养方案') must NOT merge into 新能源汽车技术培养方案口径
+    const swNotice = await autoExtractWikiAfterTurn({
+      appDb: srv.bundle.appDb,
+      user: adminUser,
+      sourceType: 'chat',
+      sourceId: 'sess_sw',
+      sourceTitle: '测试对话',
+      userText:
+        '<!--TELO_ATT:[{"id":"att_sw","name":"软件技术基准稿.md"}]-->\n《软件技术专业培养方案》定稿决定：总学分：148学分，请记住这条规范。',
+      assistantReply: '已记下软件技术专业总学分 148 学分。'
+    });
+    assert.ok(swNotice && swNotice.kind === 'created', 'Distinct major must create its own memory instead of merging by broad tag');
+
+    const list2 = await srv.api('/api/wiki/pages', { cookie });
+    const swPage = list2.json.pages.find((p: any) => String(p.title).includes('软件技术'));
+    assert.ok(swPage, 'New software-tech memory should exist separately');
+    assert.ok(!String(swPage.content).includes('TELO_ATT'), 'Attachment marker must be stripped before storing memory');
+    assert.ok(!String(swPage.summary).includes('核心事实与口径'));
+
+    // Updating the same memory increments facts WITHOUT overwriting summary with '核心事实与口径'
+    const swNotice2 = await autoExtractWikiAfterTurn({
+      appDb: srv.bundle.appDb,
+      user: adminUser,
+      sourceType: 'chat',
+      sourceId: 'sess_sw',
+      sourceTitle: '测试对话',
+      userText: '《软件技术专业培养方案》拍板补充：校企合作实训周期定为第 5 学期，共 12 周，请记住。',
+      assistantReply: '已补充实训周期口径。'
+    });
+    assert.ok(swNotice2 && swNotice2.kind === 'updated');
+    const list3 = await srv.api('/api/wiki/pages', { cookie });
+    const swAfter = list3.json.pages.find((p: any) => p.id === swPage.id);
+    assert.notEqual(swAfter.summary, '核心事实与口径');
+    assert.ok(String(swAfter.summary).includes('148学分'));
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Suite 56.4 (v0.18.1): forced-thinking mini model adaptive retry/cache + boilerplate self-intro guard', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telo-v181-forcedthink-'));
+  const calls: Array<{ model: string; maxTokens: number; hasThinkingOff: boolean }> = [];
+  let mode: 'forced-thinking' | 'boilerplate' = 'forced-thinking';
+
+  const mockLlm = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+      let body = '';
+      req.on('data', (c) => {
+        body += c;
+      });
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}') as Record<string, unknown>;
+        const maxTokens = Number(parsed.max_tokens || 0);
+        const hasThinkingOff =
+          parsed.enable_thinking === false ||
+          parsed.reasoning_effort !== undefined ||
+          parsed.thinking !== undefined;
+        calls.push({ model: String(parsed.model || ''), maxTokens, hasThinkingOff });
+        res.setHeader('Content-Type', 'application/json');
+        if (mode === 'boilerplate') {
+          res.end(
+            JSON.stringify({
+              id: `mock-bp-${calls.length}`,
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  message: {
+                    role: 'assistant',
+                    content: '我是混元，是由腾讯开发的大模型，我可以协助您完成各类写作任务。'
+                  }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        if (maxTokens < 512) {
+          res.end(
+            JSON.stringify({
+              id: `mock-ft-trunc-${calls.length}`,
+              choices: [
+                {
+                  finish_reason: 'length',
+                  message: { role: 'assistant', content: null, reasoning_content: '正在分析用户输入...' }
+                }
+              ],
+              usage: { completion_tokens_details: { reasoning_tokens: maxTokens } }
+            })
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            id: `mock-ft-ok-${calls.length}`,
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: { role: 'assistant', content: '2026级软件技术专业修订' }
+              }
+            ],
+            usage: { completion_tokens_details: { reasoning_tokens: 320 } }
+          })
+        );
+      });
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+  await new Promise<void>((resolve) => mockLlm.listen(0, '127.0.0.1', () => resolve()));
+  const llmBase = `http://127.0.0.1:${(mockLlm.address() as AddressInfo).port}/v1`;
+
+  const srv = await startTestServer(tmpDir);
+  try {
+    const login = await srv.api('/api/auth/login', {
+      method: 'POST',
+      body: { username: 'admin', password: 'admin123' }
+    });
+    assert.equal(login.status, 200);
+    const cookie = login.cookie;
+    const adminUser = login.json.user;
+
+    await srv.api('/api/providers', {
+      method: 'POST',
+      cookie,
+      body: {
+        name: 'Forced Thinking Relay',
+        presetId: 'custom',
+        baseUrl: llmBase,
+        apiKey: 'sk-test',
+        models: ['workbuddy/hy4flash-free', 'workbuddy/hy4flash-bp']
+      }
+    });
+
+    await srv.api('/api/settings', {
+      method: 'PATCH',
+      cookie,
+      body: { autoTitleModel: 'workbuddy/hy4flash-free' }
+    });
+
+    // 1st call: tries 64 with enable_thinking:false -> gets empty length-truncated reasoning -> retries with >=768 and succeeds
+    const title1 = await srv.bundle.runtime.generateShortTitle(
+      adminUser,
+      '<!--TELO_ATT:[{"name":"2025级软件技术专业基准稿.docx"}]-->\n使用 shanke-plan-revise 技能开展 2026 级年度修订'
+    );
+    assert.equal(title1, '2026级软件技术专业修订');
+    assert.equal(calls.length, 2, '1st forced-thinking title should probe then retry with >=768 tokens');
+    assert.equal(calls[0].maxTokens, 64);
+    assert.equal(calls[0].hasThinkingOff, true);
+    assert.ok(calls[1].maxTokens >= 768);
+    assert.equal(calls[1].hasThinkingOff, false);
+
+    // 2nd call on the SAME forced-thinking model: cached -> goes straight to >=768 in 1 single roundtrip!
+    const title2 = await srv.bundle.runtime.generateShortTitle(
+      adminUser,
+      '继续完善 2026 级软件技术专业教学进程表'
+    );
+    assert.equal(title2, '2026级软件技术专业修订');
+    assert.equal(calls.length, 3, '2nd call for cached forced-thinking model must skip 64-token probe');
+    assert.ok(calls[2].maxTokens >= 768);
+
+    // 3rd: boilerplate self-intro from model is rejected and cleanly falls back to topic title (without skill slug)
+    mode = 'boilerplate';
+    await srv.api('/api/settings', {
+      method: 'PATCH',
+      cookie,
+      body: { autoTitleModel: 'workbuddy/hy4flash-bp' }
+    });
+    const bpTitle = await srv.bundle.runtime.generateShortTitle(
+      adminUser,
+      '请使用 shanke-plan-revise 技能，基于我上传的 2025 级软件技术专业基准稿，开展年度修订。'
+    );
+    assert.ok(bpTitle && !bpTitle.includes('我是混元'), `Must reject boilerplate self-intro (got: ${bpTitle})`);
+    assert.ok(!bpTitle.includes('shanke-plan'), `Fallback must strip skill slug (got: ${bpTitle})`);
+    assert.ok(bpTitle.includes('软件技术'), `Fallback must preserve real subject (got: ${bpTitle})`);
+
+    // 4th: ordinary English tool name without "技能" (e.g. "使用 Excel 统计毕业生就业率") is NOT stripped
+    const excelTitle = await srv.bundle.runtime.generateShortTitle(
+      adminUser,
+      '使用 Excel 统计 2026 届毕业生就业率'
+    );
+    assert.ok(excelTitle && excelTitle.includes('Excel'), `Ordinary tool name must stay intact (got: ${excelTitle})`);
+  } finally {
+    await srv.close();
+    await new Promise<void>((resolve) => mockLlm.close(() => resolve()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

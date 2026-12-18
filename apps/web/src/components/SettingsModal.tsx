@@ -25,6 +25,8 @@ import {
   BookOpen,
   Brain,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cpu,
   Database,
   Download,
@@ -185,6 +187,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [explicitMemories, setExplicitMemories] = useState<MemoryItemDTO[]>([]);
   const [loadingMemories, setLoadingMemories] = useState(false);
   const [memorySearch, setMemorySearch] = useState('');
+  const [expandedMemoryId, setExpandedMemoryId] = useState<string | null>(null);
   const [addingMemory, setAddingMemory] = useState(false);
   const [newMemoryText, setNewMemoryText] = useState('');
   const [savingMemory, setSavingMemory] = useState(false);
@@ -1169,7 +1172,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {/* Fig 1: Mira-Style Model Provider Scanner */}
               <div className="telo-settings-sec-head">
                 <div className="telo-settings-sec-title">模型供应商</div>
-                <div className="telo-settings-sec-sub">填地址和 API key，扫描出能用的模型</div>
               </div>
 
               <form className="telo-scan-card" onSubmit={handleScanProviderModels}>
@@ -1388,9 +1390,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {/* Background Mini-Task Models (Configured API-Key Models Only + Default Follow Main Model + Auto Low Thinking) */}
               <div className="telo-settings-sec-head" style={{ marginTop: 18 }}>
                 <div className="telo-settings-sec-title">后台小任务模型</div>
-                <div className="telo-settings-sec-sub">
-                  给会话起名、预测下一条输入、增强提示词与记忆提炼等轻活用到的模型；自动命名与预测下一句固定关闭思考以极速响应，省时省额度
-                </div>
               </div>
 
               <div className="telo-minitask-card">
@@ -1872,18 +1871,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     [
                       {
                         slot: 'embedding' as KbModelSlot,
-                        title: '向量模型（Embedding）',
-                        desc: '把 PDF、Word 和笔记切块转为语义向量，支持跨词召回。'
+                        title: '向量模型（Embedding）'
                       },
                       {
                         slot: 'rerank' as KbModelSlot,
-                        title: '重排模型（Rerank）',
-                        desc: '对召回片段二次精排，让最关键的段落排在最前面。'
+                        title: '重排模型（Rerank）'
                       },
                       {
                         slot: 'vlm' as KbModelSlot,
-                        title: '视觉解析模型（VLM）',
-                        desc: '识别扫描件、流程图、海报与课件截图中的文字和图表。'
+                        title: '视觉解析模型（VLM）'
                       }
                     ] as const
                   ).map((item) => {
@@ -1894,20 +1890,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     return (
                       <div key={item.slot} className="telo-kb-model-card">
                         <div className="telo-row-between" style={{ gap: 8 }}>
-                          <div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                              <span style={{ fontSize: 13.5, fontWeight: 600 }}>{item.title}</span>
-                              {savedSlot?.hasApiKey && savedSlot.enabled ? (
-                                <span className="badge success">
-                                  已配置 ({savedSlot.apiKeyMasked})
-                                </span>
-                              ) : (
-                                <span className="badge">{draft.model ? '待填 API Key' : '未配置'}</span>
-                              )}
-                            </div>
-                            <div style={{ fontSize: 11.8, color: 'var(--ds-text-muted)', marginTop: 2 }}>
-                              {item.desc}
-                            </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <span style={{ fontSize: 13.5, fontWeight: 600 }}>{item.title}</span>
+                            {savedSlot?.hasApiKey && savedSlot.enabled ? (
+                              <span className="badge success">
+                                已配置 ({savedSlot.apiKeyMasked})
+                              </span>
+                            ) : (
+                              <span className="badge">{draft.model ? '待填 API Key' : '未配置'}</span>
+                            )}
                           </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                             {rec && (
@@ -2028,10 +2019,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </div>
                         </div>
 
-                        <div className="telo-row-between" style={{ marginTop: 8 }}>
-                          <span style={{ fontSize: 11.4, color: 'var(--ds-text-muted)' }}>
-                            {rec ? `免费推荐：${rec.freeTierNote}` : '支持任意 OpenAI 兼容接口'}
-                          </span>
+                        <div className="telo-row-between" style={{ marginTop: 8, justifyContent: 'flex-end' }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12 }}>
                               <input
@@ -2304,15 +2292,70 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {tab === 'memory' && (() => {
             const globalWikiMemories = wikiPages.filter((w) => !w.botId);
             const q = memorySearch.trim().toLowerCase();
+            const stripLegacyAtt = (txt: string) =>
+              (txt || '')
+                .replace(/<!--TELO_ATT:[\s\S]*?-->\r?\n?/g, '')
+                .replace(/<!--TELO_ATT:[\s\S]*$/g, '')
+                .trim();
+            const parseMemoryDetail = (rawContent: string): Array<{ kind: 'heading' | 'item'; text: string }> => {
+              const rawOut: Array<{ kind: 'heading' | 'item'; text: string }> = [];
+              for (const rawLine of (rawContent || '').split(/\r?\n/)) {
+                const trimmed = rawLine.trim();
+                if (!trimmed) continue;
+                if (/^#+\s*/.test(trimmed)) {
+                  const h = trimmed.replace(/^#+\s*/, '').trim();
+                  if (h) rawOut.push({ kind: 'heading', text: h });
+                  continue;
+                }
+                const cleaned = stripLegacyAtt(trimmed.replace(/^[-*•]\s*/, '').replace(/[*`]+/g, ''));
+                if (cleaned && cleaned.length >= 2) {
+                  rawOut.push({ kind: 'item', text: cleaned });
+                }
+              }
+              return rawOut.filter(
+                (entry, idx) => entry.kind === 'item' || rawOut[idx + 1]?.kind === 'item'
+              );
+            };
+            const buildCleanSummary = (summary: string, content: string): string => {
+              const s = stripLegacyAtt((summary || '').replace(/[#>*`]+/g, '')).trim();
+              if (s && !/^(?:核心事实与口径|最近沉淀备注)$/u.test(s)) {
+                return s.slice(0, 180);
+              }
+              const items = parseMemoryDetail(content)
+                .filter((x) => x.kind === 'item')
+                .map((x) => x.text);
+              if (items.length > 0) {
+                return items.slice(0, 2).join('；').slice(0, 180);
+              }
+              return '点击查看详情';
+            };
             type UnifiedMemRow =
-              | { kind: 'explicit'; id: string; title: string; body: string; updatedAt: string; raw: MemoryItemDTO }
-              | { kind: 'distilled'; id: string; title: string; body: string; tags: string[]; updatedAt: string; raw: WikiPageDTO };
+              | {
+                  kind: 'explicit';
+                  id: string;
+                  title: string;
+                  body: string;
+                  detailLines: Array<{ kind: 'heading' | 'item'; text: string }>;
+                  updatedAt: string;
+                  raw: MemoryItemDTO;
+                }
+              | {
+                  kind: 'distilled';
+                  id: string;
+                  title: string;
+                  body: string;
+                  detailLines: Array<{ kind: 'heading' | 'item'; text: string }>;
+                  tags: string[];
+                  updatedAt: string;
+                  raw: WikiPageDTO;
+                };
             const combinedRows: UnifiedMemRow[] = [
               ...explicitMemories.map((m) => ({
                 kind: 'explicit' as const,
                 id: m.id,
                 title: '',
-                body: m.content,
+                body: stripLegacyAtt(m.content),
+                detailLines: parseMemoryDetail(m.content),
                 updatedAt: m.updatedAt || m.createdAt,
                 raw: m
               })),
@@ -2320,7 +2363,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 kind: 'distilled' as const,
                 id: w.id,
                 title: w.title,
-                body: (w.summary || w.content || '').replace(/[#>*`]+/g, '').trim().slice(0, 220),
+                body: buildCleanSummary(w.summary || '', w.content || ''),
+                detailLines: parseMemoryDetail(w.content || ''),
                 tags: w.tags || [],
                 updatedAt: w.updatedAt || w.createdAt,
                 raw: w
@@ -2332,17 +2376,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   (r) =>
                     r.title.toLowerCase().includes(q) ||
                     r.body.toLowerCase().includes(q) ||
+                    r.detailLines.some((d) => d.text.toLowerCase().includes(q)) ||
                     (r.kind === 'distilled' && r.tags.some((t) => t.toLowerCase().includes(q)))
                 )
               : combinedRows;
 
             return (
               <>
-                <div className="settings-section-head">
+                <div className="settings-page-head">
                   <h2>个人记忆</h2>
-                  <p>
-                    记录你的岗位、课程、格式偏好与已确认口径。平时安静在后台按对话主题精准召回，不占用独立主界面；对话中也可以直接让助手记住、修改或忘掉某条信息。
-                  </p>
                 </div>
 
                 <div className="memory-panel-surface">
@@ -2555,45 +2597,106 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                     ) : (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                        {filteredRows.map((row) => (
-                          <div key={`${row.kind}-${row.id}`} className="memory-item-row">
-                            <div style={{ minWidth: 0, flex: 1 }}>
-                              {row.title && (
-                                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--ds-text-primary)', marginBottom: 2 }}>
-                                  {row.title}
-                                </div>
-                              )}
-                              <div style={{ color: row.title ? 'var(--ds-text-secondary)' : 'var(--ds-text-primary)', whiteSpace: 'pre-wrap', fontSize: 12.8, lineHeight: 1.55 }}>
-                                {row.body}
-                              </div>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 5, fontSize: 11.2, color: 'var(--ds-text-faint)', flexWrap: 'wrap' }}>
-                                <span className="badge" style={{ fontSize: 10.5, padding: '1px 6px' }}>
-                                  {row.kind === 'explicit' ? '手动添加' : '自动提取'}
-                                </span>
-                                <span>{formatRelativeTime(row.updatedAt) || '刚刚'}</span>
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              className="icon-btn danger"
-                              style={{ width: 26, height: 26, flexShrink: 0 }}
-                              disabled={deletingMemoryId === row.id}
-                              onClick={() =>
-                                void (row.kind === 'explicit'
-                                  ? handleDeleteMemory(row.raw)
-                                  : handleDeleteWikiMemory(row.raw))
-                              }
-                              title="删除这条记忆"
-                              aria-label="删除这条记忆"
+                        {filteredRows.map((row) => {
+                          const rowKey = `${row.kind}-${row.id}`;
+                          const itemLines = row.detailLines.filter((d) => d.kind === 'item');
+                          const isExpandable =
+                            row.kind === 'distilled'
+                              ? itemLines.length > 0
+                              : row.body.length > 120 || row.body.includes('\n');
+                          const isExpanded = isExpandable && expandedMemoryId === rowKey;
+                          return (
+                            <div
+                              key={rowKey}
+                              className={`memory-item-row ${isExpandable ? 'is-expandable' : ''}`}
+                              onClick={() => {
+                                if (!isExpandable) return;
+                                setExpandedMemoryId((cur) => (cur === rowKey ? null : rowKey));
+                              }}
                             >
-                              {deletingMemoryId === row.id ? (
-                                <Loader2 size={12} className="spin" />
-                              ) : (
-                                <Trash2 size={13} />
-                              )}
-                            </button>
-                          </div>
-                        ))}
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                {row.title && (
+                                  <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--ds-text-primary)', marginBottom: 2 }}>
+                                    {row.title}
+                                  </div>
+                                )}
+                                {!isExpanded ? (
+                                  <div
+                                    style={{
+                                      color: row.title ? 'var(--ds-text-secondary)' : 'var(--ds-text-primary)',
+                                      whiteSpace: 'pre-wrap',
+                                      fontSize: 12.8,
+                                      lineHeight: 1.55,
+                                      display: '-webkit-box',
+                                      WebkitLineClamp: 3,
+                                      WebkitBoxOrient: 'vertical',
+                                      overflow: 'hidden'
+                                    }}
+                                  >
+                                    {row.body}
+                                  </div>
+                                ) : (
+                                  <div className="memory-item-detail">
+                                    {row.detailLines.length > 0 ? (
+                                      row.detailLines.map((line, idx) =>
+                                        line.kind === 'heading' ? (
+                                          <div key={idx} className="memory-item-detail-sec">
+                                            {line.text}
+                                          </div>
+                                        ) : (
+                                          <div key={idx} className="memory-item-detail-line">
+                                            • {line.text}
+                                          </div>
+                                        )
+                                      )
+                                    ) : (
+                                      <div className="memory-item-detail-line">{row.body}</div>
+                                    )}
+                                  </div>
+                                )}
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6, fontSize: 11.2, color: 'var(--ds-text-faint)', flexWrap: 'wrap' }}>
+                                  <span className="badge" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                                    {row.kind === 'explicit' ? '手动添加' : '自动提取'}
+                                  </span>
+                                  <span>{formatRelativeTime(row.updatedAt) || '刚刚'}</span>
+                                  {isExpandable && (
+                                    <span className="memory-expand-hint">
+                                      {isExpanded ? (
+                                        <>
+                                          收起 <ChevronUp size={12} />
+                                        </>
+                                      ) : (
+                                        <>
+                                          查看详情 <ChevronDown size={12} />
+                                        </>
+                                      )}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                className="icon-btn danger"
+                                style={{ width: 26, height: 26, flexShrink: 0 }}
+                                disabled={deletingMemoryId === row.id}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void (row.kind === 'explicit'
+                                    ? handleDeleteMemory(row.raw)
+                                    : handleDeleteWikiMemory(row.raw));
+                                }}
+                                title="删除这条记忆"
+                                aria-label="删除这条记忆"
+                              >
+                                {deletingMemoryId === row.id ? (
+                                  <Loader2 size={12} className="spin" />
+                                ) : (
+                                  <Trash2 size={13} />
+                                )}
+                              </button>
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -2651,7 +2754,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ? `v${desktopInfo.version.replace(/^v/i, '')}`
                     : health?.version
                       ? `v${health.version.replace(/^v/i, '')}`
-                      : 'v0.18.0'}
+                      : 'v0.18.1'}
                 </span>
               </div>
 
@@ -2662,12 +2765,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="settings-row">
                     <div className="settings-row-info">
                       <div className="settings-row-label">
-                        当前桌面端版本：v{desktopInfo?.version || '0.18.0'}
+                        当前桌面端版本：v{desktopInfo?.version || '0.18.1'}
                       </div>
-                      <div className="storage-path-sub">
-                        {updateState?.message ||
-                          '发现新版本后可直接下载并原地覆盖升级，聊天记录、知识库与配置全部原样保留。'}
-                      </div>
+                      {updateState &&
+                        updateState.status !== 'idle' &&
+                        updateState.status !== 'up-to-date' &&
+                        updateState.message && (
+                          <div className="storage-path-sub">{updateState.message}</div>
+                        )}
                     </div>
                     <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                       {updateState?.status === 'available' ? (
@@ -2780,7 +2885,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="settings-row">
                     <div className="settings-row-info">
                       <div className="settings-row-label">启动时自动检查更新</div>
-                      <div className="storage-path-sub">打开 Telo 后在后台静默检查更新源是否有新版本</div>
                     </div>
                     <button
                       type="button"
@@ -2802,9 +2906,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="settings-row" style={{ alignItems: 'flex-start', flexDirection: 'column', gap: 8 }}>
                     <div className="settings-row-info">
                       <div className="settings-row-label">更新源地址（默认 GitHub Releases，支持改校内镜像或本机/局域网目录）</div>
-                      <div className="storage-path-sub">
-                        留空默认连接：{updateConfig?.defaultUpdateSource || 'https://github.com/junlong-cloud/telo/releases/latest/download'}；校内或局域网分发可替换为内网 http(s):// 地址或共享目录。
-                      </div>
                     </div>
                     <div style={{ display: 'flex', gap: 6, width: '100%' }}>
                       <input

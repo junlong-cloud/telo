@@ -4111,6 +4111,41 @@ html[data-theme="dark"] .role-sheet .btn.primary:disabled {
   gap: 12px;
   font-size: 12.8px;
   line-height: 1.55;
+  transition: background var(--dur-fast), border-color var(--dur-fast);
+  border: 1px solid transparent;
+}
+.memory-item-row.is-expandable {
+  cursor: pointer;
+}
+.memory-item-row.is-expandable:hover {
+  border-color: var(--ds-border-default);
+}
+.memory-item-detail {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 0.5px dashed var(--ds-border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.memory-item-detail-sec {
+  font-size: 11.4px;
+  font-weight: 620;
+  color: var(--ds-text-muted);
+  margin-top: 2px;
+}
+.memory-item-detail-line {
+  font-size: 12.4px;
+  line-height: 1.6;
+  color: var(--ds-text-secondary);
+  word-break: break-word;
+}
+.memory-expand-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 11.2px;
+  color: var(--ds-text-muted);
 }
 .memory-add-form {
   display: flex;

@@ -390,12 +390,6 @@ export const SettingsImPanel: React.FC<SettingsImPanelProps> = ({
 
   return (
     <div className="telo-im-panel">
-      <div className="telo-im-intro">
-        通过微信官方扫码将手机微信连接到当前 Telo 空间，绑定后无需公网地址即可实时收发对话。
-      </div>
-
-      <div className="telo-im-divider" />
-
       {loading ? (
         <div className="telo-loading-row">
           <Loader2 size={16} className="spin" />

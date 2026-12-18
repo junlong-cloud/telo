@@ -1770,6 +1770,7 @@ export class PiRuntimeManager {
   private readonly childToParentSession = new Map<string, string>();
   private readonly activeChildSessions = new Map<string, Set<string>>();
   private readonly sessionRememberedApprovals = new Map<string, Set<string>>();
+  private readonly forcedThinkingMiniModels = new Set<string>();
 
   private resolveRootSessionId(sessionId: string): string {
     let curr = sessionId;
@@ -6539,10 +6540,11 @@ export class PiRuntimeManager {
 
     const sendOnce = async (
       withThinkingOff: boolean,
-      maxTokens: number
-    ): Promise<{ ok: boolean; status: number; text: string }> => {
+      maxTokens: number,
+      timeoutMs: number
+    ): Promise<{ ok: boolean; status: number; text: string; finishReason?: string; hasReasoning?: boolean }> => {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         if (isAnthropic) {
           const resp = await fetch(`${provider.baseUrl.replace(/\/$/, '')}/v1/messages`, {
@@ -6563,14 +6565,24 @@ export class PiRuntimeManager {
             signal: controller.signal
           });
           if (!resp.ok) return { ok: false, status: resp.status, text: '' };
-          const data = (await resp.json()) as { content?: Array<{ type?: string; text?: string }> };
+          const data = (await resp.json()) as {
+            stop_reason?: string;
+            content?: Array<{ type?: string; text?: string }>;
+          };
           const out = (data.content || [])
             .filter((c) => c.type === 'text' && c.text)
             .map((c) => c.text)
             .join('\n')
             .replace(/<think>[\s\S]*?<\/think>/gi, '')
             .trim();
-          return { ok: Boolean(out), status: resp.status, text: out };
+          const hasReasoning = (data.content || []).some((c) => c.type === 'thinking');
+          return {
+            ok: Boolean(out),
+            status: resp.status,
+            text: out,
+            finishReason: data.stop_reason === 'max_tokens' ? 'length' : data.stop_reason,
+            hasReasoning
+          };
         }
 
         const resp = await fetch(`${provider.baseUrl.replace(/\/$/, '')}/chat/completions`, {
@@ -6592,23 +6604,61 @@ export class PiRuntimeManager {
           signal: controller.signal
         });
         if (!resp.ok) return { ok: false, status: resp.status, text: '' };
-        const data = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> };
-        const out = (data.choices?.[0]?.message?.content || '')
+        const data = (await resp.json()) as {
+          choices?: Array<{
+            finish_reason?: string;
+            message?: { content?: string | null; reasoning_content?: string | null; reasoning?: string | null };
+          }>;
+          usage?: { completion_tokens_details?: { reasoning_tokens?: number } };
+        };
+        const choice = data.choices?.[0];
+        const out = (choice?.message?.content || '')
           .replace(/<think>[\s\S]*?<\/think>/gi, '')
           .trim();
-        return { ok: Boolean(out), status: resp.status, text: out };
+        const hasReasoning = Boolean(
+          choice?.message?.reasoning_content ||
+            choice?.message?.reasoning ||
+            (data.usage?.completion_tokens_details?.reasoning_tokens || 0) > 0
+        );
+        return {
+          ok: Boolean(out),
+          status: resp.status,
+          text: out,
+          finishReason: choice?.finish_reason,
+          hasReasoning
+        };
       } finally {
         clearTimeout(timer);
       }
     };
 
+    const modelCacheKey = `${provider.baseUrl}::${actualModel}`;
+    const forcedThinkingTokens = Math.max(opts.maxTokens, 768);
+    const forcedThinkingTimeout = Math.max(opts.timeoutMs, 12000);
+
     try {
-      const first = await sendOnce(true, opts.maxTokens);
+      if (this.forcedThinkingMiniModels.has(modelCacheKey)) {
+        const direct = await sendOnce(false, forcedThinkingTokens, forcedThinkingTimeout);
+        if (direct.ok && direct.text) {
+          return { text: direct.text, usedModel: actualModel };
+        }
+        return null;
+      }
+
+      const first = await sendOnce(true, opts.maxTokens, opts.timeoutMs);
       if (first.ok && first.text) {
         return { text: first.text, usedModel: actualModel };
       }
-      if (first.status === 400 || first.status === 422 || first.status === 200) {
-        const retry = await sendOnce(false, Math.max(opts.maxTokens, 160));
+      if (first.status === 200 && !first.text) {
+        if (first.finishReason === 'length' || first.hasReasoning) {
+          this.forcedThinkingMiniModels.add(modelCacheKey);
+        }
+        const retry = await sendOnce(false, forcedThinkingTokens, forcedThinkingTimeout);
+        if (retry.ok && retry.text) {
+          return { text: retry.text, usedModel: actualModel };
+        }
+      } else if (first.status === 400 || first.status === 422) {
+        const retry = await sendOnce(false, Math.max(opts.maxTokens, 160), opts.timeoutMs);
         if (retry.ok && retry.text) {
           return { text: retry.text, usedModel: actualModel };
         }
@@ -6682,11 +6732,16 @@ export class PiRuntimeManager {
       cleaned || (attachmentNames.length > 0 ? `分析 ${attachmentNames.slice(0, 2).join('、')}` : '');
     if (!effectiveSource) return null;
 
+    const modelInput =
+      attachmentNames.length > 0 && cleaned
+        ? `附件：${attachmentNames.slice(0, 2).join('、')}\n需求：${cleaned}`
+        : effectiveSource;
+
     const live = await this.callMiniTaskModel(user, {
       preferredModel: rawSetting,
       systemPrompt:
-        '根据用户首条消息提炼一个 6 到 14 字的简洁中文对话标题。只输出标题本身，不要引号、前缀和多余标点。',
-      userContent: effectiveSource.slice(0, 260),
+        '根据用户首条消息提炼一个 6 到 14 字的简洁中文对话标题。只输出标题本身，不要引号、前缀、技能英文名和多余标点。',
+      userContent: modelInput.slice(0, 320),
       temperature: 0.2,
       maxTokens: 64,
       timeoutMs: 8000
@@ -6702,10 +6757,27 @@ export class PiRuntimeManager {
         .replace(/^(?:标题|会话标题|对话标题)\s*[:：]\s*/u, '')
         .replace(/^[「"“'《*#\-•\s]+|[」"”'》.。!！?？*\s]+$/gu, '')
         .trim();
-      if (raw.length >= 2) return raw.slice(0, 20);
+      const isBoilerplateIntro =
+        /^我是(?:混元|DeepSeek|通义|千问|豆包|Kimi|智谱|AI|人工智能|一个)/u.test(raw) ||
+        raw.length > 26;
+      if (raw.length >= 2 && !isBoilerplateIntro) return raw.slice(0, 20);
     }
 
-    const firstClause = effectiveSource.split(/[。！？\n；;，,]/u)[0]?.trim() || effectiveSource;
+    const fallbackClean = effectiveSource
+      .replace(/^(?:@[\u4e00-\u9fa5A-Za-z0-9_.-]+\s*)+/u, '')
+      .replace(/(?:^|\s)\/skill:[a-zA-Z0-9_.-]+\s*/gi, ' ')
+      .replace(
+        /^(?:请)?(?:帮我)?(?:继续)?(?:严格)?(?:使用|调用|按照|按|用)\s*(?:[a-zA-Z0-9]+[-_][a-zA-Z0-9_.-]+\s*(?:技能|规程|规范)?|[a-zA-Z0-9_.-]+\s*(?:技能|规程|规范))[，,：:\s]*/iu,
+        ''
+      )
+      .replace(/^(?:基于|根据|结合|针对|围绕)(?:我)?(?:刚)?(?:上传的|提供的|这份|这个|以下|附件中的)?\s*/u, '')
+      .trim();
+    const fallbackCandidate = fallbackClean || effectiveSource;
+    const clauses = fallbackCandidate
+      .split(/[。！？\n；;，,]/u)
+      .map((c) => c.trim())
+      .filter((c) => c.length >= 4 && !/^(?:使用|调用)\s*[a-zA-Z0-9]+[-_][a-zA-Z0-9_.-]+/i.test(c));
+    const firstClause = clauses[0] || fallbackCandidate;
     return firstClause.length > 16 ? `${firstClause.slice(0, 15)}…` : firstClause;
   }
 

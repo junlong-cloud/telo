@@ -488,24 +488,17 @@ export const SettingsSkillsPanel: React.FC<SettingsSkillsPanelProps> = ({ onNoti
     <div className="wb-skills-panel">
       {/* Top Toolbar */}
       <div className="wb-skills-toprow">
-        <div className="wb-skills-lead">
-          <div className="wb-skills-lead-hint">
-            已启用的内置与自定义技能对全部助手生效（输入{' '}
-            <code className="telo-inline-code">/skill:</code>{' '}
-            可显式调用）。自定义技能保存在独立数据目录，升级 Telo 不会丢失。
-          </div>
+        <div className="wb-search-wrap" style={{ flex: '1 1 200px', maxWidth: 280 }}>
+          <Search size={13} className="wb-search-ico" />
+          <input
+            className="wb-search-input"
+            placeholder="搜索技能..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
         </div>
 
         <div className="wb-skills-top-actions" style={{ flexWrap: 'wrap' }}>
-          <div className="wb-search-wrap">
-            <Search size={13} className="wb-search-ico" />
-            <input
-              className="wb-search-input"
-              placeholder="搜索技能..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </div>
           <span className="badge success">
             已启用 {enabledCount}/{skills.length}
           </span>

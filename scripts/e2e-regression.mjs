@@ -229,17 +229,88 @@ async function main() {
     await page.waitForSelector('.telo-kb-card:has-text("E2E测试教研资料库")', { timeout: 8000 });
     pass('Card-Grid Knowledge Base overview, drill-in, create, note & back');
 
-    // 4. Minimalist Settings -> 个人记忆 (add, search, single delete, clear-all)
+    // 4. Minimalist Settings -> 个人记忆 (add, search, distilled click-to-expand read-only view, single delete, clear-all)
+    // Seed a distilled wiki memory via API to test clean summary + click-to-expand + delete (no edit)
+    await page.evaluate(async () => {
+      await fetch('/api/wiki/pages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: '新能源汽车技术培养方案口径',
+          summary: '核心事实与口径',
+          content:
+            '## 核心事实与口径\n\n- 高职专科新能源汽车技术专业，三年制，总学时 2860 学时。\n- 新增核心课程《800V 高压超充与热管理技术》，实践教学占比 55.06%。\n\n## 最近沉淀备注\n\n- 来源「会话 · 测试1」（2026-12-17）：已完成基准稿核查与框架定稿。',
+          tags: ['培养方案']
+        })
+      });
+    });
     await page.click('button[aria-label="设置"]');
     await page.waitForSelector('.settings-dialog', { timeout: 8000 });
+
+    // Verify red-boxed clutter hints are removed across Settings tabs while keeping KB top intro
+    await page.click('.settings-nav-item:has-text("模型与服务商")');
+    await page.waitForSelector('.telo-scan-card', { timeout: 6000 });
+    await page.waitForTimeout(220);
+    const provText = await page.locator('.settings-content').innerText();
+    assert.equal(provText.includes('填地址和 API key，扫描出能用的模型'), false, 'Providers subhead hint must be removed');
+    assert.equal(provText.includes('给会话起名、预测下一条输入'), false, 'Mini-task subhead hint must be removed');
+    await snap('04a-light-1440-settings-providers.png');
+
+    await page.click('.settings-nav-item:has-text("知识库检索模型")');
+    await page.waitForSelector('.telo-kb-model-grid', { timeout: 6000 });
+    await page.waitForTimeout(220);
+    const kbModelText = await page.locator('.settings-content').innerText();
+    assert.ok(kbModelText.includes('可填写自己的 API Key'), 'KB top intro paragraph must be preserved');
+    assert.equal(kbModelText.includes('把 PDF、Word 和笔记切块转为语义向量'), false, 'Embedding desc must be removed');
+    assert.equal(kbModelText.includes('免费推荐：'), false, 'Free tier note footer must be removed');
+    await snap('04d-light-1440-settings-kb-models.png');
+
+    await page.click('.settings-nav-item:has-text("连接器")');
+    await page.waitForSelector('.telo-conn-section', { timeout: 8000 });
+    await page.waitForTimeout(220);
+    const connText = await page.locator('.settings-content').innerText();
+    assert.equal(connText.includes('接入标准 MCP 远程服务'), false, 'Connectors intro hint must be removed');
+    await snap('04e-light-1440-settings-connectors.png');
+
+    await page.click('.settings-nav-item:has-text("IM 通信")');
+    await page.waitForSelector('.telo-im-list', { timeout: 8000 });
+    await page.waitForTimeout(220);
+    const imText = await page.locator('.settings-content').innerText();
+    assert.equal(imText.includes('通过微信官方扫码将手机微信连接到当前 Telo 空间'), false, 'IM intro hint must be removed');
+    await snap('04f-light-1440-settings-im.png');
+
+    await page.click('.settings-nav-item:has-text("应用与更新")');
+    await page.waitForSelector('.about-hero', { timeout: 6000 });
+    await page.waitForTimeout(220);
+    const aboutText = await page.locator('.settings-content').innerText();
+    assert.equal(aboutText.includes('打开 Telo 后在后台静默检查更新源'), false, 'Auto-check hint must be removed');
+    assert.equal(aboutText.includes('留空默认连接：'), false, 'Update source hint must be removed');
+    await snap('04g-light-1440-settings-about.png');
+
     await page.click('.settings-nav-item:has-text("个人记忆")');
     await page.waitForSelector('.memory-panel-surface', { timeout: 6000 });
+    const memHeadText = await page.locator('.settings-content').innerText();
+    assert.equal(memHeadText.includes('记录你的岗位、课程、格式偏好与已确认口径'), false, 'Memory intro paragraph must be removed');
+    const evMemRow = page.locator('.memory-item-row', { hasText: '新能源汽车技术培养方案口径' });
+    await evMemRow.waitFor({ state: 'visible', timeout: 6000 });
+    const evCollapsedText = await evMemRow.innerText();
+    assert.ok(evCollapsedText.includes('总学时 2860 学时'), 'Distilled memory card must show real summary instead of 核心事实与口径');
+    assert.equal(evCollapsedText.includes('核心事实与口径'), false, 'Collapsed memory summary must not show heading text');
+
+    // Click to expand read-only detail view -> verify bullet points visible & no edit textarea
+    await evMemRow.click();
+    await evMemRow.locator('.memory-item-detail').waitFor({ state: 'visible', timeout: 4000 });
+    assert.ok((await evMemRow.locator('.memory-item-detail').innerText()).includes('800V 高压超充与热管理技术'));
+    assert.equal(await evMemRow.locator('textarea').count(), 0, 'Expanded memory view must be read-only (no edit textarea)');
+    await snap('04-light-1440-settings-memory.png');
+    await evMemRow.click();
+    await page.waitForTimeout(150);
+
     await page.click('.memory-panel-surface button:has-text("添加记忆")');
     await page.locator('.memory-add-form textarea').fill('我主讲《人工智能技术应用》，汇报喜欢先给结论。');
     await page.click('.memory-add-form button:has-text("保存记忆")');
     await page.waitForSelector('.memory-item-row:has-text("人工智能技术应用")', { timeout: 8000 });
-    await page.waitForTimeout(250);
-    await snap('04-light-1440-settings-memory.png');
+    await page.waitForTimeout(200);
 
     // Search filter
     await page.locator('.memory-panel-surface input[placeholder*="搜索个人记忆"]').fill('不存在的关键词XYZ');
@@ -259,6 +330,8 @@ async function main() {
     await page.click('.settings-nav-item:has-text("技能")');
     await page.waitForSelector('.wb-skills-panel', { timeout: 8000 });
     await page.waitForSelector('.wb-skill-card', { timeout: 8000 });
+    const skillsText = await page.locator('.settings-content').innerText();
+    assert.equal(skillsText.includes('已启用的内置与自定义技能对全部助手生效'), false, 'Skills intro hint must be removed');
 
     // Upload a .md skill via modal
     await page.click('.wb-skills-top-actions button:has-text("导入技能")');
