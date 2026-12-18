@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  ActiveRunSummaryDTO,
   BotAvatarStyle,
   BotDTO,
   BrowserStateDTO,
+  ChannelAttachmentDTO,
   ChannelMessageDTO,
   ChatChannelDTO,
   ClarityRequestDTO,
@@ -61,6 +63,7 @@ import { ApprovalCard } from './ChatWorkspace';
 import { ClarityCard } from './ClarityCard';
 import { FileTypeIcon, getNormalizedExt, isImageExt } from './FileTypeIcon';
 import { RichMarkdown } from './RichMarkdown';
+import { DeliverableFilesCard } from './DeliverableFilesCard';
 import { KbSourcesBar, type CitationClickTarget } from './KbSourcesBar';
 import {
   copyCleanMessageText,
@@ -70,6 +73,8 @@ import {
   WorkingStatusBar
 } from './WorkingStatusBar';
 import { AttachmentTray } from './AttachmentTray';
+import { AttachmentIntentPills, ChatDragDropOverlay } from './AttachmentIntentPills';
+import { notifyDesktop } from '../utils/desktop';
 import {
   isSteerToolEvent,
   PromptQueueBar,
@@ -88,6 +93,7 @@ import {
   type ChatAttachmentItem
 } from '../utils/attachments';
 import { formatRelativeTime } from '../utils/format';
+import { resolveMessageDeliverables } from '../utils/deliverables';
 
 interface MessagesViewProps {
   user: UserDTO;
@@ -116,6 +122,8 @@ interface MessagesViewProps {
   onOpenTaskSession?: (sessionId: string) => void;
   onClickCitation?: (target: CitationClickTarget) => void;
   onClickFileRef?: (fileName: string, projectId?: string | null) => void;
+  onPreviewDeliverable?: (att: ChannelAttachmentDTO, fallbackProjectId?: string | null) => void;
+  onOpenDeliverableFolder?: (att: ChannelAttachmentDTO, fallbackProjectId?: string | null) => void | Promise<void>;
   onWikiChanged?: () => Promise<void>;
   onWorkspaceUpdated?: (scopes: WorkspaceUpdateScope[]) => Promise<void> | void;
   onNotify: (msg: string, type?: 'info' | 'error') => void;
@@ -213,6 +221,8 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   onOpenTaskSession,
   onClickCitation,
   onClickFileRef,
+  onPreviewDeliverable,
+  onOpenDeliverableFolder,
   onWikiChanged,
   onWorkspaceUpdated,
   onNotify
@@ -346,6 +356,9 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   const [groupInfoOpen, setGroupInfoOpen] = useState(false);
 
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const [activeRunsByChannel, setActiveRunsByChannel] = useState<Record<string, ActiveRunSummaryDTO>>({});
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const dragDepthRef = useRef(0);
   const messagesFetchSeqRef = useRef(0);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const attachRef = useRef<HTMLInputElement | null>(null);
@@ -359,7 +372,21 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     [channels, activeChannelId]
   );
 
-  const isStreaming = Boolean(activeChannel && streamingChannelId === activeChannel.id);
+  const activeChannelRunInfo = activeChannel ? activeRunsByChannel[activeChannel.id] ?? null : null;
+  const isStreaming = Boolean(
+    activeChannel && (streamingChannelId === activeChannel.id || activeChannelRunInfo)
+  );
+
+  // Detach local SSE readers on unmount WITHOUT aborting server-side background runs
+  useEffect(() => {
+    const controllers = abortControllersRef.current;
+    return () => {
+      for (const ac of controllers.values()) {
+        ac.abort();
+      }
+      controllers.clear();
+    };
+  }, []);
 
   const clearCelebrateTimer = () => {
     if (completeSmileTimerRef.current !== null) {
@@ -424,6 +451,263 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     }
   }, [draftPrompt, onConsumeDraftPrompt]);
 
+  const buildChannelStreamHandlers = (
+    targetChannel: ChatChannelDTO,
+    promptTextForPredict: string,
+    onCompletedFlag: () => void
+  ) => {
+    const isViewingTarget = () => activeChannelIdRef.current === targetChannel.id;
+    const clearRunBadge = () => {
+      setActiveRunsByChannel((prev) => {
+        if (!prev[targetChannel.id]) return prev;
+        const next = { ...prev };
+        delete next[targetChannel.id];
+        return next;
+      });
+    };
+
+    return {
+      onRunQueued: (ev: { runId: string; queuePosition: number; maxConcurrent: number; message: string }) => {
+        setActiveRunsByChannel((prev) => ({
+          ...prev,
+          [targetChannel.id]: {
+            runId: ev.runId,
+            scopeType: 'channel',
+            scopeId: targetChannel.id,
+            status: 'queued',
+            queuePosition: ev.queuePosition,
+            startedAt: Date.now()
+          }
+        }));
+      },
+      onRunStarted: (ev: { runId: string }) => {
+        setActiveRunsByChannel((prev) => ({
+          ...prev,
+          [targetChannel.id]: {
+            runId: ev.runId,
+            scopeType: 'channel',
+            scopeId: targetChannel.id,
+            status: 'running',
+            queuePosition: 0,
+            startedAt: prev[targetChannel.id]?.startedAt || Date.now()
+          }
+        }));
+      },
+      onStreamIdle: () => {
+        clearRunBadge();
+      },
+      onMessagesReplaced: ({ removedIds }: { removedIds: string[] }) => {
+        if (!isViewingTarget()) return;
+        if (removedIds && removedIds.length > 0) {
+          const rm = new Set(removedIds);
+          setMessages((prev) => prev.filter((x) => !rm.has(x.id)));
+        }
+      },
+      onUserMessage: (msg: ChannelMessageDTO) => {
+        if (!isViewingTarget()) return;
+        setMessages((prev) => (prev.some((x) => x.id === msg.id) ? prev : [...prev, msg]));
+      },
+      onBotStart: (info: { botId: string; botName: string; avatarStyle: string; avatarText: string }) => {
+        if (!isViewingTarget()) return;
+        setStreamingBot({
+          botName: info.botName,
+          avatarStyle: (info.avatarStyle as BotAvatarStyle) || 'bot-blue',
+          avatarText: info.avatarText || info.botName.slice(0, 1)
+        });
+        setStreamingContent('');
+        setStreamingTools([]);
+        setStreamingDelegates([]);
+      },
+      onDelta: ({ text: chunk }: { text: string }) => {
+        if (!isViewingTarget()) return;
+        setStreamingContent((prev) => prev + chunk);
+      },
+      onToolStart: (ev: { toolCallId: string; toolName: string; summary: string }) => {
+        if (!isViewingTarget()) return;
+        setStreamingTools((prev) =>
+          prev.some((t) => t.toolCallId === ev.toolCallId) ? prev : [...prev, { ...ev, status: 'running' }]
+        );
+      },
+      onToolEnd: (ev: {
+        toolCallId: string;
+        toolName: string;
+        status: 'done' | 'rejected' | 'error';
+        resultPreview: string;
+        citations?: ToolEventDTO['citations'];
+      }) => {
+        if (!isViewingTarget()) return;
+        setStreamingTools((prev) =>
+          prev.map((t) =>
+            t.toolCallId === ev.toolCallId
+              ? { ...t, status: ev.status, resultPreview: ev.resultPreview, ...(ev.citations ? { citations: ev.citations } : {}) }
+              : t
+          )
+        );
+      },
+      onDelegateStart: (d: {
+        botId: string;
+        botName: string;
+        avatarStyle: string;
+        task: string;
+        channelId?: string;
+        channelName?: string;
+      }) => {
+        if (!isViewingTarget()) return;
+        setStreamingDelegates((prev) => [
+          ...prev,
+          {
+            runId: `tmp_${Date.now()}_${prev.length}`,
+            botId: d.botId,
+            botName: d.botName,
+            avatarStyle: (d.avatarStyle as BotAvatarStyle) || 'bot-blue',
+            task: d.task,
+            status: 'running',
+            durationMs: 0,
+            summary: '正在执行中…',
+            channelId: d.channelId,
+            channelName: d.channelName,
+            currentStep: '正在接手并分析任务…'
+          }
+        ]);
+      },
+      onDelegateProgress: (ev: { botId?: string; botName?: string; channelId?: string; step: string }) => {
+        if (!isViewingTarget()) return;
+        setStreamingDelegates((prev) => {
+          const idx = prev.findIndex((x) => x.botId === ev.botId && x.status === 'running');
+          if (idx < 0) return prev;
+          const copy = [...prev];
+          copy[idx] = { ...copy[idx]!, currentStep: ev.step };
+          return copy;
+        });
+      },
+      onDelegateEnd: (trace: DelegateTraceItemDTO) => {
+        if (!isViewingTarget()) return;
+        setStreamingDelegates((prev) => {
+          const idx = prev.findIndex((x) => x.botId === trace.botId && x.status === 'running');
+          if (idx >= 0) {
+            const copy = [...prev];
+            copy[idx] = trace;
+            return copy;
+          }
+          return [...prev, trace];
+        });
+      },
+      onClarityRequired: (clarity: ClarityRequestDTO) => {
+        void notifyDesktop({
+          title: `${targetChannel.name} 需要你拍板`,
+          body: clarity.title || '有待确认的口径问题，点此回工作台查看',
+          channelId: targetChannel.id
+        });
+        if (!isViewingTarget()) return;
+        setStreamingClarities((prev) => (prev.some((c) => c.id === clarity.id) ? prev : [...prev, clarity]));
+      },
+      onClarityResolved: (ev: {
+        clarityId: string;
+        status: 'submitted' | 'skipped';
+        answers?: Record<string, string[]>;
+        customNotes?: Record<string, string>;
+      }) => {
+        if (!isViewingTarget()) return;
+        setStreamingClarities((prev) =>
+          prev.map((c) =>
+            c.id === ev.clarityId
+              ? { ...c, status: ev.status, answers: ev.answers, customNotes: ev.customNotes }
+              : c
+          )
+        );
+      },
+      onApprovalRequired: (approval: ToolApprovalDTO) => {
+        void notifyDesktop({
+          title: `${targetChannel.name} 等待权限确认`,
+          body: approval.summary || '助手请求确认一项操作，点此回工作台放行',
+          channelId: targetChannel.id
+        });
+        if (!isViewingTarget()) return;
+        setStreamingApprovals((prev) => (prev.some((a) => a.id === approval.id) ? prev : [...prev, approval]));
+      },
+      onApprovalResolved: (ev: { approvalId: string; decision: 'approved' | 'rejected' }) => {
+        if (!isViewingTarget()) return;
+        setStreamingApprovals((prev) =>
+          prev.map((a) => (a.id === ev.approvalId ? { ...a, status: ev.decision } : a))
+        );
+      },
+      onWikiNotice: () => {
+        void onWikiChanged?.();
+      },
+      onProjectFilesChanged: ({ projectId }: { projectId: string }) => {
+        onProjectFilesChanged(projectId);
+      },
+      onWorkspaceUpdated: (payload: { scopes?: WorkspaceUpdateScope[] }) => {
+        const scopes = Array.isArray(payload?.scopes) ? payload.scopes : [];
+        if (scopes.length === 0) return;
+        if (onWorkspaceUpdated) {
+          void onWorkspaceUpdated(scopes);
+        } else {
+          if (scopes.includes('bots') || scopes.includes('channels')) {
+            void onChannelsChanged();
+          }
+          if (scopes.includes('wiki')) {
+            void onWikiChanged?.();
+          }
+        }
+      },
+      onBrowserUpdated: (state: BrowserStateDTO) => {
+        onBrowserUpdated?.(state);
+      },
+      onBotDone: (msg: ChannelMessageDTO) => {
+        const plainExcerpt = stripAttachmentMarkerForPreview(msg.content)
+          .replace(/[#>*`\s]+/g, ' ')
+          .trim()
+          .slice(0, 90);
+        void notifyDesktop({
+          title: `${msg.senderName || targetChannel.name} 已完成回复`,
+          body: plainExcerpt || '任务已执行完毕，点此查看交付成果',
+          channelId: targetChannel.id
+        });
+        if (!isViewingTarget()) return;
+        setMessages((prev) => (prev.some((x) => x.id === msg.id) ? prev : [...prev, msg]));
+        setStreamingContent('');
+        setStreamingTools([]);
+        setStreamingDelegates([]);
+        clearCelebrateTimer();
+        const doneCid = targetChannel.id;
+        setJustCompletedChannelId(doneCid);
+        completeSmileTimerRef.current = window.setTimeout(() => {
+          completeSmileTimerRef.current = null;
+          setJustCompletedChannelId((cur) => (cur === doneCid ? null : cur));
+        }, 2200);
+        if (predictNextInput && promptTextForPredict && msg.content.trim()) {
+          const targetChannelId = targetChannel.id;
+          const reqSeq = ++predictSeqRef.current;
+          void api
+            .predictNextInput({ userText: promptTextForPredict, assistantText: msg.content })
+            .then((r) => {
+              if (
+                reqSeq === predictSeqRef.current &&
+                activeChannelIdRef.current === targetChannelId &&
+                !inputTextRef.current.trim() &&
+                r.prediction
+              ) {
+                setPredictedNext(r.prediction);
+              }
+            })
+            .catch(() => {});
+        }
+      },
+      onDone: async () => {
+        onCompletedFlag();
+        clearRunBadge();
+        await onChannelsChanged();
+      },
+      onError: ({ message }: { message: string }) => {
+        clearRunBadge();
+        if (!isViewingTarget()) return;
+        clearCelebrateTimer();
+        setChannelStreamError(message || '模型响应出错，请检查模型服务商配置');
+      }
+    };
+  };
+
   useEffect(() => {
     // Switching channel MUST invalidate any in-flight prediction & stale message loads from previous channel
     predictSeqRef.current += 1;
@@ -431,21 +715,96 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     setPredictedNext('');
     setChannelStreamError(null);
     clearCelebrateTimer();
+
+    // Detach local readers for other channels (never aborts server background runs) so returning replays cleanly
+    for (const [cid, controller] of Array.from(abortControllersRef.current.entries())) {
+      if (cid !== activeChannel?.id) {
+        controller.abort();
+        abortControllersRef.current.delete(cid);
+      }
+    }
+    if (streamingChannelIdRef.current && streamingChannelIdRef.current !== activeChannel?.id) {
+      setStreamingChannelId(null);
+      setStreamingBot(null);
+      setStreamingContent('');
+      setStreamingTools([]);
+      setStreamingStepsExpanded(false);
+      setStreamingDelegates([]);
+      setStreamingClarities([]);
+      setStreamingApprovals([]);
+    }
+
     if (!activeChannel) {
       setMessages([]);
       setLoadingMsgs(false);
       return;
     }
-    const targetCid = activeChannel.id;
+    const targetChannel = activeChannel;
+    const targetCid = targetChannel.id;
     setReplyToMsg(null);
     setBtwState(null);
     setGroupInfoOpen(false);
     setLoadingMsgs(true);
-    void api
-      .listChannelMessages(targetCid)
-      .then((res) => {
+    void Promise.all([
+      api.listChannelMessages(targetCid),
+      api.listActiveChannelRuns().catch(() => ({ runs: [] as ActiveRunSummaryDTO[] }))
+    ])
+      .then(([msgRes, runRes]) => {
         if (reqSeq !== messagesFetchSeqRef.current || activeChannelIdRef.current !== targetCid) return;
-        setMessages(res.messages);
+        setMessages(msgRes.messages);
+        const runMap: Record<string, ActiveRunSummaryDTO> = {};
+        for (const r of runRes.runs) {
+          runMap[r.scopeId] = r;
+        }
+        setActiveRunsByChannel(runMap);
+
+        const activeRun = runMap[targetCid];
+        if (activeRun && !abortControllersRef.current.has(targetCid)) {
+          const ac = new AbortController();
+          abortControllersRef.current.set(targetCid, ac);
+          setStreamingChannelId(targetCid);
+          setStreamingBot(null);
+          setStreamingContent('');
+          setStreamingTools([]);
+          setStreamingStepsExpanded(false);
+          setStreamingDelegates([]);
+          setStreamingClarities([]);
+          setStreamingApprovals([]);
+          let reattachedDone = false;
+          const handlers = buildChannelStreamHandlers(targetChannel, '', () => {
+            reattachedDone = true;
+          });
+          void api
+            .attachChannelStream(targetCid, 0, handlers, ac.signal)
+            .catch((err) => {
+              if ((err as { name?: string })?.name !== 'AbortError' && activeChannelIdRef.current === targetCid) {
+                setChannelStreamError(err instanceof ApiError ? err.message : '恢复后台任务连接失败');
+              }
+            })
+            .finally(() => {
+              if (abortControllersRef.current.get(targetCid) === ac) {
+                abortControllersRef.current.delete(targetCid);
+              }
+              if (streamingChannelIdRef.current === targetCid) {
+                setStreamingChannelId(null);
+                setStreamingBot(null);
+                setStreamingContent('');
+                setStreamingTools([]);
+                setStreamingStepsExpanded(false);
+                setStreamingDelegates([]);
+                setStreamingClarities([]);
+                setStreamingApprovals([]);
+              }
+              if (reattachedDone && activeChannelIdRef.current === targetCid) {
+                void api
+                  .listChannelMessages(targetCid)
+                  .then((latest) => {
+                    if (activeChannelIdRef.current === targetCid) setMessages(latest.messages);
+                  })
+                  .catch(() => {});
+              }
+            });
+        }
       })
       .catch((err) => {
         if (reqSeq !== messagesFetchSeqRef.current || activeChannelIdRef.current !== targetCid) return;
@@ -726,13 +1085,22 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     }
   };
 
-  const handleResolveApproval = async (approvalId: string, decision: 'approved' | 'rejected') => {
+  const handleResolveApproval = async (
+    approvalId: string,
+    decision: 'approved' | 'rejected',
+    rememberForSession = false
+  ) => {
     setResolvingApprovalId(approvalId);
     try {
-      await api.resolveApproval(approvalId, decision);
+      await api.resolveApproval(approvalId, decision, rememberForSession);
       setStreamingApprovals((prev) =>
-        prev.map((a) => (a.id === approvalId ? { ...a, status: decision } : a))
+        prev.map((a) =>
+          a.id === approvalId ? { ...a, status: decision, rememberedForSession: rememberForSession } : a
+        )
       );
+      if (decision === 'approved' && rememberForSession) {
+        onNotify('已同意并在本会话自动放行同类操作');
+      }
     } catch (err) {
       onNotify(err instanceof ApiError ? err.message : '提交权限确认失败', 'error');
     } finally {
@@ -827,13 +1195,22 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     regenerate = false
   ) => {
     const uploadedAttachments: ChatAttachmentItem[] = [];
+    const syncedProjectIds = new Set<string>();
     if (!regenerate) {
+      const uploadHints = {
+        channelId: targetChannel.id,
+        projectId: targetChannel.projectId || null,
+        botId: targetChannel.memberBotIds?.[0] || null
+      };
       for (const item of stagedAttachments) {
         if (item.rawFile && !item.attachmentId) {
           try {
-            const { attachment } = await api.uploadChatAttachment(item.rawFile);
+            const { attachment } = await api.uploadChatAttachment(item.rawFile, uploadHints);
             if (item.previewUrl?.startsWith('blob:')) {
               URL.revokeObjectURL(item.previewUrl);
+            }
+            if (attachment.syncedProjectId) {
+              syncedProjectIds.add(attachment.syncedProjectId);
             }
             uploadedAttachments.push({
               id: item.id,
@@ -843,7 +1220,9 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
               mimeType: attachment.mimeType,
               sizeBytes: attachment.sizeBytes,
               isImage: attachment.isImage,
-              previewUrl: attachment.isImage ? attachment.rawUrl : undefined
+              previewUrl: attachment.isImage ? attachment.rawUrl : undefined,
+              ...(attachment.syncedProjectId ? { projectId: attachment.syncedProjectId } : {}),
+              ...(attachment.syncedFileId ? { fileId: attachment.syncedFileId } : {})
             });
           } catch (err) {
             onNotify(err instanceof ApiError ? err.message : `上传附件「${item.name}」失败`, 'error');
@@ -852,6 +1231,9 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
         } else {
           uploadedAttachments.push(item);
         }
+      }
+      for (const pid of syncedProjectIds) {
+        onProjectFilesChanged(pid);
       }
     }
 
@@ -874,6 +1256,17 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     setStreamingClarities([]);
     setStreamingApprovals([]);
     setStreamingBot(null);
+    setActiveRunsByChannel((prev) => ({
+      ...prev,
+      [targetChannel.id]: {
+        runId: `pending_${Date.now()}`,
+        scopeType: 'channel',
+        scopeId: targetChannel.id,
+        status: 'running',
+        queuePosition: 0,
+        startedAt: Date.now()
+      }
+    }));
 
     const ac = new AbortController();
     abortControllersRef.current.set(targetChannel.id, ac);
@@ -886,183 +1279,20 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
         regenerate
           ? { content: '', regenerate: true }
           : { content: outgoingContent, replyToMessageId: quotedId },
-        {
-          onMessagesReplaced: ({ removedIds }) => {
-            if (!isViewingTarget()) return;
-            if (removedIds && removedIds.length > 0) {
-              const rm = new Set(removedIds);
-              setMessages((prev) => prev.filter((x) => !rm.has(x.id)));
-            }
-          },
-          onUserMessage: (msg) => {
-            if (!isViewingTarget()) return;
-            setMessages((prev) => (prev.some((x) => x.id === msg.id) ? prev : [...prev, msg]));
-          },
-          onBotStart: (info) => {
-            if (!isViewingTarget()) return;
-            setStreamingBot({
-              botName: info.botName,
-              avatarStyle: (info.avatarStyle as BotAvatarStyle) || 'bot-blue',
-              avatarText: info.avatarText || info.botName.slice(0, 1)
-            });
-            setStreamingContent('');
-            setStreamingTools([]);
-            setStreamingDelegates([]);
-          },
-          onDelta: ({ text: chunk }) => {
-            if (!isViewingTarget()) return;
-            setStreamingContent((prev) => prev + chunk);
-          },
-          onToolStart: (ev) => {
-            if (!isViewingTarget()) return;
-            setStreamingTools((prev) =>
-              prev.some((t) => t.toolCallId === ev.toolCallId) ? prev : [...prev, { ...ev, status: 'running' }]
-            );
-          },
-          onToolEnd: (ev) => {
-            if (!isViewingTarget()) return;
-            setStreamingTools((prev) =>
-              prev.map((t) =>
-                t.toolCallId === ev.toolCallId
-                  ? { ...t, status: ev.status, resultPreview: ev.resultPreview, ...(ev.citations ? { citations: ev.citations } : {}) }
-                  : t
-              )
-            );
-          },
-          onDelegateStart: (d) => {
-            if (!isViewingTarget()) return;
-            setStreamingDelegates((prev) => [
-              ...prev,
-              {
-                runId: `tmp_${Date.now()}_${prev.length}`,
-                botId: d.botId,
-                botName: d.botName,
-                avatarStyle: (d.avatarStyle as BotAvatarStyle) || 'bot-blue',
-                task: d.task,
-                status: 'running',
-                durationMs: 0,
-                summary: '正在执行中…',
-                channelId: d.channelId,
-                channelName: d.channelName,
-                currentStep: '正在接手并分析任务…'
-              }
-            ]);
-          },
-          onDelegateProgress: (ev) => {
-            if (!isViewingTarget()) return;
-            setStreamingDelegates((prev) => {
-              const idx = prev.findIndex((x) => x.botId === ev.botId && x.status === 'running');
-              if (idx < 0) return prev;
-              const copy = [...prev];
-              copy[idx] = { ...copy[idx]!, currentStep: ev.step };
-              return copy;
-            });
-          },
-          onDelegateEnd: (trace) => {
-            if (!isViewingTarget()) return;
-            setStreamingDelegates((prev) => {
-              const idx = prev.findIndex((x) => x.botId === trace.botId && x.status === 'running');
-              if (idx >= 0) {
-                const copy = [...prev];
-                copy[idx] = trace;
-                return copy;
-              }
-              return [...prev, trace];
-            });
-          },
-          onClarityRequired: (clarity) => {
-            if (!isViewingTarget()) return;
-            setStreamingClarities((prev) => (prev.some((c) => c.id === clarity.id) ? prev : [...prev, clarity]));
-          },
-          onClarityResolved: (ev) => {
-            if (!isViewingTarget()) return;
-            setStreamingClarities((prev) =>
-              prev.map((c) =>
-                c.id === ev.clarityId
-                  ? { ...c, status: ev.status, answers: ev.answers, customNotes: ev.customNotes }
-                  : c
-              )
-            );
-          },
-          onApprovalRequired: (approval) => {
-            if (!isViewingTarget()) return;
-            setStreamingApprovals((prev) => (prev.some((a) => a.id === approval.id) ? prev : [...prev, approval]));
-          },
-          onApprovalResolved: (ev) => {
-            if (!isViewingTarget()) return;
-            setStreamingApprovals((prev) =>
-              prev.map((a) => (a.id === ev.approvalId ? { ...a, status: ev.decision } : a))
-            );
-          },
-          onWikiNotice: () => {
-            void onWikiChanged?.();
-          },
-          onProjectFilesChanged: ({ projectId }) => {
-            onProjectFilesChanged(projectId);
-          },
-          onWorkspaceUpdated: (payload) => {
-            const scopes = Array.isArray(payload?.scopes) ? payload.scopes : [];
-            if (scopes.length === 0) return;
-            if (onWorkspaceUpdated) {
-              void onWorkspaceUpdated(scopes);
-            } else {
-              if (scopes.includes('bots') || scopes.includes('channels')) {
-                void onChannelsChanged();
-              }
-              if (scopes.includes('wiki')) {
-                void onWikiChanged?.();
-              }
-            }
-          },
-          onBrowserUpdated: (state) => {
-            onBrowserUpdated?.(state);
-          },
-          onBotDone: (msg) => {
-            if (!isViewingTarget()) return;
-            setMessages((prev) => (prev.some((x) => x.id === msg.id) ? prev : [...prev, msg]));
-            setStreamingContent('');
-            setStreamingTools([]);
-            setStreamingDelegates([]);
-            clearCelebrateTimer();
-            const doneCid = targetChannel.id;
-            setJustCompletedChannelId(doneCid);
-            completeSmileTimerRef.current = window.setTimeout(() => {
-              completeSmileTimerRef.current = null;
-              setJustCompletedChannelId((cur) => (cur === doneCid ? null : cur));
-            }, 2200);
-            if (predictNextInput && msg.content.trim()) {
-              const targetChannelId = targetChannel.id;
-              const reqSeq = ++predictSeqRef.current;
-              void api
-                .predictNextInput({ userText: text, assistantText: msg.content })
-                .then((r) => {
-                  if (
-                    reqSeq === predictSeqRef.current &&
-                    activeChannelIdRef.current === targetChannelId &&
-                    !inputTextRef.current.trim() &&
-                    r.prediction
-                  ) {
-                    setPredictedNext(r.prediction);
-                  }
-                })
-                .catch(() => {});
-            }
-          },
-          onDone: async () => {
-            completedNormally = true;
-            await onChannelsChanged();
-          },
-          onError: ({ message }) => {
-            if (!isViewingTarget()) return;
-            clearCelebrateTimer();
-            setChannelStreamError(message || '模型响应出错，请检查模型服务商配置');
-          }
-        },
+        buildChannelStreamHandlers(targetChannel, text, () => {
+          completedNormally = true;
+        }),
         ac.signal
       );
     } catch (err) {
       if ((err as { name?: string })?.name !== 'AbortError') {
         const msg = err instanceof ApiError ? err.message : '发送消息失败';
+        setActiveRunsByChannel((prev) => {
+          if (!prev[targetChannel.id]) return prev;
+          const next = { ...prev };
+          delete next[targetChannel.id];
+          return next;
+        });
         if (isViewingTarget()) {
           clearCelebrateTimer();
           setChannelStreamError(msg);
@@ -1148,11 +1378,19 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     setSteeringQueueId(item.id);
     try {
       const uploadedAttachments: ChatAttachmentItem[] = [];
+      const uploadHints = {
+        channelId: activeChannel.id,
+        projectId: activeChannel.projectId || null,
+        botId: activeChannel.memberBotIds?.[0] || null
+      };
       for (const att of item.attachments) {
         if (att.rawFile && !att.attachmentId) {
-          const { attachment } = await api.uploadChatAttachment(att.rawFile);
+          const { attachment } = await api.uploadChatAttachment(att.rawFile, uploadHints);
           if (att.previewUrl?.startsWith('blob:')) {
             URL.revokeObjectURL(att.previewUrl);
+          }
+          if (attachment.syncedProjectId) {
+            onProjectFilesChanged(attachment.syncedProjectId);
           }
           uploadedAttachments.push({
             id: att.id,
@@ -1162,7 +1400,9 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
             mimeType: attachment.mimeType,
             sizeBytes: attachment.sizeBytes,
             isImage: attachment.isImage,
-            previewUrl: attachment.isImage ? attachment.rawUrl : undefined
+            previewUrl: attachment.isImage ? attachment.rawUrl : undefined,
+            ...(attachment.syncedProjectId ? { projectId: attachment.syncedProjectId } : {}),
+            ...(attachment.syncedFileId ? { fileId: attachment.syncedFileId } : {})
           });
         } else {
           uploadedAttachments.push(att);
@@ -1476,8 +1716,45 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
         />
       </aside>
 
-      {/* Main Chat Canvas (Mira Fig 1 clean rounded card!) */}
-      <div className="telo-msg-main">
+      {/* Main Chat Canvas (Mira Fig 1 clean rounded card + full-pane drag & drop upload!) */}
+      <div
+        className={`telo-msg-main ${isDraggingFiles ? 'is-drag-over' : ''}`}
+        onDragEnter={(e) => {
+          if (!activeChannel) return;
+          if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+            e.preventDefault();
+            dragDepthRef.current += 1;
+            setIsDraggingFiles(true);
+          }
+        }}
+        onDragOver={(e) => {
+          if (!activeChannel) return;
+          if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+          }
+        }}
+        onDragLeave={(e) => {
+          if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+            dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+            if (dragDepthRef.current === 0) setIsDraggingFiles(false);
+          }
+        }}
+        onDrop={(e) => {
+          dragDepthRef.current = 0;
+          setIsDraggingFiles(false);
+          if (!activeChannel) return;
+          const dropped = Array.from(e.dataTransfer?.files || []);
+          if (dropped.length > 0) {
+            e.preventDefault();
+            void handleAttachFile(dropped);
+          }
+        }}
+      >
+        <ChatDragDropOverlay
+          visible={isDraggingFiles}
+          targetLabel={activeChannel?.projectName || activeChannel?.name}
+        />
         {!activeChannel ? (
           <div className="telo-empty-card" style={{ margin: 32 }}>
             选择一个助手或工作群开始对话
@@ -1784,52 +2061,35 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                                 <KbSourcesBar toolEvents={m.toolEvents} onClickSource={onClickCitation} />
                               )}
 
-                              {m.attachments && m.attachments.length > 0 && (
-                                <div className="telo-att-list">
-                                  {m.attachments.map((att, idx) => {
-                                    const extNorm = getNormalizedExt(att.name, att.ext);
-                                    const rawUrl =
-                                      att.projectId && att.fileId && isImageExt(extNorm)
-                                        ? `/api/projects/${encodeURIComponent(att.projectId)}/files/${encodeURIComponent(att.fileId)}/raw`
-                                        : undefined;
-                                    const dlUrl =
-                                      att.projectId && att.fileId
-                                        ? api.getProjectFileDownloadUrl(att.projectId, att.fileId)
-                                        : null;
-                                    return (
-                                      <div key={idx} className="telo-att-card rich">
-                                        <FileTypeIcon name={att.name} ext={att.ext} size={32} previewUrl={rawUrl} />
-                                        <div className="telo-att-meta">
-                                          <strong title={att.name}>{att.name}</strong>
-                                          <small>{extNorm ? extNorm.toUpperCase() : 'FILE'}</small>
-                                        </div>
-                                        <div className="telo-att-actions">
-                                          {att.projectId && (
-                                            <button
-                                              type="button"
-                                              className="btn xs ghost"
-                                              title="预览或打开所在项目目录"
-                                              onClick={() => onOpenProjectPanel(att.projectId!, att.name)}
-                                            >
-                                              <Eye size={12} /> 预览
-                                            </button>
-                                          )}
-                                          {dlUrl && (
-                                            <a
-                                              href={dlUrl}
-                                              download={att.name}
-                                              className="btn xs ghost"
-                                              title="下载文件"
-                                            >
-                                              <Download size={12} /> 下载
-                                            </a>
-                                          )}
-                                        </div>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              )}
+                              {!isUser && (() => {
+                                const deliverables = resolveMessageDeliverables({
+                                  attachments: m.attachments,
+                                  toolEvents: m.toolEvents,
+                                  fallbackProjectId: activeChannel.projectId
+                                });
+                                if (deliverables.length === 0) return null;
+                                return (
+                                  <DeliverableFilesCard
+                                    attachments={deliverables}
+                                    fallbackProjectId={activeChannel.projectId}
+                                    onPreview={(att, pid) => {
+                                      if (onPreviewDeliverable) {
+                                        onPreviewDeliverable(att, pid);
+                                      } else if (att.projectId || pid) {
+                                        onOpenProjectPanel((att.projectId || pid)!, att.name, att.fileId);
+                                      }
+                                    }}
+                                    onOpenFolder={(att, pid) => {
+                                      if (onOpenDeliverableFolder) {
+                                        return onOpenDeliverableFolder(att, pid);
+                                      }
+                                      const targetPid = att.projectId || pid;
+                                      if (targetPid) onOpenProjectPanel(targetPid);
+                                    }}
+                                    onNotify={onNotify}
+                                  />
+                                );
+                              })()}
 
                               {!isUser && m.wikiNotices && m.wikiNotices.length > 0 && (
                                 <div className="telo-wiki-notice-stack">
@@ -2330,23 +2590,50 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                     </div>
                   )}
 
+                  {activeChannelRunInfo?.status === 'queued' && (
+                    <div className="run-queued-banner" role="status">
+                      <Loader2 size={13} className="spin" />
+                      <span>
+                        当前已有 3 个后台任务并行执行，本对话排在第 {activeChannelRunInfo.queuePosition || 1} 位，前序任务结束后会自动开工…
+                      </span>
+                    </div>
+                  )}
+
                   <div className="telo-msg-composer">
                     {pendingAttachments.length > 0 && (
-                      <AttachmentTray
-                        attachments={pendingAttachments}
-                        removable
-                        onRemove={(id) =>
-                          setPendingAttachments((prev) => {
-                            const target = prev.find((item) => item.id === id);
-                            if (target?.previewUrl?.startsWith('blob:')) {
-                              URL.revokeObjectURL(target.previewUrl);
-                            }
-                            return prev.filter((item) => item.id !== id);
-                          })
-                        }
-                        onClickFile={handleOpenAttachmentFile}
-                        onClickImage={handlePreviewAttachmentImage}
-                      />
+                      <>
+                        <AttachmentTray
+                          attachments={pendingAttachments}
+                          removable
+                          onRemove={(id) =>
+                            setPendingAttachments((prev) => {
+                              const target = prev.find((item) => item.id === id);
+                              if (target?.previewUrl?.startsWith('blob:')) {
+                                URL.revokeObjectURL(target.previewUrl);
+                              }
+                              return prev.filter((item) => item.id !== id);
+                            })
+                          }
+                          onClickFile={handleOpenAttachmentFile}
+                          onClickImage={handlePreviewAttachmentImage}
+                        />
+                        {!inputText.trim() && (
+                          <AttachmentIntentPills
+                            attachments={pendingAttachments}
+                            disabled={isStreaming}
+                            onSelectIntent={(prompt) => {
+                              if (!activeChannel) return;
+                              void sendChannelPrompt(
+                                activeChannel,
+                                prompt,
+                                pendingAttachments,
+                                replyToMsg?.id || null,
+                                true
+                              );
+                            }}
+                          />
+                        )}
+                      </>
                     )}
                     <textarea
                       ref={composerRef}
@@ -2495,6 +2782,13 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                             onClick={() => {
                               abortControllersRef.current.get(activeChannel.id)?.abort();
                               abortControllersRef.current.delete(activeChannel.id);
+                              setActiveRunsByChannel((prev) => {
+                                if (!prev[activeChannel.id]) return prev;
+                                const next = { ...prev };
+                                delete next[activeChannel.id];
+                                return next;
+                              });
+                              setStreamingChannelId((cur) => (cur === activeChannel.id ? null : cur));
                               void api.abortChannel(activeChannel.id);
                             }}
                           >

@@ -6,7 +6,19 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import ExcelJS from 'exceljs';
 import { createServer } from './app.js';
-import { applyHarnessContextTransform, HarnessGuard } from './harness.js';
+import {
+  applyHarnessContextTransform,
+  getSkillHealthSummary,
+  HarnessGuard,
+  recordSkillRunTelemetry
+} from './harness.js';
+import { compareEvalRuns, computeMultiTrialMetrics } from './biz-eval.js';
+import {
+  getMcpConnectorHealth,
+  preflightMcpConnectorHealth,
+  recordMcpConnectorFailure,
+  resetMcpConnectorHealth
+} from './connectors.js';
 import { getBotByIdOrSlug, listBotsForUser } from './bots.js';
 import { upsertProjectFileForUser } from './files.js';
 import { getSkillDetailForUser, listSkillsForUser, readSkillReferenceForUser } from './catalog.js';
@@ -300,7 +312,7 @@ async function runHarnessBenchmark() {
     await runCase('Runtime', '一源双端能力声明与 Pi 原生 6 文件工具清单', async () => {
       const health = await (await fetch(`${base}/api/health`)).json();
       assert.equal(health.brand, 'Telo');
-      assert.equal(health.version, '0.16.0');
+      assert.equal(health.version, '0.17.0');
       assert.equal(health.capabilities.piNativeFileTools.length, 6);
       return `brand=${health.brand}, v${health.version}, nativeFileTools=${health.capabilities.piNativeFileTools.length}`;
     });
@@ -665,6 +677,96 @@ async function runHarnessBenchmark() {
       });
       assert.ok(badWarnings.length >= 2, 'Overcrowded slide must trigger layout audit warnings');
       return `slides=5, editedKpi=2,920, badWarnings=${badWarnings.length}`;
+    });
+
+    // 15. Real-Usage Phase-Boundary Compaction & High-Watermark Convergence
+    await runCase('Guardrails', '真实 Token 占用驱动阶段边界压缩与高水位收敛指令', async () => {
+      const g = new HarnessGuard({
+        contextCompactTriggerChars: 200_000,
+        contextPhaseCompactRatio: 0.5,
+        contextHighWatermarkRatio: 0.85
+      });
+      g.recordTurnUsage(52_000, 800, { cacheReadTokens: 4_000 });
+      const msgs: any[] = [
+        { role: 'system', content: 'SYS', timestamp: 1 },
+        ...Array.from({ length: 12 }, (_, i) => ({
+          role: i % 2 === 0 ? 'user' : 'assistant',
+          content: `阶段记录 ${i + 1}`,
+          timestamp: i + 2
+        }))
+      ];
+      const before = await applyHarnessContextTransform(msgs, g, 100_000);
+      assert.equal(before.length, msgs.length, 'must not compact mid-draft at 56%');
+      g.recordToolOutcome('delegate_to_bot', false);
+      const afterPhase = await applyHarnessContextTransform(msgs, g, 100_000);
+      assert.ok(afterPhase.length < msgs.length && g.harnessEvents.includes('context_phase_compacted'));
+      g.recordTurnUsage(88_000, 1_000);
+      const afterWarn = await applyHarnessContextTransform(afterPhase, g, 100_000);
+      assert.ok(g.harnessEvents.includes('context_high_watermark_converge'));
+      assert.ok(afterWarn.some((m: any) => String(m.content || '').includes('高水位收敛指令')));
+      return `phaseCompacted=${msgs.length}->${afterPhase.length}, highWatermark=true`;
+    });
+
+    // 16. Privacy-Safe Skill Telemetry & Baseline/Multi-Trial Eval Comparator
+    await runCase('Observability', '极轻技能健康度遥测（零隐私留存）与基线/pass^k 评测门禁', async () => {
+      const before = getSkillHealthSummary(bundle.appDb, user.tenantId, { days: 7 });
+      const inserted = recordSkillRunTelemetry(bundle.appDb, [
+        {
+          tenantId: user.tenantId,
+          runId: 'heval_1',
+          skillSlug: 'docx',
+          botSlug: 'doc-writer',
+          triggerMode: 'auto',
+          outcome: 'done',
+          durationMs: 8500
+        },
+        {
+          tenantId: user.tenantId,
+          runId: 'heval_2',
+          skillSlug: 'invalid prompt text with spaces',
+          botSlug: 'doc-writer',
+          triggerMode: 'auto',
+          outcome: 'done',
+          durationMs: 100
+        }
+      ]);
+      assert.equal(inserted, 1);
+      const health = getSkillHealthSummary(bundle.appDb, user.tenantId, { days: 7 });
+      assert.equal(health.totalSkillRuns, before.totalSkillRuns + 1);
+      const cmp = compareEvalRuns(
+        [{ id: 'S1', passed: true, durationSec: 120, scores: { total: 4 } }],
+        [{ id: 'S1', passed: false, durationSec: 300, scores: { total: 2 } }],
+        'prev'
+      );
+      assert.equal(cmp.promotionVerdict, 'promote');
+      const mt = computeMultiTrialMetrics([
+        { id: 'S1', trialResults: [{ passed: true }, { passed: true }] }
+      ]);
+      assert.equal(mt.passCaretKPct, 100);
+      return `telemetryRuns=${before.totalSkillRuns}->${health.totalSkillRuns}, verdict=${cmp.promotionVerdict}, pass^2=${mt.passCaretKPct}%`;
+    });
+
+    // 17. MCP Connector Health Preflight & Exponential Backoff Short-Circuit
+    await runCase('Resilience', 'MCP 连接器故障退避短路与指数退避恢复', async () => {
+      resetMcpConnectorHealth('heval_mcp');
+      const t0 = Date.now();
+      const f1 = recordMcpConnectorFailure('heval_mcp', Object.assign(new Error('401 Unauthorized'), { httpStatus: 401 }), {
+        nowMs: t0,
+        baseBackoffMs: 30_000
+      });
+      assert.equal(f1.authError, true);
+      const pre = await preflightMcpConnectorHealth(
+        { id: 'heval_mcp', name: '模拟连接器', endpoint_url: 'https://example.invalid/mcp' } as any,
+        { nowMs: t0 + 1000 }
+      );
+      assert.equal(pre.ok, false);
+      if (!pre.ok) {
+        assert.equal(pre.skippedByBackoff, true);
+        assert.equal(pre.authError, true);
+      }
+      resetMcpConnectorHealth('heval_mcp');
+      assert.equal(getMcpConnectorHealth('heval_mcp'), null);
+      return `backoffShortCircuit=true, authError=true, resetCleared=true`;
     });
 
     const passed = results.filter((r) => r.passed).length;

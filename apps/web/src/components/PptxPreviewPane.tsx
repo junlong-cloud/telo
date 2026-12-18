@@ -1,22 +1,30 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   PptxDeckPreviewResponse,
+  PptxDirectEditOperationDTO,
   PptxSlideLayout,
   PptxSlidePreviewDTO,
+  PptxThemeKey,
   PptxThemePaletteDTO
 } from '@teachcub/shared';
 import {
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
   Download,
+  Edit3,
   Loader2,
   MessageSquarePlus,
   Presentation,
   RefreshCw,
-  StickyNote
+  StickyNote,
+  Trash2,
+  X
 } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 
@@ -34,11 +42,20 @@ interface PptxPreviewPaneProps {
   downloadUrl: string;
   refreshTick?: number;
   compact?: boolean;
+  editable?: boolean;
   backLabel?: string;
   onBack?: () => void;
   headerActions?: React.ReactNode;
+  onDeckEdited?: (deck: PptxDeckPreviewResponse) => void;
   onRequestEditSlide?: (info: PptxSlideEditRequestInfo) => void;
 }
+
+const PPTX_THEME_SWATCHES: Array<{ key: PptxThemeKey; label: string; color: string; accent: string }> = [
+  { key: 'banana-paper', label: '奶油香蕉', color: '#E8A838', accent: '#1F2328' },
+  { key: 'academic-navy', label: '学术藏蓝', color: '#1B365D', accent: '#D99B10' },
+  { key: 'pine-green', label: '松针墨绿', color: '#1D4E3E', accent: '#C6923A' },
+  { key: 'slate-modern', label: '现代石板', color: '#2D3748', accent: '#3B82F6' }
+];
 
 const LAYOUT_LABELS: Record<PptxSlideLayout, string> = {
   title: '封面',
@@ -525,9 +542,11 @@ export const PptxPreviewPane: React.FC<PptxPreviewPaneProps> = ({
   downloadUrl,
   refreshTick = 0,
   compact = false,
+  editable = true,
   backLabel,
   onBack,
   headerActions,
+  onDeckEdited,
   onRequestEditSlide
 }) => {
   const [deck, setDeck] = useState<PptxDeckPreviewResponse | null>(null);
@@ -535,7 +554,61 @@ export const PptxPreviewPane: React.FC<PptxPreviewPaneProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
   const [notesExpanded, setNotesExpanded] = useState(true);
+  const [editingSlide, setEditingSlide] = useState(false);
+  const [draftTitle, setDraftTitle] = useState('');
+  const [draftSubtitle, setDraftSubtitle] = useState('');
+  const [draftBullets, setDraftBullets] = useState('');
+  const [draftNotes, setDraftNotes] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [editHint, setEditHint] = useState<string | null>(null);
   const thumbStripRef = useRef<HTMLDivElement>(null);
+
+  const canDirectEdit = Boolean(editable && projectId && fileId);
+
+  const applyDirectPptxEdit = useCallback(
+    async (operations: PptxDirectEditOperationDTO[], reason: string, nextIndex?: number) => {
+      if (!canDirectEdit || savingEdit) return;
+      setSavingEdit(true);
+      setEditHint(null);
+      try {
+        const res = await api.editProjectPptx(projectId, fileId, { operations, reason });
+        setDeck(res.deck);
+        if (nextIndex !== undefined) {
+          setActiveIndex(Math.max(0, Math.min(res.deck.slides.length - 1, nextIndex)));
+        } else {
+          setActiveIndex((cur) => Math.max(0, Math.min(res.deck.slides.length - 1, cur)));
+        }
+        setEditingSlide(false);
+        setEditHint('已秒速保存并留存改前快照');
+        onDeckEdited?.(res.deck);
+        setTimeout(() => setEditHint(null), 2400);
+      } catch (err) {
+        setEditHint(err instanceof ApiError ? err.message : '站内修改失败');
+      } finally {
+        setSavingEdit(false);
+      }
+    },
+    [canDirectEdit, fileId, onDeckEdited, projectId, savingEdit]
+  );
+
+  const inlineEditorRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (editingSlide) {
+      window.requestAnimationFrame(() => {
+        inlineEditorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
+    }
+  }, [editingSlide]);
+
+  const openQuickTextEditor = (slide: PptxSlidePreviewDTO) => {
+    if (!canDirectEdit) return;
+    setDraftTitle(slide.title || '');
+    setDraftSubtitle(slide.subtitle || '');
+    setDraftBullets((slide.bullets || []).join('\n'));
+    setDraftNotes(slide.notes || '');
+    setEditingSlide(true);
+  };
 
   const loadSlides = useCallback(async () => {
     setLoading(true);
@@ -628,11 +701,23 @@ export const PptxPreviewPane: React.FC<PptxPreviewPaneProps> = ({
         </div>
 
         <div className="pptx-toolbar-actions">
+          {canDirectEdit && activeSlide && (
+            <button
+              type="button"
+              className="btn xs"
+              disabled={savingEdit}
+              title="零等待直接修改本页标题、要点与备注（不消耗模型，自动留快照）"
+              onClick={() => openQuickTextEditor(activeSlide)}
+            >
+              <Edit3 size={12} />
+              <span>快速改字</span>
+            </button>
+          )}
           {onRequestEditSlide && activeSlide && (
             <button
               type="button"
               className="btn xs"
-              title="将当前页码与标题填入输入框，方便让 Telo 局部修改这一页"
+              title="将当前页码与标题填入输入框，方便让 Telo 深度重排这一页"
               onClick={() =>
                 onRequestEditSlide({
                   fileName,
@@ -643,7 +728,7 @@ export const PptxPreviewPane: React.FC<PptxPreviewPaneProps> = ({
               }
             >
               <MessageSquarePlus size={12} />
-              <span>针对此页提修改意见</span>
+              <span>让助手改这一页</span>
             </button>
           )}
           {headerActions}
@@ -686,7 +771,7 @@ export const PptxPreviewPane: React.FC<PptxPreviewPaneProps> = ({
       ) : (
         <div className="pptx-body">
           {/* Central 16:9 Stage */}
-          <div className="pptx-stage-area">
+          <div className={`pptx-stage-area ${editingSlide ? 'is-editing-slide' : ''}`}>
             <div className="pptx-stage-row">
               <button
                 type="button"
@@ -699,7 +784,13 @@ export const PptxPreviewPane: React.FC<PptxPreviewPaneProps> = ({
                 <ChevronLeft size={16} />
               </button>
 
-              <div className="pptx-stage-frame">
+              <div
+                className="pptx-stage-frame"
+                onDoubleClick={() => {
+                  if (canDirectEdit && activeSlide) openQuickTextEditor(activeSlide);
+                }}
+                title={canDirectEdit ? '双击幻灯片快速修改本页文字' : undefined}
+              >
                 <SlideCanvas
                   slide={activeSlide}
                   palette={deck.palette}
@@ -723,9 +814,170 @@ export const PptxPreviewPane: React.FC<PptxPreviewPaneProps> = ({
             <div className="pptx-stage-meta">
               <span>
                 版式：{LAYOUT_LABELS[activeSlide.layout] || activeSlide.layout} · 16:9 原生可编辑
+                {editHint ? ` · ${editHint}` : ''}
               </span>
-              <span>键盘 ← / → 快速翻页</span>
+              {canDirectEdit ? (
+                <div className="pptx-quick-ops">
+                  <div className="pptx-theme-swatches" role="group" aria-label="一键换配色主题">
+                    {PPTX_THEME_SWATCHES.map((sw) => (
+                      <button
+                        key={sw.key}
+                        type="button"
+                        className={`pptx-swatch-btn ${deck.theme === sw.key ? 'active' : ''}`}
+                        disabled={savingEdit}
+                        title={`一键切换主题：${sw.label}`}
+                        onClick={() =>
+                          void applyDirectPptxEdit([{ type: 'set_theme', theme: sw.key }], `切换 PPT 主题为${sw.label}`)
+                        }
+                      >
+                        <span
+                          className="pptx-swatch-dot"
+                          style={{ background: `linear-gradient(135deg, ${sw.color} 55%, ${sw.accent} 55%)` }}
+                        />
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn xs ghost"
+                    disabled={savingEdit || activeIndex <= 0}
+                    title="将当前页向前移动一页"
+                    onClick={() => {
+                      const order = slides.map((s) => s.index);
+                      const tmp = order[activeIndex - 1]!;
+                      order[activeIndex - 1] = order[activeIndex]!;
+                      order[activeIndex] = tmp;
+                      void applyDirectPptxEdit([{ type: 'reorder_slides', order }], '调整幻灯片顺序', activeIndex - 1);
+                    }}
+                  >
+                    <ArrowUp size={12} />
+                    <span>前移</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn xs ghost"
+                    disabled={savingEdit || activeIndex >= totalSlides - 1}
+                    title="将当前页向后移动一页"
+                    onClick={() => {
+                      const order = slides.map((s) => s.index);
+                      const tmp = order[activeIndex + 1]!;
+                      order[activeIndex + 1] = order[activeIndex]!;
+                      order[activeIndex] = tmp;
+                      void applyDirectPptxEdit([{ type: 'reorder_slides', order }], '调整幻灯片顺序', activeIndex + 1);
+                    }}
+                  >
+                    <ArrowDown size={12} />
+                    <span>后移</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn xs ghost"
+                    disabled={savingEdit || totalSlides <= 1}
+                    title="删除当前幻灯片（自动留快照）"
+                    onClick={() =>
+                      void applyDirectPptxEdit(
+                        [{ type: 'delete_slide', slideIndex: activeSlide.index }],
+                        `删除第 ${activeSlide.index} 页`,
+                        Math.max(0, activeIndex - 1)
+                      )
+                    }
+                  >
+                    <Trash2 size={12} />
+                    <span>删页</span>
+                  </button>
+                </div>
+              ) : (
+                <span>键盘 ← / → 快速翻页</span>
+              )}
             </div>
+
+            {editingSlide && canDirectEdit && (
+              <div className="pptx-inline-editor" ref={inlineEditorRef}>
+                <div className="pptx-inline-editor-head">
+                  <span>快速修改第 {activeSlide.index} 页文字（零等待直写并自动留快照）</span>
+                  <button
+                    type="button"
+                    className="btn xs ghost"
+                    onClick={() => setEditingSlide(false)}
+                    aria-label="关闭快速编辑"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+                <div className="pptx-inline-editor-grid">
+                  <label className="pptx-inline-field">
+                    <span>主标题</span>
+                    <input
+                      type="text"
+                      value={draftTitle}
+                      onChange={(e) => setDraftTitle(e.target.value)}
+                      disabled={savingEdit}
+                    />
+                  </label>
+                  <label className="pptx-inline-field">
+                    <span>副标题</span>
+                    <input
+                      type="text"
+                      value={draftSubtitle}
+                      onChange={(e) => setDraftSubtitle(e.target.value)}
+                      disabled={savingEdit}
+                    />
+                  </label>
+                  <label className="pptx-inline-field full">
+                    <span>要点（每行一条）</span>
+                    <textarea
+                      rows={3}
+                      value={draftBullets}
+                      onChange={(e) => setDraftBullets(e.target.value)}
+                      disabled={savingEdit}
+                    />
+                  </label>
+                  <label className="pptx-inline-field full">
+                    <span>演讲者备注</span>
+                    <textarea
+                      rows={2}
+                      value={draftNotes}
+                      onChange={(e) => setDraftNotes(e.target.value)}
+                      disabled={savingEdit}
+                    />
+                  </label>
+                </div>
+                <div className="pptx-inline-editor-actions">
+                  <button type="button" className="btn xs ghost" disabled={savingEdit} onClick={() => setEditingSlide(false)}>
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="btn xs primary"
+                    disabled={savingEdit || !draftTitle.trim()}
+                    onClick={() => {
+                      const nextBullets = draftBullets
+                        .split(/\r?\n/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      void applyDirectPptxEdit(
+                        [
+                          {
+                            type: 'update_slide',
+                            slideIndex: activeSlide.index,
+                            title: draftTitle.trim(),
+                            subtitle: draftSubtitle.trim(),
+                            ...(nextBullets.length > 0 || (activeSlide.bullets && activeSlide.bullets.length > 0)
+                              ? { bullets: nextBullets }
+                              : {}),
+                            notes: draftNotes.trim()
+                          }
+                        ],
+                        `快速修改第 ${activeSlide.index} 页文字`
+                      );
+                    }}
+                  >
+                    {savingEdit ? <Loader2 size={12} className="spin" /> : <Check size={12} />}
+                    <span>保存修改</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Horizontal Thumbnail Strip */}

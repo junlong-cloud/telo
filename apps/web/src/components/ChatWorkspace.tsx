@@ -1,12 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BotDTO,
+  ChannelAttachmentDTO,
   ClarityRequestDTO,
   ExpertDTO,
   KnowledgeBaseDTO,
   MessageDTO,
   ModelProviderDTO,
   PermissionPolicy,
+  ProjectFileDTO,
   ResolveClarityRequest,
   RunMode,
   SessionDTO,
@@ -52,6 +54,7 @@ import { Composer, type SlashCommandKey } from './Composer';
 import { TeloLogo } from './BotAvatar';
 import { ClarityCard } from './ClarityCard';
 import { RichMarkdown } from './RichMarkdown';
+import { DeliverableFilesCard } from './DeliverableFilesCard';
 import { KbSourcesBar, type CitationClickTarget } from './KbSourcesBar';
 import {
   copyCleanMessageText,
@@ -72,6 +75,7 @@ import {
   splitContentByClarities,
   type ChatAttachmentItem
 } from '../utils/attachments';
+import { resolveMessageDeliverables } from '../utils/deliverables';
 
 export interface StreamingDraft {
   content: string;
@@ -95,6 +99,7 @@ interface ChatWorkspaceProps {
   rightPanelOpen: boolean;
   activeSession: SessionDTO | null;
   activeProjectName: string | null;
+  projectFiles?: ProjectFileDTO[];
   messages: MessageDTO[];
   loadingMessages: boolean;
   streamingDraft: StreamingDraft | null;
@@ -132,11 +137,18 @@ interface ChatWorkspaceProps {
   onSteerMessage?: (text: string) => void;
   onAbortStream: () => void;
   onDismissError: () => void;
-  onResolveApproval: (approvalId: string, decision: 'approved' | 'rejected') => Promise<void>;
+  onResolveApproval: (
+    approvalId: string,
+    decision: 'approved' | 'rejected',
+    rememberForSession?: boolean
+  ) => Promise<void>;
   onResolveClarity?: (clarityId: string, payload: ResolveClarityRequest) => Promise<void> | void;
   onOpenWikiPage?: (pageId: string, conflictId?: string) => void;
   onClickCitation?: (target: CitationClickTarget) => void;
   onClickFileRef?: (fileName: string) => void;
+  onPreviewDeliverable?: (att: ChannelAttachmentDTO, fallbackProjectId?: string | null) => void;
+  onOpenDeliverableFolder?: (att: ChannelAttachmentDTO, fallbackProjectId?: string | null) => void | Promise<void>;
+  onNotify?: (message: string, type?: 'info' | 'error') => void;
   onEnhancePrompt: () => void;
   onUndoEnhance: () => void;
   onChangeMode: (mode: RunMode) => void;
@@ -389,7 +401,7 @@ const ToolEventRow: React.FC<{ event: ToolEventDTO; awaitingApproval?: boolean }
 export const ApprovalCard: React.FC<{
   approval: ToolApprovalDTO;
   busy: boolean;
-  onResolve: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
+  onResolve: (id: string, decision: 'approved' | 'rejected', rememberForSession?: boolean) => Promise<void>;
 }> = ({ approval, busy, onResolve }) => {
   const isPending = approval.status === 'pending';
   const isApproved = approval.status === 'approved';
@@ -479,19 +491,29 @@ export const ApprovalCard: React.FC<{
           type="button"
           className="btn"
           disabled={busy}
-          onClick={() => void onResolve(approval.id, 'rejected')}
+          onClick={() => void onResolve(approval.id, 'rejected', false)}
         >
           {busy ? <Loader2 size={13} className="spin" /> : <X size={13} />}
           拒绝
         </button>
         <button
           type="button"
+          className="btn"
+          disabled={busy}
+          title={approval.rememberScopeLabel || '本会话内同类操作自动放行'}
+          onClick={() => void onResolve(approval.id, 'approved', true)}
+        >
+          {busy ? <Loader2 size={13} className="spin" /> : <ShieldCheck size={13} />}
+          本会话记住并放行
+        </button>
+        <button
+          type="button"
           className="btn primary"
           disabled={busy}
-          onClick={() => void onResolve(approval.id, 'approved')}
+          onClick={() => void onResolve(approval.id, 'approved', false)}
         >
           {busy ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
-          同意执行
+          同意本次
         </button>
       </div>
     </div>
@@ -527,6 +549,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   rightPanelOpen,
   activeSession,
   activeProjectName,
+  projectFiles = [],
   messages,
   loadingMessages,
   streamingDraft,
@@ -569,6 +592,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   onOpenWikiPage,
   onClickCitation,
   onClickFileRef,
+  onPreviewDeliverable,
+  onOpenDeliverableFolder,
+  onNotify,
   onEnhancePrompt,
   onUndoEnhance,
   onChangeMode,
@@ -971,6 +997,38 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     )}
 
                     <KbSourcesBar toolEvents={msg.toolEvents} onClickSource={onClickCitation} />
+
+                    {(() => {
+                      const deliverables = resolveMessageDeliverables({
+                        attachments: msg.attachments,
+                        toolEvents: msg.toolEvents,
+                        fallbackProjectId: activeSession?.projectId,
+                        projectFiles
+                      });
+                      if (deliverables.length === 0) return null;
+                      return (
+                        <DeliverableFilesCard
+                          attachments={deliverables}
+                          fallbackProjectId={activeSession?.projectId}
+                          onPreview={(att, pid) => {
+                            if (onPreviewDeliverable) {
+                              onPreviewDeliverable(att, pid);
+                            } else if (onClickFileRef) {
+                              onClickFileRef(att.name);
+                            } else {
+                              onOpenRightPanel();
+                            }
+                          }}
+                          onOpenFolder={(att, pid) => {
+                            if (onOpenDeliverableFolder) {
+                              return onOpenDeliverableFolder(att, pid);
+                            }
+                            onOpenRightPanel();
+                          }}
+                          onNotify={onNotify}
+                        />
+                      );
+                    })()}
 
                     {msg.wikiNotices && msg.wikiNotices.length > 0 && (
                       <div className="telo-wiki-notice-stack">

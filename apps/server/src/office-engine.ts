@@ -22,7 +22,9 @@ import {
   WidthType
 } from 'docx';
 import ExcelJS from 'exceljs';
+import type { XlsxCellPatchItem } from '@teachcub/shared';
 import { buildZipArchive, readZipArchive } from './pptx-studio.js';
+import { splitDocxBodyBlocksWithRanges } from './doc-extract.js';
 
 // ============================================================================
 // Professional Office Engines (Word .docx via `docx` + Excel .xlsx via `exceljs`)
@@ -1342,4 +1344,421 @@ export async function buildProXlsxBuffer(opts: ProXlsxOptions): Promise<Buffer> 
 
   const arrBuf = await workbook.xlsx.writeBuffer();
   return Buffer.isBuffer(arrBuf) ? arrBuf : Buffer.from(arrBuf);
+}
+
+// ============================================================================
+// Lossless Office Local Patching (ExcelJS cell patch + DOCX XML section patch)
+// ============================================================================
+
+function formatExcelCellValue(val: ExcelJS.CellValue): string {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'object') {
+    if ('formula' in val && val.formula) {
+      const res = 'result' in val && val.result !== undefined ? String(val.result) : '';
+      return res ? `${res} (=${val.formula})` : `=${val.formula}`;
+    }
+    if ('richText' in val && Array.isArray(val.richText)) {
+      return val.richText.map((t) => t.text || '').join('');
+    }
+    if ('text' in val && typeof val.text === 'string') return val.text;
+    if (val instanceof Date) return val.toISOString().slice(0, 10);
+  }
+  return String(val);
+}
+
+function parseColLettersToNumber(col: string): number {
+  let num = 0;
+  for (let i = 0; i < col.length; i++) {
+    num = num * 26 + (col.charCodeAt(i) - 64);
+  }
+  return num;
+}
+
+function parseCellCoord(ref: string): { col: number; row: number } | null {
+  const m = /^\$?([A-Z]{1,3})\$?([1-9]\d{0,5})$/i.exec(ref.trim());
+  if (!m) return null;
+  return { col: parseColLettersToNumber(m[1]!.toUpperCase()), row: Number(m[2]) };
+}
+
+function getNumericCellValue(ws: ExcelJS.Worksheet, col: number, row: number): number | null {
+  const raw = ws.getCell(row, col).value;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (raw && typeof raw === 'object' && 'result' in raw) {
+    const res = (raw as { result?: unknown }).result;
+    if (typeof res === 'number' && Number.isFinite(res)) return res;
+    if (typeof res === 'string' && /^-?\d+(?:\.\d+)?$/.test(res.trim())) return Number(res.trim());
+  }
+  if (typeof raw === 'string' && /^-?\d+(?:\.\d+)?$/.test(raw.trim())) return Number(raw.trim());
+  return null;
+}
+
+function collectFormulaRangeValues(ws: ExcelJS.Worksheet, expr: string): number[] {
+  const values: number[] = [];
+  for (const part of expr.split(',')) {
+    const token = part.trim();
+    if (!token) continue;
+    if (token.includes(':')) {
+      const [startRef, endRef] = token.split(':');
+      const s = parseCellCoord(startRef || '');
+      const e = parseCellCoord(endRef || '');
+      if (!s || !e) continue;
+      const rMin = Math.min(s.row, e.row);
+      const rMax = Math.max(s.row, e.row);
+      const cMin = Math.min(s.col, e.col);
+      const cMax = Math.max(s.col, e.col);
+      for (let r = rMin; r <= rMax; r++) {
+        for (let c = cMin; c <= cMax; c++) {
+          const n = getNumericCellValue(ws, c, r);
+          if (n !== null) values.push(n);
+        }
+      }
+    } else if (/^-?\d+(?:\.\d+)?$/.test(token)) {
+      values.push(Number(token));
+    } else {
+      const coord = parseCellCoord(token);
+      if (coord) {
+        const n = getNumericCellValue(ws, coord.col, coord.row);
+        if (n !== null) values.push(n);
+      }
+    }
+  }
+  return values;
+}
+
+function evaluateBasicWorksheetFormula(ws: ExcelJS.Worksheet, formulaRaw: string): number | null {
+  const f = formulaRaw.replace(/^=/, '').trim();
+  const fnMatch = /^(SUM|AVERAGE|AVG|COUNT|MIN|MAX)\(([^()]+)\)$/i.exec(f);
+  if (fnMatch) {
+    const fn = fnMatch[1]!.toUpperCase();
+    const nums = collectFormulaRangeValues(ws, fnMatch[2]!);
+    if (fn === 'COUNT') return nums.length;
+    if (nums.length === 0) return 0;
+    if (fn === 'SUM') return Number(nums.reduce((a, b) => a + b, 0).toFixed(6));
+    if (fn === 'AVERAGE' || fn === 'AVG') return Number((nums.reduce((a, b) => a + b, 0) / nums.length).toFixed(6));
+    if (fn === 'MIN') return Math.min(...nums);
+    if (fn === 'MAX') return Math.max(...nums);
+  }
+  // Simple arithmetic expression with cell refs & numbers: e.g. B2+B3, (B2-C2)/B2
+  if (/^[A-Z0-9$+\-*/().\s]+$/i.test(f) && !/[A-Z]{4,}/i.test(f)) {
+    let ok = true;
+    const replaced = f.replace(/\$?[A-Z]{1,3}\$?[1-9]\d{0,5}/gi, (tok) => {
+      const coord = parseCellCoord(tok);
+      if (!coord) {
+        ok = false;
+        return '0';
+      }
+      const n = getNumericCellValue(ws, coord.col, coord.row);
+      return String(n ?? 0);
+    });
+    if (ok && /^[\d.+\-*/()\s]+$/.test(replaced)) {
+      try {
+        const val = Function(`"use strict"; return (${replaced});`)();
+        if (typeof val === 'number' && Number.isFinite(val)) {
+          return Number(val.toFixed(6));
+        }
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function recalculateWorksheetCachedFormulas(ws: ExcelJS.Worksheet): void {
+  // Run 2 passes so dependent summary formulas (e.g. grand total summing subtotals) stay up to date
+  for (let pass = 0; pass < 2; pass++) {
+    ws.eachRow((row) => {
+      row.eachCell((cell) => {
+        const val = cell.value;
+        if (val && typeof val === 'object' && 'formula' in val && typeof val.formula === 'string') {
+          const computed = evaluateBasicWorksheetFormula(ws, val.formula);
+          if (computed !== null) {
+            cell.value = { ...val, formula: val.formula, result: computed };
+          }
+        }
+      });
+    });
+  }
+}
+
+export async function patchXlsxCellsBuffer(
+  buffer: Buffer,
+  edits: XlsxCellPatchItem[]
+): Promise<{
+  buffer: Buffer;
+  applied: Array<{ sheet: string; cell: string; before: string; after: string }>;
+}> {
+  if (!Array.isArray(edits) || edits.length === 0) {
+    throw new Error('请至少提供一条单元格修改项');
+  }
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(buffer as unknown as Parameters<typeof workbook.xlsx.load>[0]);
+  if (workbook.worksheets.length === 0) {
+    throw new Error('该 Excel 文件不包含任何工作表');
+  }
+
+  const applied: Array<{ sheet: string; cell: string; before: string; after: string }> = [];
+  const touchedSheets = new Set<ExcelJS.Worksheet>();
+  for (const edit of edits) {
+    const cellRef = String(edit.cell || '').trim().toUpperCase();
+    if (!/^[A-Z]{1,3}[1-9]\d{0,5}$/.test(cellRef)) {
+      throw new Error(`无效的单元格坐标：${edit.cell}（请使用如 B5、C12 的 A1 格式）`);
+    }
+    let ws: ExcelJS.Worksheet | undefined;
+    if (typeof edit.sheet === 'number' && Number.isFinite(edit.sheet)) {
+      ws = workbook.worksheets[Math.trunc(edit.sheet)];
+    } else if (typeof edit.sheet === 'string' && edit.sheet.trim()) {
+      const targetName = edit.sheet.trim();
+      ws = workbook.getWorksheet(targetName);
+      if (!ws && /^\d+$/.test(targetName)) {
+        ws = workbook.worksheets[Number(targetName)];
+      }
+    } else {
+      ws = workbook.worksheets[0];
+    }
+    if (!ws) {
+      throw new Error(`未找到目标工作表：${String(edit.sheet ?? '(默认首表)')}`);
+    }
+
+    const cell = ws.getCell(cellRef);
+    const before = formatExcelCellValue(cell.value);
+    const rawVal = edit.value;
+    if (rawVal === null || rawVal === undefined || rawVal === '') {
+      cell.value = null;
+    } else if (typeof rawVal === 'string') {
+      const trimmed = rawVal.trim();
+      if (trimmed.startsWith('=') && trimmed.length > 1) {
+        const computed = evaluateBasicWorksheetFormula(ws, trimmed.slice(1));
+        cell.value = computed !== null ? { formula: trimmed.slice(1), result: computed } : { formula: trimmed.slice(1) };
+      } else if (/^-?\d+(?:\.\d+)?$/.test(trimmed) && trimmed.length <= 15 && !/^0\d+/.test(trimmed)) {
+        cell.value = Number(trimmed);
+      } else {
+        cell.value = rawVal;
+      }
+    } else if (typeof rawVal === 'number' || typeof rawVal === 'boolean') {
+      cell.value = rawVal;
+    } else {
+      cell.value = String(rawVal);
+    }
+
+    touchedSheets.add(ws);
+    applied.push({
+      sheet: ws.name,
+      cell: cellRef,
+      before,
+      after: formatExcelCellValue(cell.value)
+    });
+  }
+
+  for (const ws of touchedSheets) {
+    recalculateWorksheetCachedFormulas(ws);
+  }
+
+  const out = await workbook.xlsx.writeBuffer();
+  return {
+    buffer: Buffer.isBuffer(out) ? out : Buffer.from(out),
+    applied
+  };
+}
+
+function buildPatchedWordParagraphXml(templatePXml: string, nextText: string): string {
+  const openTagMatch = /^<w:p(?:\s[^>]*)?>/.exec(templatePXml);
+  const openTag = openTagMatch ? openTagMatch[0] : '<w:p>';
+  const pPrMatch = /<w:pPr\b[^>]*>[\s\S]*?<\/w:pPr>/.exec(templatePXml);
+  const pPr = pPrMatch ? pPrMatch[0] : '';
+  const rPrMatch = /<w:rPr\b[^>]*>[\s\S]*?<\/w:rPr>/.exec(templatePXml);
+  const rPr = rPrMatch ? rPrMatch[0] : '';
+
+  const lines = nextText.replace(/\r\n/g, '\n').split('\n');
+  const runPieces = lines.map((line, idx) => {
+    const escaped = escapeXmlText(line);
+    const br = idx > 0 ? '<w:br/>' : '';
+    return `${br}<w:t xml:space="preserve">${escaped}</w:t>`;
+  });
+  return `${openTag}${pPr}<w:r>${rPr}${runPieces.join('')}</w:r></w:p>`;
+}
+
+function extractPlainParagraphTextForPatch(pXml: string): string {
+  const parts: string[] = [];
+  for (const m of pXml.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)) {
+    if (m[1]) {
+      parts.push(
+        m[1]
+          .replace(/&amp;/g, '&')
+          .replace(/&lt;/g, '<')
+          .replace(/&gt;/g, '>')
+          .replace(/&quot;/g, '"')
+          .replace(/&apos;/g, "'")
+      );
+    }
+  }
+  return parts.join('').trim();
+}
+
+export interface PatchDocxSectionOptions {
+  blockIndex?: number;
+  targetHeading?: string;
+  findText?: string;
+  newText?: string;
+  newParagraphs?: string[];
+  mode?: 'replace' | 'append';
+}
+
+export function patchDocxSectionBuffer(
+  buffer: Buffer,
+  opts: PatchDocxSectionOptions
+): { buffer: Buffer; matchedBlockIndex: number; summary: string } {
+  const entries = readZipArchive(buffer);
+  const docEntry = entries.get('word/document.xml');
+  if (!docEntry) {
+    throw new Error('无效的 .docx 文件：缺少 word/document.xml');
+  }
+  const fullXml = docEntry.toString('utf8');
+  const bodyOpenMatch = /<w:body[^>]*>/.exec(fullXml);
+  const bodyCloseIdx = fullXml.lastIndexOf('</w:body>');
+  if (!bodyOpenMatch || bodyCloseIdx < 0) {
+    throw new Error('无效的 .docx 文件：未找到文档正文区域');
+  }
+
+  const bodyStartOffset = bodyOpenMatch.index + bodyOpenMatch[0].length;
+  const bodyXml = fullXml.slice(bodyStartOffset, bodyCloseIdx);
+  const blocks = splitDocxBodyBlocksWithRanges(bodyXml);
+  if (blocks.length === 0) {
+    throw new Error('该 Word 文档正文为空，无法定位修改段落');
+  }
+
+  const normalizedParas =
+    Array.isArray(opts.newParagraphs) && opts.newParagraphs.length > 0
+      ? opts.newParagraphs.map((s) => String(s)).filter((s) => s.trim().length > 0)
+      : typeof opts.newText === 'string' && opts.newText.trim().length > 0
+        ? opts.newText
+            .replace(/\r\n/g, '\n')
+            .split(/\n{2,}/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+
+  if (normalizedParas.length === 0) {
+    throw new Error('请提供要写入的新段落内容（newText 或 newParagraphs）');
+  }
+
+  const mode = opts.mode === 'append' ? 'append' : 'replace';
+  let replaceStart = -1;
+  let replaceEnd = -1;
+  let replacementXml = '';
+  let matchedIdx = -1;
+  let summary = '';
+
+  if (typeof opts.blockIndex === 'number' && Number.isFinite(opts.blockIndex)) {
+    const idx = Math.trunc(opts.blockIndex);
+    const blk = blocks[idx];
+    if (!blk || blk.kind !== 'p') {
+      throw new Error(`块序号 ${idx} 不可作为段落局部改写（不存在或为表格块）`);
+    }
+    matchedIdx = idx;
+    if (mode === 'append') {
+      replaceStart = blk.end;
+      replaceEnd = blk.end;
+      replacementXml = normalizedParas.map((p) => buildPatchedWordParagraphXml(blk.xml, p)).join('');
+      summary = `已在第 ${idx + 1} 块后追加 ${normalizedParas.length} 段正文`;
+    } else {
+      replaceStart = blk.start;
+      replaceEnd = blk.end;
+      replacementXml = normalizedParas.map((p) => buildPatchedWordParagraphXml(blk.xml, p)).join('');
+      summary = `已局部替换第 ${idx + 1} 块段落（保留原段落样式与其余章节）`;
+    }
+  } else if (typeof opts.findText === 'string' && opts.findText.trim()) {
+    const needle = opts.findText.trim();
+    const idx = blocks.findIndex(
+      (b) => b.kind === 'p' && extractPlainParagraphTextForPatch(b.xml).includes(needle)
+    );
+    if (idx < 0) {
+      throw new Error(`未在文档段落中找到目标文字：「${needle.slice(0, 40)}」`);
+    }
+    const blk = blocks[idx]!;
+    matchedIdx = idx;
+    if (mode === 'append') {
+      replaceStart = blk.end;
+      replaceEnd = blk.end;
+      replacementXml = normalizedParas.map((p) => buildPatchedWordParagraphXml(blk.xml, p)).join('');
+      summary = `已在匹配段落后追加 ${normalizedParas.length} 段内容`;
+    } else {
+      const origText = extractPlainParagraphTextForPatch(blk.xml);
+      if (normalizedParas.length === 1 && origText.includes(needle)) {
+        const patchedText = origText.replace(needle, normalizedParas[0]!);
+        replaceStart = blk.start;
+        replaceEnd = blk.end;
+        replacementXml = buildPatchedWordParagraphXml(blk.xml, patchedText);
+      } else {
+        replaceStart = blk.start;
+        replaceEnd = blk.end;
+        replacementXml = normalizedParas.map((p) => buildPatchedWordParagraphXml(blk.xml, p)).join('');
+      }
+      summary = `已精准改写包含「${needle.slice(0, 24)}」的段落`;
+    }
+  } else if (typeof opts.targetHeading === 'string' && opts.targetHeading.trim()) {
+    const headingNeedle = opts.targetHeading.trim();
+    const isHeadingBlock = (b: { kind: 'p' | 'tbl'; xml: string }): boolean => {
+      if (b.kind !== 'p') return false;
+      return /<w:pStyle\b[^>]*w:val="[^"]*(?:Heading|标题|Title)/i.test(b.xml) || /<w:outlineLvl\b/.test(b.xml);
+    };
+    let hIdx = blocks.findIndex(
+      (b) => b.kind === 'p' && isHeadingBlock(b) && extractPlainParagraphTextForPatch(b.xml).includes(headingNeedle)
+    );
+    if (hIdx < 0) {
+      hIdx = blocks.findIndex(
+        (b) => b.kind === 'p' && extractPlainParagraphTextForPatch(b.xml).includes(headingNeedle)
+      );
+    }
+    if (hIdx < 0) {
+      throw new Error(`未在文档中找到目标章节标题：「${headingNeedle.slice(0, 40)}」`);
+    }
+    matchedIdx = hIdx;
+    let endBlockIdx = hIdx + 1;
+    while (endBlockIdx < blocks.length && !isHeadingBlock(blocks[endBlockIdx]!)) {
+      endBlockIdx += 1;
+    }
+    const sampleBodyP =
+      blocks.slice(hIdx + 1, endBlockIdx).find((b) => b.kind === 'p')?.xml ||
+      '<w:p><w:r><w:t></w:t></w:r></w:p>';
+
+    if (mode === 'append' || endBlockIdx === hIdx + 1) {
+      const anchorEnd = endBlockIdx > hIdx + 1 ? blocks[endBlockIdx - 1]!.end : blocks[hIdx]!.end;
+      replaceStart = anchorEnd;
+      replaceEnd = anchorEnd;
+      replacementXml = normalizedParas.map((p) => buildPatchedWordParagraphXml(sampleBodyP, p)).join('');
+      summary = `已在章节「${headingNeedle}」内追加 ${normalizedParas.length} 段正文`;
+    } else {
+      const sectionBlocks = blocks.slice(hIdx + 1, endBlockIdx);
+      const firstTableOffset = sectionBlocks.findIndex((b) => b.kind === 'tbl');
+      const replaceEndIdx = firstTableOffset >= 0 ? hIdx + 1 + firstTableOffset : endBlockIdx;
+      if (replaceEndIdx === hIdx + 1) {
+        replaceStart = blocks[hIdx]!.end;
+        replaceEnd = blocks[hIdx]!.end;
+      } else {
+        replaceStart = blocks[hIdx + 1]!.start;
+        replaceEnd = blocks[replaceEndIdx - 1]!.end;
+      }
+      replacementXml = normalizedParas.map((p) => buildPatchedWordParagraphXml(sampleBodyP, p)).join('');
+      summary = `已局部更新章节「${headingNeedle}」的 ${normalizedParas.length} 段正文（其余章节与表格保持原样）`;
+    }
+  } else {
+    throw new Error('请至少提供 blockIndex、targetHeading 或 findText 之一以定位修改位置');
+  }
+
+  const nextBodyXml = bodyXml.slice(0, replaceStart) + replacementXml + bodyXml.slice(replaceEnd);
+  const nextFullXml = fullXml.slice(0, bodyStartOffset) + nextBodyXml + fullXml.slice(bodyCloseIdx);
+
+  const zipOut: Array<{ name: string; content: Buffer }> = [];
+  for (const [name, content] of entries.entries()) {
+    zipOut.push({
+      name,
+      content: name === 'word/document.xml' ? Buffer.from(nextFullXml, 'utf8') : content
+    });
+  }
+  return {
+    buffer: buildZipArchive(zipOut),
+    matchedBlockIndex: matchedIdx,
+    summary
+  };
 }

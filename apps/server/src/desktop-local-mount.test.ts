@@ -70,7 +70,7 @@ test('Suite 40: Desktop local folder mount, bidirectional sync, native path & we
     delete process.env.TELO_RUNTIME_TARGET;
     const webHealth = await apiReq<any>(baseUrl, '', 'GET', '/api/health');
     assert.equal(webHealth.status, 200);
-    assert.equal(webHealth.data.version, '0.16.0');
+    assert.equal(webHealth.data.version, '0.17.0');
     assert.equal(webHealth.data.runtimeTarget, 'web');
     assert.equal(webHealth.data.capabilities.localFolderMount, false);
     assert.equal(webHealth.data.capabilities.nativeOfficeOpen, false);

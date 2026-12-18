@@ -27,10 +27,12 @@ import {
   listBotsForUser
 } from './bots.js';
 import { getUserSettings } from './settings.js';
+import { syncMessageAttachmentsToProject } from './files.js';
 import { getTenantGovernance, getUserTodayMessageCount } from './admin.js';
 import { buildRollingGroupSummary } from './harness.js';
 import { autoExtractWikiAfterTurn, resolveMentionedWikiPages } from './library.js';
 import type { PiRuntimeManager } from './pi-runtime.js';
+import { BackgroundRunManager } from './run-manager.js';
 
 interface ChannelRow {
   id: string;
@@ -362,8 +364,13 @@ export function postScheduledReportToTeloDm(
   return { channelId: dmRow.id, messageId: msgId };
 }
 
-export function createChannelsRouter(appDb: AppDatabase, runtime: PiRuntimeManager): Router {
+export function createChannelsRouter(
+  appDb: AppDatabase,
+  runtime: PiRuntimeManager,
+  providedRunManager?: BackgroundRunManager
+): Router {
   const router = Router();
+  const runManager = providedRunManager ?? new BackgroundRunManager();
   // Track all active runKeys per channel so concurrent sends never collide and /abort stops every active run
   const activeChannelRunKeys = new Map<string, Set<string>>();
 
@@ -371,6 +378,24 @@ export function createChannelsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
     appDb.db
       .prepare('SELECT * FROM chat_channels WHERE id = ? AND tenant_id = ? AND user_id = ?')
       .get(channelId, tenantId, userId) as unknown as ChannelRow | undefined;
+
+  router.get('/channels/active-runs', (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    res.json({ runs: runManager.listActiveRunsForUser(user.tenantId, user.id, 'channel') });
+  });
+
+  router.get('/channels/:id/stream', (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const row = loadChannelRow(user.tenantId, user.id, req.params.id);
+    if (!row) {
+      res.status(404).json({ error: '未找到该消息对话' });
+      return;
+    }
+    const headerSeq = Number(req.headers['last-event-id'] || 0);
+    const querySeq = Number(req.query.afterSeq || 0);
+    const afterSeq = Number.isFinite(querySeq) && querySeq > 0 ? querySeq : Number.isFinite(headerSeq) ? headerSeq : 0;
+    runManager.attachToScopeStream(user.tenantId, user.id, 'channel', row.id, res, afterSeq);
+  });
 
   router.get('/channels', (req: AuthedRequest, res) => {
     const user = req.authUser!;
@@ -690,6 +715,7 @@ export function createChannelsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
       res.status(404).json({ error: '未找到该消息对话' });
       return;
     }
+    runManager.abortScope(user.tenantId, user.id, 'channel', row.id);
     const activeSet = activeChannelRunKeys.get(row.id);
     if (activeSet && activeSet.size > 0) {
       for (const rk of activeSet) {
@@ -934,288 +960,324 @@ export function createChannelsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
       }
     }
 
-    // Start SSE stream
-    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders?.();
-
-    const emit = (event: string, data: unknown) => {
-      if (res.writableEnded) return;
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    };
-
-    if (isRegenerate) {
-      emit('messages_replaced', { removedIds });
-    } else {
-      emit('user_message', savedUserMsg);
-    }
-
     const settings = getUserSettings(appDb, user.id);
     const channelKbIds = parseJson<string[]>(row.kb_ids_json, []);
-    const botReplies: ChannelMessageDTO[] = [];
-    let rollingSummary = row.group_summary || '';
     const runKey = `chn:${row.id}:${userMsgId}`;
-    let runSet = activeChannelRunKeys.get(row.id);
-    if (!runSet) {
-      runSet = new Set<string>();
-      activeChannelRunKeys.set(row.id, runSet);
-    }
-    runSet.add(runKey);
-    const onClientClose = () => {
-      if (!res.writableEnded) {
+
+    runManager.startRun({
+      tenantId: user.tenantId,
+      userId: user.id,
+      scopeType: 'channel',
+      scopeId: row.id,
+      initialResponse: res,
+      onBeforeQueue: (emit) => {
+        if (isRegenerate) {
+          emit('messages_replaced', { removedIds });
+        } else {
+          emit('user_message', savedUserMsg);
+        }
+      },
+      onAbort: () => {
         runtime.abortSession(runKey);
-      }
-    };
-    res.on('close', onClientClose);
-
-    try {
-      for (const targetBot of targets) {
-        emit('bot_start', {
-          botId: targetBot.id,
-          botName: targetBot.name,
-          avatarStyle: targetBot.avatarStyle,
-          avatarText: targetBot.avatarText
-        });
-
-        // v0.10.0: Ensure every Bot has a dedicated default workspace when no manual project is bound
-        let effectiveProjectId = row.project_id || targetBot.defaultProjectId || null;
-        if (!effectiveProjectId) {
-          const ws = ensureBotDefaultWorkspaceForUser(appDb, user, targetBot);
-          effectiveProjectId = ws.projectId;
+      },
+      execute: async ({ emit, isAborted }) => {
+        const botReplies: ChannelMessageDTO[] = [];
+        let rollingSummary = row.group_summary || '';
+        let runSet = activeChannelRunKeys.get(row.id);
+        if (!runSet) {
+          runSet = new Set<string>();
+          activeChannelRunKeys.set(row.id, runSet);
         }
+        runSet.add(runKey);
 
-        const groupContextParts: string[] = [];
-        if (row.kind === 'group') {
-          groupContextParts.push(
-            `## 当前工作群「${row.name}」成员\n${channelBots.map((b) => `- ${b.name}（${b.shortTitle}）`).join('\n')}`
-          );
-          if (rollingSummary.trim()) {
-            groupContextParts.push(`## 群工作共享摘要（已沉淀背景与近期结论）\n${rollingSummary.trim()}`);
-          }
-        }
-        if (parentMessageId) {
-          groupContextParts.push('## 话题追问模式\n你正在该条消息的独立话题中继续推进，请紧扣前文直接交付，不重复客套。');
-        }
-        if (replyToSnapshot) {
-          groupContextParts.push(
-            `## 用户引用回复的原消息\n用户正在针对「${replyToSnapshot.senderName}」此前发送的内容直接回复：\n> ${replyToSnapshot.excerpt}\n请紧扣该条引用内容作答，无需复述客套。`
-          );
-        }
-        const mentionedWikis = resolveMentionedWikiPages(appDb, user, content);
-        if (mentionedWikis.length > 0) {
-          groupContextParts.push(
-            '## 用户本次 @ 引用的个人 Wiki 页面（已确认口径，请优先遵循）\n' +
-              mentionedWikis.map((w) => `### Wiki：${w.title}\n${w.content.slice(0, 2200)}`).join('\n\n')
-          );
-        }
+        try {
+          for (const targetBot of targets) {
+            if (isAborted()) break;
+            emit('bot_start', {
+              botId: targetBot.id,
+              botName: targetBot.name,
+              avatarStyle: targetBot.avatarStyle,
+              avatarText: targetBot.avatarText
+            });
 
-        const effectivePermission =
-          body.permission === 'ask' || body.permission === 'accept-edits' || body.permission === 'auto'
-            ? body.permission
-            : settings.defaultPermission || 'ask';
-        const outcome = await runtime.runSessionTurn({
-          user,
-          sessionId: runKey,
-          projectId: effectiveProjectId,
-          selectedExpertId: null,
-          selectedKbIds: Array.from(new Set([...channelKbIds, ...targetBot.kbIds])),
-          mode: settings.defaultMode || 'agent',
-          permission: effectivePermission,
-          modelId: targetBot.model || settings.defaultModel || 'deepseek-flash',
-          thinkingLevel:
-            targetBot.thinkingLevel !== 'default'
-              ? (targetBot.thinkingLevel as ThinkingLevel)
-              : (settings.thinkingLevel as ThinkingLevel) || 'default',
-          history,
-          userContent: content,
-          emit,
-          bot: targetBot,
-          sourceType: 'channel',
-          sourceTitle: row.kind === 'group' ? `群聊 · ${row.name}` : `私信 · ${targetBot.name}`,
-          extraContextBlock: groupContextParts.join('\n\n')
-        });
-
-        if (outcome.errorCode === 'missing_api_key') {
-          return;
-        }
-
-        const cleanBotContent = stripLeadingBotPrefix(outcome.content, targetBot.name) || outcome.content;
-
-        // Background automatic Wiki extraction & conflict check after substantive turn
-        // Skip duplicate background extraction when `save_personal_memory` already persisted memory this turn.
-        let wikiNotices: WikiNoticeDTO[] = [];
-        const savedMemoryByTool = outcome.toolEvents.some(
-          (t) => t.toolName === 'save_personal_memory' && t.status === 'done'
-        );
-        if (!savedMemoryByTool) {
-          try {
-            const notice = await autoExtractWikiAfterTurn({
+            // v0.10.0: Ensure every Bot has a dedicated default workspace when no manual project is bound
+            let effectiveProjectId = row.project_id || targetBot.defaultProjectId || null;
+            if (!effectiveProjectId) {
+              const ws = ensureBotDefaultWorkspaceForUser(appDb, user, targetBot);
+              effectiveProjectId = ws.projectId;
+            }
+            const syncedChatAttachments = syncMessageAttachmentsToProject(
               appDb,
               user,
-              sourceType: 'messages',
+              content,
+              effectiveProjectId,
+              { sourceTitle: row.kind === 'group' ? `群聊 · ${row.name}` : `私信 · ${targetBot.name}` }
+            );
+            if (syncedChatAttachments.some((s) => s.changed)) {
+              emit('project_files_changed', { projectId: effectiveProjectId });
+            }
+
+            const groupContextParts: string[] = [];
+            if (row.kind === 'group') {
+              groupContextParts.push(
+                `## 当前工作群「${row.name}」成员\n${channelBots.map((b) => `- ${b.name}（${b.shortTitle}）`).join('\n')}`
+              );
+              if (rollingSummary.trim()) {
+                groupContextParts.push(`## 群工作共享摘要（已沉淀背景与近期结论）\n${rollingSummary.trim()}`);
+              }
+            }
+            if (parentMessageId) {
+              groupContextParts.push('## 话题追问模式\n你正在该条消息的独立话题中继续推进，请紧扣前文直接交付，不重复客套。');
+            }
+            if (replyToSnapshot) {
+              groupContextParts.push(
+                `## 用户引用回复的原消息\n用户正在针对「${replyToSnapshot.senderName}」此前发送的内容直接回复：\n> ${replyToSnapshot.excerpt}\n请紧扣该条引用内容作答，无需复述客套。`
+              );
+            }
+            const mentionedWikis = resolveMentionedWikiPages(appDb, user, content);
+            if (mentionedWikis.length > 0) {
+              groupContextParts.push(
+                '## 用户本次 @ 引用的个人 Wiki 页面（已确认口径，请优先遵循）\n' +
+                  mentionedWikis.map((w) => `### Wiki：${w.title}\n${w.content.slice(0, 2200)}`).join('\n\n')
+              );
+            }
+
+            const effectivePermission =
+              body.permission === 'ask' || body.permission === 'accept-edits' || body.permission === 'auto'
+                ? body.permission
+                : settings.defaultPermission || 'accept-edits';
+            const resolvedModelId = targetBot.model || settings.defaultModel || 'deepseek-flash';
+            const outcome = await runtime.runSessionTurn({
+              user,
+              sessionId: runKey,
+              projectId: effectiveProjectId,
+              selectedExpertId: null,
+              selectedKbIds: Array.from(new Set([...channelKbIds, ...targetBot.kbIds])),
+              mode: settings.defaultMode || 'agent',
+              permission: effectivePermission,
+              modelId: resolvedModelId,
+              thinkingLevel:
+                targetBot.thinkingLevel !== 'default'
+                  ? (targetBot.thinkingLevel as ThinkingLevel)
+                  : (settings.thinkingLevel as ThinkingLevel) || 'default',
+              history,
+              userContent: content,
+              emit,
+              bot: targetBot,
+              sourceType: 'channel',
+              sourceTitle: row.kind === 'group' ? `群聊 · ${row.name}` : `私信 · ${targetBot.name}`,
+              extraContextBlock: groupContextParts.join('\n\n')
+            });
+
+            if (outcome.errorCode === 'missing_api_key') {
+              return;
+            }
+
+            const cleanBotContent = stripLeadingBotPrefix(outcome.content, targetBot.name) || outcome.content;
+
+            // Speedup #1: Keep sub-1ms deterministic mock extraction inline for unit tests,
+            // and offload live LLM personal-memory extraction asynchronously after bot_done
+            // so real users never wait an extra 5–15s before receiving the completed reply.
+            let wikiNotices: WikiNoticeDTO[] = [];
+            const savedMemoryByTool = outcome.toolEvents.some(
+              (t) => t.toolName === 'save_personal_memory' && t.status === 'done'
+            );
+            const runWikiSync = runtime.isMockModelForUser(user, resolvedModelId);
+            const wikiParams = {
+              appDb,
+              user,
+              sourceType: 'messages' as const,
               sourceId: row.id,
               sourceTitle: row.kind === 'group' ? `群聊 · ${row.name}` : `私信 · ${targetBot.name}`,
               userText: content,
               assistantReply: cleanBotContent,
               runtime
-            });
-            if (notice) {
-              wikiNotices = [notice];
-              emit('wiki_notice', { notices: wikiNotices });
+            };
+            if (!savedMemoryByTool && runWikiSync) {
+              try {
+                const notice = await autoExtractWikiAfterTurn(wikiParams);
+                if (notice) {
+                  wikiNotices = [notice];
+                  emit('wiki_notice', { notices: wikiNotices });
+                }
+              } catch {
+                // Non-fatal background Wiki extraction
+              }
             }
-          } catch {
-            // Non-fatal background Wiki extraction
+
+            const msgId = newId('cmsg');
+            const doneAt = new Date().toISOString();
+
+            // v0.10.0: Link substantive tool/delegate/deliverable runs to an independent task session
+            // so the user can inspect full execution traces & deliverables in 「会话」 without cluttering 「消息」
+            let linkedTaskSessionId: string | null = null;
+            let linkedTaskAssistantMsgId: string | null = null;
+            if (
+              outcome.toolEvents.length > 0 ||
+              outcome.delegateTraces.length > 0 ||
+              outcome.attachments.length > 0
+            ) {
+              linkedTaskSessionId = newId('sess');
+              linkedTaskAssistantMsgId = newId('msg');
+              const taskTitle = `[任务 · ${targetBot.name}] ${content.replace(/\s+/g, ' ').slice(0, 26)}`;
+              appDb.db
+                .prepare(
+                  `INSERT INTO chat_sessions
+                   (id, tenant_id, user_id, project_id, title, mode, permission, model, thinking_level, selected_kb_ids_json, selected_expert_id, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, 'agent', 'accept-edits', ?, ?, ?, ?, ?, ?)`
+                )
+                .run(
+                  linkedTaskSessionId,
+                  user.tenantId,
+                  user.id,
+                  effectiveProjectId,
+                  taskTitle,
+                  outcome.model || settings.defaultModel || 'deepseek-flash',
+                  settings.thinkingLevel || 'default',
+                  JSON.stringify(Array.from(new Set([...channelKbIds, ...targetBot.kbIds]))),
+                  targetBot.roleAssetSlug ? targetBot.slug : null,
+                  now,
+                  doneAt
+                );
+              appDb.db
+                .prepare(
+                  `INSERT INTO chat_messages (id, tenant_id, user_id, session_id, role, content, created_at)
+                   VALUES (?, ?, ?, ?, 'user', ?, ?)`
+                )
+                .run(newId('msg'), user.tenantId, user.id, linkedTaskSessionId, content, now);
+              appDb.db
+                .prepare(
+                  `INSERT INTO chat_messages
+                   (id, tenant_id, user_id, session_id, role, content, thinking, model, token_stats_json, tool_events_json, wiki_notices_json, attachments_json, created_at)
+                   VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?)`
+                )
+                .run(
+                  linkedTaskAssistantMsgId,
+                  user.tenantId,
+                  user.id,
+                  linkedTaskSessionId,
+                  cleanBotContent || '',
+                  outcome.thinking || '',
+                  outcome.model || '',
+                  JSON.stringify(outcome.tokenStats),
+                  JSON.stringify(outcome.toolEvents),
+                  JSON.stringify(wikiNotices),
+                  JSON.stringify(outcome.attachments || []),
+                  doneAt
+                );
+            }
+
+            appDb.db
+              .prepare(
+                `INSERT INTO channel_messages (
+                  id, tenant_id, user_id, channel_id, parent_message_id,
+                  sender_type, sender_name, sender_bot_id, sender_avatar_style, sender_avatar_text,
+                  content, thinking, model, duration_ms, tool_events_json,
+                  delegate_traces_json, attachments_json, token_stats_json, wiki_notices_json, run_id, task_session_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, 'bot', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              )
+              .run(
+                msgId,
+                user.tenantId,
+                user.id,
+                row.id,
+                parentMessageId,
+                targetBot.name,
+                targetBot.id,
+                targetBot.avatarStyle,
+                targetBot.avatarText,
+                cleanBotContent,
+                outcome.thinking,
+                outcome.model,
+                outcome.durationMs,
+                JSON.stringify(outcome.toolEvents),
+                JSON.stringify(outcome.delegateTraces),
+                JSON.stringify(outcome.attachments),
+                JSON.stringify(outcome.tokenStats),
+                JSON.stringify(wikiNotices),
+                outcome.runId,
+                linkedTaskSessionId,
+                doneAt
+              );
+
+            const savedBotMsg = mapChannelMsgRowSafe(
+              appDb,
+              appDb.db.prepare('SELECT * FROM channel_messages WHERE id = ?').get(msgId) as unknown as ChannelMsgRow
+            );
+            botReplies.push(savedBotMsg);
+
+            // Append into in-turn history so if multiple Bots were @mentioned, Bot #2 sees Bot #1's work!
+            history.push({
+              id: msgId,
+              sessionId: row.id,
+              role: 'assistant',
+              content: row.kind === 'group' ? `[${targetBot.name}] ${cleanBotContent}` : cleanBotContent,
+              model: outcome.model,
+              toolEvents: outcome.toolEvents.length > 0 ? outcome.toolEvents : undefined,
+              createdAt: doneAt
+            });
+
+            if (row.kind === 'group') {
+              rollingSummary = buildRollingGroupSummary(
+                rollingSummary,
+                content,
+                targetBot.name,
+                cleanBotContent,
+                outcome.attachments.map((a) => a.name)
+              );
+            }
+
+            const previewLine = `${targetBot.name}：${cleanBotContent.replace(/[#>*`\s]+/g, ' ').trim().slice(0, 48)}`;
+            appDb.db
+              .prepare(
+                `UPDATE chat_channels
+                 SET last_message_preview = ?, last_message_at = ?, group_summary = ?, updated_at = ?
+                 WHERE id = ?`
+              )
+              .run(previewLine, doneAt, rollingSummary, doneAt, row.id);
+
+            emit('bot_done', savedBotMsg);
+
+            if (!savedMemoryByTool && !runWikiSync) {
+              const targetMsgId = msgId;
+              const targetLinkedAsstId = linkedTaskAssistantMsgId;
+              void autoExtractWikiAfterTurn(wikiParams)
+                .then((notice) => {
+                  if (!notice) return;
+                  const noticesJson = JSON.stringify([notice]);
+                  try {
+                    appDb.db
+                      .prepare('UPDATE channel_messages SET wiki_notices_json = ? WHERE id = ?')
+                      .run(noticesJson, targetMsgId);
+                    if (targetLinkedAsstId) {
+                      appDb.db
+                        .prepare('UPDATE chat_messages SET wiki_notices_json = ? WHERE id = ?')
+                        .run(noticesJson, targetLinkedAsstId);
+                    }
+                  } catch {
+                    // DB may be closed during shutdown
+                  }
+                })
+                .catch(() => {
+                  // Non-fatal background Wiki extraction
+                });
+            }
+          }
+
+          const refreshed = loadChannelRow(user.tenantId, user.id, row.id)!;
+          emit('done', {
+            messages: botReplies,
+            channel: mapChannelRow(appDb, user, refreshed)
+          });
+        } finally {
+          const currentSet = activeChannelRunKeys.get(row.id);
+          if (currentSet) {
+            currentSet.delete(runKey);
+            if (currentSet.size === 0) activeChannelRunKeys.delete(row.id);
           }
         }
-
-        const msgId = newId('cmsg');
-        const doneAt = new Date().toISOString();
-
-        // v0.10.0: Link substantive tool/delegate/deliverable runs to an independent task session
-        // so the user can inspect full execution traces & deliverables in 「会话」 without cluttering 「消息」
-        let linkedTaskSessionId: string | null = null;
-        if (
-          outcome.toolEvents.length > 0 ||
-          outcome.delegateTraces.length > 0 ||
-          outcome.attachments.length > 0
-        ) {
-          linkedTaskSessionId = newId('sess');
-          const taskTitle = `[任务 · ${targetBot.name}] ${content.replace(/\s+/g, ' ').slice(0, 26)}`;
-          appDb.db
-            .prepare(
-              `INSERT INTO chat_sessions
-               (id, tenant_id, user_id, project_id, title, mode, permission, model, thinking_level, selected_kb_ids_json, selected_expert_id, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, 'agent', 'accept-edits', ?, ?, ?, ?, ?, ?)`
-            )
-            .run(
-              linkedTaskSessionId,
-              user.tenantId,
-              user.id,
-              effectiveProjectId,
-              taskTitle,
-              outcome.model || settings.defaultModel || 'deepseek-flash',
-              settings.thinkingLevel || 'default',
-              JSON.stringify(Array.from(new Set([...channelKbIds, ...targetBot.kbIds]))),
-              targetBot.roleAssetSlug ? targetBot.slug : null,
-              now,
-              doneAt
-            );
-          appDb.db
-            .prepare(
-              `INSERT INTO chat_messages (id, tenant_id, user_id, session_id, role, content, created_at)
-               VALUES (?, ?, ?, ?, 'user', ?, ?)`
-            )
-            .run(newId('msg'), user.tenantId, user.id, linkedTaskSessionId, content, now);
-          appDb.db
-            .prepare(
-              `INSERT INTO chat_messages
-               (id, tenant_id, user_id, session_id, role, content, thinking, model, token_stats_json, tool_events_json, wiki_notices_json, created_at)
-               VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)`
-            )
-            .run(
-              newId('msg'),
-              user.tenantId,
-              user.id,
-              linkedTaskSessionId,
-              cleanBotContent || '',
-              outcome.thinking || '',
-              outcome.model || '',
-              JSON.stringify(outcome.tokenStats),
-              JSON.stringify(outcome.toolEvents),
-              JSON.stringify(wikiNotices),
-              doneAt
-            );
-        }
-
-        appDb.db
-          .prepare(
-            `INSERT INTO channel_messages (
-              id, tenant_id, user_id, channel_id, parent_message_id,
-              sender_type, sender_name, sender_bot_id, sender_avatar_style, sender_avatar_text,
-              content, thinking, model, duration_ms, tool_events_json,
-              delegate_traces_json, attachments_json, token_stats_json, wiki_notices_json, run_id, task_session_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, 'bot', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          )
-          .run(
-            msgId,
-            user.tenantId,
-            user.id,
-            row.id,
-            parentMessageId,
-            targetBot.name,
-            targetBot.id,
-            targetBot.avatarStyle,
-            targetBot.avatarText,
-            cleanBotContent,
-            outcome.thinking,
-            outcome.model,
-            outcome.durationMs,
-            JSON.stringify(outcome.toolEvents),
-            JSON.stringify(outcome.delegateTraces),
-            JSON.stringify(outcome.attachments),
-            JSON.stringify(outcome.tokenStats),
-            JSON.stringify(wikiNotices),
-            outcome.runId,
-            linkedTaskSessionId,
-            doneAt
-          );
-
-        const savedBotMsg = mapChannelMsgRowSafe(
-          appDb,
-          appDb.db.prepare('SELECT * FROM channel_messages WHERE id = ?').get(msgId) as unknown as ChannelMsgRow
-        );
-        botReplies.push(savedBotMsg);
-
-        // Append into in-turn history so if multiple Bots were @mentioned, Bot #2 sees Bot #1's work!
-        history.push({
-          id: msgId,
-          sessionId: row.id,
-          role: 'assistant',
-          content: row.kind === 'group' ? `[${targetBot.name}] ${cleanBotContent}` : cleanBotContent,
-          model: outcome.model,
-          toolEvents: outcome.toolEvents.length > 0 ? outcome.toolEvents : undefined,
-          createdAt: doneAt
-        });
-
-        if (row.kind === 'group') {
-          rollingSummary = buildRollingGroupSummary(
-            rollingSummary,
-            content,
-            targetBot.name,
-            cleanBotContent,
-            outcome.attachments.map((a) => a.name)
-          );
-        }
-
-        const previewLine = `${targetBot.name}：${cleanBotContent.replace(/[#>*`\s]+/g, ' ').trim().slice(0, 48)}`;
-        appDb.db
-          .prepare(
-            `UPDATE chat_channels
-             SET last_message_preview = ?, last_message_at = ?, group_summary = ?, updated_at = ?
-             WHERE id = ?`
-          )
-          .run(previewLine, doneAt, rollingSummary, doneAt, row.id);
-
-        emit('bot_done', savedBotMsg);
       }
-
-      const refreshed = loadChannelRow(user.tenantId, user.id, row.id)!;
-      emit('done', {
-        messages: botReplies,
-        channel: mapChannelRow(appDb, user, refreshed)
-      });
-    } catch (err) {
-      emit('error', { message: err instanceof Error ? err.message : '消息处理失败，请稍后重试' });
-    } finally {
-      res.off('close', onClientClose);
-      const currentSet = activeChannelRunKeys.get(row.id);
-      if (currentSet) {
-        currentSet.delete(runKey);
-        if (currentSet.size === 0) activeChannelRunKeys.delete(row.id);
-      }
-      res.end();
-    }
+    });
   });
 
   return router;

@@ -11,13 +11,14 @@
  *
  * Usage:
  *   npm run eval:biz
- *   npm run eval:biz -- --only=S1,S3,S12 --concurrency=2 --report=/abs/path/report.md
+ *   npm run eval:biz -- --only=S1,S3,S12 --concurrency=2 --trials=1 --baseline=/abs/prev.json --report=/abs/report.md
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import ExcelJS from 'exceljs';
@@ -1133,7 +1134,224 @@ async function runSingleScenario(spec: ScenarioSpec, creds: ProviderCreds, repoR
   }
 }
 
-function renderMarkdownReport(results: ScenarioResult[], creds: ProviderCreds, totalWallSec: number): string {
+export interface EvalScenarioSnapshot {
+  id: string;
+  name?: string;
+  passed: boolean;
+  durationSec: number;
+  scores: { total: number };
+}
+
+export interface EvalBaselineComparison {
+  baselineVersion: string;
+  pairedCount: number;
+  currentFullPass: number;
+  baselineFullPass: number;
+  passRateDeltaPct: number;
+  currentScoreSum: number;
+  baselineScoreSum: number;
+  scoreDelta: number;
+  avgDurationDeltaSec: number;
+  wins: number;
+  losses: number;
+  ties: number;
+  winRatePct: number;
+  regressedIds: string[];
+  improvedIds: string[];
+  promotionVerdict: 'promote' | 'hold' | 'regress';
+  perScenario: Array<{
+    id: string;
+    baselineScore: number;
+    currentScore: number;
+    scoreDelta: number;
+    baselineSec: number;
+    currentSec: number;
+    durationDeltaSec: number;
+    outcome: 'win' | 'loss' | 'tie';
+  }>;
+}
+
+export function compareEvalRuns(
+  currentResults: EvalScenarioSnapshot[],
+  baselineResults: EvalScenarioSnapshot[],
+  baselineVersion = 'baseline'
+): EvalBaselineComparison {
+  const baseById = new Map<string, EvalScenarioSnapshot>();
+  for (const b of baselineResults) {
+    baseById.set(b.id, b);
+  }
+  const perScenario: EvalBaselineComparison['perScenario'] = [];
+  let currentFullPass = 0;
+  let baselineFullPass = 0;
+  let currentScoreSum = 0;
+  let baselineScoreSum = 0;
+  let currentDurSum = 0;
+  let baselineDurSum = 0;
+  let wins = 0;
+  let losses = 0;
+  let ties = 0;
+  const regressedIds: string[] = [];
+  const improvedIds: string[] = [];
+
+  for (const cur of currentResults) {
+    const base = baseById.get(cur.id);
+    if (!base) continue;
+    const curScore = Number(cur.scores?.total ?? 0);
+    const baseScore = Number(base.scores?.total ?? 0);
+    const curSec = Number(cur.durationSec ?? 0);
+    const baseSec = Number(base.durationSec ?? 0);
+    const scoreDelta = curScore - baseScore;
+    const durationDeltaSec = Number((curSec - baseSec).toFixed(1));
+    if (cur.passed) currentFullPass += 1;
+    if (base.passed) baselineFullPass += 1;
+    currentScoreSum += curScore;
+    baselineScoreSum += baseScore;
+    currentDurSum += curSec;
+    baselineDurSum += baseSec;
+
+    let outcome: 'win' | 'loss' | 'tie' = 'tie';
+    if (scoreDelta > 0) {
+      outcome = 'win';
+      wins += 1;
+      improvedIds.push(cur.id);
+    } else if (scoreDelta < 0) {
+      outcome = 'loss';
+      losses += 1;
+      regressedIds.push(cur.id);
+    } else if (cur.passed && base.passed && Math.abs(durationDeltaSec) >= 15) {
+      if (durationDeltaSec < 0) {
+        outcome = 'win';
+        wins += 1;
+      } else {
+        outcome = 'loss';
+        losses += 1;
+      }
+    } else {
+      ties += 1;
+    }
+
+    perScenario.push({
+      id: cur.id,
+      baselineScore: baseScore,
+      currentScore: curScore,
+      scoreDelta,
+      baselineSec: baseSec,
+      currentSec: curSec,
+      durationDeltaSec,
+      outcome
+    });
+  }
+
+  const pairedCount = perScenario.length;
+  const curPassPct = pairedCount > 0 ? (currentFullPass / pairedCount) * 100 : 0;
+  const basePassPct = pairedCount > 0 ? (baselineFullPass / pairedCount) * 100 : 0;
+  const passRateDeltaPct = Number((curPassPct - basePassPct).toFixed(1));
+  const avgDurationDeltaSec =
+    pairedCount > 0 ? Number(((currentDurSum - baselineDurSum) / pairedCount).toFixed(1)) : 0;
+  const decided = wins + losses;
+  const winRatePct = decided > 0 ? Number(((wins / decided) * 100).toFixed(1)) : 100;
+
+  let promotionVerdict: 'promote' | 'hold' | 'regress' = 'hold';
+  if (pairedCount > 0) {
+    if (currentScoreSum < baselineScoreSum || currentFullPass < baselineFullPass) {
+      promotionVerdict = 'regress';
+    } else if (
+      regressedIds.length === 0 &&
+      (currentScoreSum > baselineScoreSum || currentFullPass > baselineFullPass || avgDurationDeltaSec <= -10)
+    ) {
+      promotionVerdict = 'promote';
+    } else {
+      promotionVerdict = 'hold';
+    }
+  }
+
+  return {
+    baselineVersion,
+    pairedCount,
+    currentFullPass,
+    baselineFullPass,
+    passRateDeltaPct,
+    currentScoreSum,
+    baselineScoreSum,
+    scoreDelta: currentScoreSum - baselineScoreSum,
+    avgDurationDeltaSec,
+    wins,
+    losses,
+    ties,
+    winRatePct,
+    regressedIds,
+    improvedIds,
+    promotionVerdict,
+    perScenario
+  };
+}
+
+export interface MultiTrialMetrics {
+  trialsPerScenario: number;
+  scenarioCount: number;
+  passAt1Pct: number;
+  passAtKPct: number;
+  passCaretKPct: number;
+  perScenario: Array<{
+    id: string;
+    trials: number;
+    passCount: number;
+    passAtK: boolean;
+    passCaretK: boolean;
+  }>;
+}
+
+export function computeMultiTrialMetrics(
+  trialsByScenario: Array<{ id: string; trialResults: Array<{ passed: boolean }> }>
+): MultiTrialMetrics {
+  const scenarioCount = trialsByScenario.length;
+  if (scenarioCount === 0) {
+    return { trialsPerScenario: 1, scenarioCount: 0, passAt1Pct: 0, passAtKPct: 0, passCaretKPct: 0, perScenario: [] };
+  }
+  const trialsPerScenario = Math.max(1, ...trialsByScenario.map((s) => s.trialResults.length));
+  let pass1Hits = 0;
+  let passKHits = 0;
+  let passCaretHits = 0;
+  const perScenario = trialsByScenario.map((s) => {
+    const passCount = s.trialResults.filter((t) => t.passed).length;
+    const pass1 = Boolean(s.trialResults[0]?.passed);
+    const passAtK = passCount >= 1;
+    const passCaretK = s.trialResults.length > 0 && passCount === s.trialResults.length;
+    if (pass1) pass1Hits += 1;
+    if (passAtK) passKHits += 1;
+    if (passCaretK) passCaretHits += 1;
+    return { id: s.id, trials: s.trialResults.length, passCount, passAtK, passCaretK };
+  });
+  return {
+    trialsPerScenario,
+    scenarioCount,
+    passAt1Pct: Number(((pass1Hits / scenarioCount) * 100).toFixed(1)),
+    passAtKPct: Number(((passKHits / scenarioCount) * 100).toFixed(1)),
+    passCaretKPct: Number(((passCaretHits / scenarioCount) * 100).toFixed(1)),
+    perScenario
+  };
+}
+
+function resolveCurrentPackageVersion(repoRoot: string): string {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as { version?: string };
+    return pkg.version || '0.17.0';
+  } catch {
+    return '0.17.0';
+  }
+}
+
+function renderMarkdownReport(
+  results: ScenarioResult[],
+  creds: ProviderCreds,
+  totalWallSec: number,
+  opts?: {
+    version?: string;
+    comparison?: EvalBaselineComparison | null;
+    multiTrial?: MultiTrialMetrics | null;
+  }
+): string {
+  const ver = opts?.version || '0.17.0';
   const total = results.length;
   const fullPass = results.filter((r) => r.passed).length;
   const sumScore = results.reduce((acc, r) => acc + r.scores.total, 0);
@@ -1152,31 +1370,54 @@ function renderMarkdownReport(results: ScenarioResult[], creds: ProviderCreds, t
   const new5Pass = new5.filter((r) => r.passed).length;
 
   const lines: string[] = [
-    `# Telo v0.15.0 Harness 扩容与 16 场景真模型业务量化评测报告`,
+    `# Telo v${ver} Harness 业务场景真模型量化评测报告`,
     '',
     `- **评测日期**：${new Date().toISOString().slice(0, 10)}`,
-    `- **测试版本**：Telo \`v0.15.0\`（隔离临时库运行，零触碰用户真实库与 WeKnora）`,
+    `- **测试版本**：Telo \`v${ver}\`（隔离临时库运行，零触碰用户真实库与 WeKnora）`,
     `- **主力模型**：\`${creds.model}\``,
     `- **总墙钟耗时**：${totalWallSec.toFixed(1)}s（单场景平均 ${avgSec.toFixed(1)}s）`,
     '',
     '## 一、核心量化达标率总览',
     '',
-    '| 指标维度 | v0.15.0 实测结果 | 对比 v0.12.5 基线 |',
+    `| 指标维度 | v${ver} 实测结果 | 对比参考 |`,
     '| :--- | :--- | :--- |',
-    `| **全量 16 场景满分达标率** | **${fullPass} / ${total}（${((fullPass / total) * 100).toFixed(1)}%）** | 新增 5 个高频业务场景（原仅 11 场景） |`,
+    `| **本轮满分达标率** | **${fullPass} / ${total}（${((fullPass / total) * 100).toFixed(1)}%）** | 新增 5 个高频业务场景（原仅 11 场景） |`,
     `| **综合量化得分率（满分 ${maxScore}）** | **${sumScore} / ${maxScore}（${((sumScore / maxScore) * 100).toFixed(1)}%）** | — |`,
     `| **原 11 个高校经典场景同比** | **${classicPass} / ${classic11.length}（${classic11.length ? ((classicPass / classic11.length) * 100).toFixed(1) : '0'}%）**，均耗 **${classicAvg.toFixed(1)}s** | v0.12.5：10/11（90.9%），均耗 274.5s（S3 幻觉失败） |`,
-    `| **新增 5 个高频实战场景达标率** | **${new5Pass} / ${new5.length}（${new5.length ? ((new5Pass / new5.length) * 100).toFixed(1) : '0'}%）** | 首次纳入量化基准 |`,
+    `| **新增 5 个高频实战场景达标率** | **${new5Pass} / ${new5.length}（${new5.length ? ((new5Pass / new5.length) * 100).toFixed(1) : '0'}%）** | — |`,
     `| 维度 1：派活准确与真实执行率 | **${dispatchRate}%**（假交付幻觉 **${phantomCount}** 次） | v0.12.5 存在 1 次 S3 假交付幻觉 |`,
     `| 维度 2：业务埋雷/红线检出率 | **${trapRate}%** | — |`,
-    `| 维度 3：Office/代码成品结构达标率 | **${artifactRate}%** | 新增 docx/exceljs/4版式pptx 硬校验 |`,
-    `| 维度 4：端到端稳态完成率 | **${completionRate}%** | — |`,
+    `| 维度 3：Office/代码成品结构达标率 | **${artifactRate}%** | docx/exceljs/4版式pptx 硬校验 |`,
+    `| 维度 4：端到端稳态完成率 | **${completionRate}%** | — |`
+  ];
+
+  if (opts?.multiTrial && opts.multiTrial.trialsPerScenario > 1) {
+    const mt = opts.multiTrial;
+    lines.push(
+      `| **多轮稳态指标（k=${mt.trialsPerScenario}）** | **pass@1=${mt.passAt1Pct}% · pass@${mt.trialsPerScenario}=${mt.passAtKPct}% · pass^${mt.trialsPerScenario}=${mt.passCaretKPct}%** | 连续全过率衡量低成本模型真实稳态 |`
+    );
+  }
+
+  if (opts?.comparison && opts.comparison.pairedCount > 0) {
+    const cmp = opts.comparison;
+    const sign = (n: number) => (n > 0 ? `+${n}` : `${n}`);
+    lines.push(
+      '',
+      `## 一（续）、基线同题对比（vs \`${cmp.baselineVersion}\`，配对 ${cmp.pairedCount} 题）`,
+      '',
+      `- **晋级建议**：**\`${cmp.promotionVerdict.toUpperCase()}\`**（满分率 ${sign(cmp.passRateDeltaPct)} pt｜总分 ${sign(cmp.scoreDelta)}｜单题均耗 ${sign(cmp.avgDurationDeltaSec)}s｜胜/负/平 = ${cmp.wins}/${cmp.losses}/${cmp.ties}，决胜胜率 ${cmp.winRatePct}%）`,
+      cmp.improvedIds.length > 0 ? `- **提分场景**：${cmp.improvedIds.join('、')}` : '- **提分场景**：无',
+      cmp.regressedIds.length > 0 ? `- **退步场景**：${cmp.regressedIds.join('、')}` : '- **退步场景**：无（0 回归）'
+    );
+  }
+
+  lines.push(
     '',
-    '## 二、16 场景逐项量化成绩单',
+    '## 二、逐项量化成绩单',
     '',
     '| 编号 | 业务场景 | 实派助手 | 耗时 | 四维分 (派/雷/产/完) | 结论 | 真实交付成品与核验摘要 | 备注 / 同比 |',
     '| :--- | :--- | :--- | ---: | :---: | :---: | :--- | :--- |'
-  ];
+  );
 
   for (const r of results) {
     const bots = r.delegatedBots.length ? r.delegatedBots.join(', ') : '无';
@@ -1199,9 +1440,9 @@ function renderMarkdownReport(results: ScenarioResult[], creds: ProviderCreds, t
   }
 
   const imperfect = results.filter((r) => !r.passed);
-  lines.push('', '## 三、未满分项深度归因与 Wave 2 (`v0.15.1`) 针对性改进项', '');
+  lines.push('', '## 三、未满分项归因与针对性改进项', '');
   if (imperfect.length === 0) {
-    lines.push('- 本轮全部 16 个真实业务场景均拿下 **4/4 满分**，零假交付幻觉、零公式错误、全部埋雷红线 100% 检出。');
+    lines.push('- 本轮全部评测场景均拿下 **4/4 满分**，零假交付幻觉、零公式错误、全部埋雷红线 100% 检出。');
   } else {
     for (const r of imperfect) {
       lines.push(`- **${r.id}（${r.name}，${r.scores.total}/4）**：${r.notes.join('；')}`);
@@ -1217,6 +1458,11 @@ async function main() {
   const concArg = Number(
     args.find((a) => a.startsWith('--concurrency='))?.slice(12) || process.env.TELO_EVAL_CONCURRENCY || '2'
   );
+  const trialsArg = Number(
+    args.find((a) => a.startsWith('--trials='))?.slice(9) || process.env.TELO_EVAL_TRIALS || '1'
+  );
+  const baselineArg =
+    args.find((a) => a.startsWith('--baseline='))?.slice(11) || process.env.TELO_EVAL_BASELINE || '';
   const modelArg =
     args.find((a) => a.startsWith('--model='))?.slice(8) ||
     process.env.TELO_EVAL_MODEL ||
@@ -1225,6 +1471,7 @@ async function main() {
     args.find((a) => a.startsWith('--report='))?.slice(9) || process.env.TELO_EVAL_REPORT || '';
 
   const concurrency = Math.max(1, Math.min(4, Number.isFinite(concArg) ? concArg : 2));
+  const trials = Math.max(1, Math.min(5, Number.isFinite(trialsArg) ? Math.round(trialsArg) : 1));
   const selectedIds = onlyArg
     ? new Set(onlyArg.split(',').map((s) => s.trim().toUpperCase()).filter(Boolean))
     : null;
@@ -1235,51 +1482,89 @@ async function main() {
 
   const creds = resolveProviderCredentials(modelArg);
   const repoRoot = path.resolve(process.cwd(), '..', '..');
+  const pkgVersion = resolveCurrentPackageVersion(repoRoot);
   console.log(
-    `[Telo BizEval v0.15.0] Running ${queue.length} real-model scenarios | model=${creds.model} | concurrency=${concurrency} | source=${creds.sourceLabel}`
+    `[Telo BizEval v${pkgVersion}] Running ${queue.length} real-model scenarios × ${trials} trial(s) | model=${creds.model} | concurrency=${concurrency} | source=${creds.sourceLabel}`
   );
 
   const wallStart = Date.now();
-  const resultsByIndex: ScenarioResult[] = new Array(queue.length);
+  const trialsByIdx: ScenarioResult[][] = queue.map(() => []);
+  const flatJobs: Array<{ idx: number; trial: number; spec: ScenarioSpec }> = [];
+  for (let t = 0; t < trials; t += 1) {
+    queue.forEach((spec, idx) => flatJobs.push({ idx, trial: t + 1, spec }));
+  }
   let cursor = 0;
 
   const worker = async () => {
     while (true) {
-      const idx = cursor;
+      const jobIdx = cursor;
       cursor += 1;
-      if (idx >= queue.length) break;
-      const spec = queue[idx]!;
-      console.log(`  [START] ${spec.id} ${spec.name} ...`);
+      if (jobIdx >= flatJobs.length) break;
+      const { idx, trial, spec } = flatJobs[jobIdx]!;
+      const trialPrefix = trials > 1 ? `[T${trial}/${trials}] ` : '';
+      console.log(`  [START] ${trialPrefix}${spec.id} ${spec.name} ...`);
       const res = await runSingleScenario(spec, creds, repoRoot);
-      resultsByIndex[idx] = res;
+      trialsByIdx[idx]!.push(res);
       const tag = res.passed ? 'PASS 4/4' : `SCORE ${res.scores.total}/4`;
       console.log(
-        `  [${tag}] ${res.id} ${res.name} (${res.durationSec}s) | bots=[${res.delegatedBots.join(',')}] | files=${res.artifacts.length}${res.notes.length ? ` | ${res.notes.join('; ')}` : ''}`
+        `  [${tag}] ${trialPrefix}${res.id} ${res.name} (${res.durationSec}s) | bots=[${res.delegatedBots.join(',')}] | files=${res.artifacts.length}${res.notes.length ? ` | ${res.notes.join('; ')}` : ''}`
       );
       if (reportArg) {
-        const partial = resultsByIndex.filter(Boolean);
+        const partial = trialsByIdx.map((arr) => arr[0]).filter((x): x is ScenarioResult => Boolean(x));
         const absReport = path.resolve(reportArg);
         fs.mkdirSync(path.dirname(absReport), { recursive: true });
         fs.writeFileSync(
           absReport.replace(/\.md$/i, '.partial.json'),
-          JSON.stringify({ version: '0.15.0', model: creds.model, completed: partial.length, total: queue.length, results: partial }, null, 2),
+          JSON.stringify({ version: pkgVersion, model: creds.model, completed: partial.length, total: queue.length, results: partial }, null, 2),
           'utf8'
         );
       }
     }
   };
 
-  await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, () => worker()));
+  await Promise.all(Array.from({ length: Math.min(concurrency, flatJobs.length) }, () => worker()));
+
+  const resultsByIndex: ScenarioResult[] = trialsByIdx.map((arr) => arr[0]!);
+  const multiTrial: MultiTrialMetrics | null =
+    trials > 1
+      ? computeMultiTrialMetrics(
+          queue.map((spec, idx) => ({ id: spec.id, trialResults: trialsByIdx[idx]! }))
+        )
+      : null;
+
+  let comparison: EvalBaselineComparison | null = null;
+  if (baselineArg) {
+    const basePath = path.resolve(baselineArg);
+    if (fs.existsSync(basePath)) {
+      const parsed = JSON.parse(fs.readFileSync(basePath, 'utf8')) as {
+        version?: string;
+        results?: EvalScenarioSnapshot[];
+      };
+      if (Array.isArray(parsed.results) && parsed.results.length > 0) {
+        comparison = compareEvalRuns(resultsByIndex, parsed.results, parsed.version || path.basename(basePath));
+        console.log(
+          `[BASELINE DIFF vs ${comparison.baselineVersion}] verdict=${comparison.promotionVerdict} | paired=${comparison.pairedCount} | passDelta=${comparison.passRateDeltaPct}pt | scoreDelta=${comparison.scoreDelta} | avgDurDelta=${comparison.avgDurationDeltaSec}s | W/L/T=${comparison.wins}/${comparison.losses}/${comparison.ties}`
+        );
+      }
+    } else {
+      console.warn(`[BASELINE WARN] Baseline file not found: ${basePath}`);
+    }
+  }
 
   const wallSec = (Date.now() - wallStart) / 1000;
   const fullPass = resultsByIndex.filter((r) => r.passed).length;
   const sumScore = resultsByIndex.reduce((a, r) => a + r.scores.total, 0);
   const maxScore = resultsByIndex.length * 4;
   console.log(
-    `\nTELO BIZ EVAL SUMMARY: ${fullPass}/${resultsByIndex.length} FULL PASS (${((fullPass / resultsByIndex.length) * 100).toFixed(1)}%) | Composite ${sumScore}/${maxScore} (${((sumScore / maxScore) * 100).toFixed(1)}%) | wall=${wallSec.toFixed(1)}s`
+    `\nTELO BIZ EVAL SUMMARY: ${fullPass}/${resultsByIndex.length} FULL PASS (${((fullPass / resultsByIndex.length) * 100).toFixed(1)}%) | Composite ${sumScore}/${maxScore} (${((sumScore / maxScore) * 100).toFixed(1)}%) | wall=${wallSec.toFixed(1)}s` +
+      (multiTrial ? ` | pass@1=${multiTrial.passAt1Pct}% pass@${multiTrial.trialsPerScenario}=${multiTrial.passAtKPct}% pass^${multiTrial.trialsPerScenario}=${multiTrial.passCaretKPct}%` : '')
   );
 
-  const md = renderMarkdownReport(resultsByIndex, creds, wallSec);
+  const md = renderMarkdownReport(resultsByIndex, creds, wallSec, {
+    version: pkgVersion,
+    comparison,
+    multiTrial
+  });
   if (reportArg) {
     const absReport = path.resolve(reportArg);
     fs.mkdirSync(path.dirname(absReport), { recursive: true });
@@ -1288,13 +1573,15 @@ async function main() {
       absReport.replace(/\.md$/i, '.json'),
       JSON.stringify(
         {
-          version: '0.15.0',
+          version: pkgVersion,
           model: creds.model,
           wallSec,
           fullPass,
           total: resultsByIndex.length,
           sumScore,
           maxScore,
+          multiTrial,
+          comparison,
           results: resultsByIndex
         },
         null,
@@ -1306,4 +1593,9 @@ async function main() {
   }
 }
 
-void main();
+const isMainEntry =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]!) === path.resolve(fileURLToPath(import.meta.url));
+if (isMainEntry) {
+  void main();
+}

@@ -80,7 +80,7 @@ export const FileTypeIcon: React.FC<FileTypeIconProps> = ({
     primary = '#4F46E5';
     tint = '#EEF2FF';
     fold = '#C7D2FE';
-    badge = 'M↓';
+    badge = 'MD';
   } else if (e === 'html' || e === 'htm') {
     kind = 'html';
     primary = '#0891B2';
@@ -95,7 +95,7 @@ export const FileTypeIcon: React.FC<FileTypeIconProps> = ({
     badge = 'IMG';
   }
 
-  const fontSize = badge.length === 1 ? 13 : badge.length === 2 ? 10.5 : badge.length === 3 ? 8.2 : 7;
+  const fontSize = badge.length === 1 ? 13 : badge.length === 2 ? 10 : badge.length === 3 ? 8.2 : 7;
 
   return (
     <span
@@ -136,7 +136,7 @@ export const FileTypeIcon: React.FC<FileTypeIconProps> = ({
         <rect x="6" y="18.2" width="24" height="12.2" rx="4" fill={primary} />
         <text
           x="18"
-          y={badge.length === 1 ? '28.2' : '27'}
+          y={badge.length === 1 ? '28.2' : badge.length === 2 ? '27.8' : badge.length === 3 ? '27.2' : '26.8'}
           textAnchor="middle"
           fill="#FFFFFF"
           fontSize={fontSize}

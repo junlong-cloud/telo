@@ -2651,7 +2651,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ? `v${desktopInfo.version.replace(/^v/i, '')}`
                     : health?.version
                       ? `v${health.version.replace(/^v/i, '')}`
-                      : 'v0.16.0'}
+                      : 'v0.17.0'}
                 </span>
               </div>
 
@@ -2662,7 +2662,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="settings-row">
                     <div className="settings-row-info">
                       <div className="settings-row-label">
-                        当前桌面端版本：v{desktopInfo?.version || '0.16.0'}
+                        当前桌面端版本：v{desktopInfo?.version || '0.17.0'}
                       </div>
                       <div className="storage-path-sub">
                         {updateState?.message ||
@@ -2959,9 +2959,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
-              {/* 电源 */}
+              {/* 电源与后台托盘 */}
               <div className="settings-card">
-                <div className="settings-card-title">电源</div>
+                <div className="settings-card-title">电源与托盘</div>
+                {desktopMode && (
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <span>关闭窗口时缩进系统托盘</span>
+                        <span
+                          className="help-tip"
+                          title="点右上角关闭键时缩进托盘继续跑完后台长任务，并在完工或需要确认时弹出系统通知；右键托盘图标可彻底退出"
+                        >
+                          <HelpCircle size={13} />
+                        </span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`switch ${settings.desktopCloseToTray !== false ? 'on' : ''}`}
+                      role="switch"
+                      aria-checked={settings.desktopCloseToTray !== false}
+                      aria-label="关闭窗口时缩进系统托盘"
+                      onClick={() => {
+                        const nextVal = settings.desktopCloseToTray === false;
+                        void onUpdateSettings({ desktopCloseToTray: nextVal });
+                      }}
+                    />
+                  </div>
+                )}
                 {desktopMode && (
                   <div className="settings-row">
                     <div className="settings-row-info">

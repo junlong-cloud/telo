@@ -26,6 +26,7 @@ import type {
   PermissionPolicy,
   ResolveClarityRequest,
   RunMode,
+  SkillTelemetryTriggerMode,
   ThinkingLevel,
   TokenStatsDTO,
   ToolApprovalDTO,
@@ -57,6 +58,8 @@ import {
 import {
   buildProDocxBuffer,
   buildProXlsxBuffer,
+  patchDocxSectionBuffer,
+  patchXlsxCellsBuffer,
   type ProXlsxSheetInput
 } from './office-engine.js';
 import { getUserSettings, resolveProviderForModel, type ResolvedProvider } from './settings.js';
@@ -85,13 +88,19 @@ import {
   finishAgentRun,
   isToolDisabledByCapabilityPolicy,
   HarnessGuard,
+  recordSkillRunTelemetry,
   resolveContextCompactTriggerChars,
   type HarnessBudgetConfig
 } from './harness.js';
 import { getBotByIdOrSlug, listBotsForUser, listBotTeamsForUser } from './bots.js';
 import { buildTeloChiefTools, ensureBotDmChannel } from './telo-chief-tools.js';
 import type { BrowserEngineManager } from './browser-engine.js';
-import { detectPythonRuntime, runProjectScriptForUser } from './project-sandbox.js';
+import {
+  detectPythonRuntime,
+  runProjectScriptForUser,
+  snapshotProjectDirFiles,
+  syncChangedProjectDirFiles
+} from './project-sandbox.js';
 import { classifyLocalCommand, executeLocalCommand, isLocalShellEnabled } from './local-shell.js';
 import {
   buildProjectContextPromptBlock,
@@ -112,6 +121,7 @@ import {
 } from './bot-intelligence.js';
 
 export const MAX_SAME_BOT_DELEGATIONS_PER_TURN = 2;
+export const MAX_TOTAL_DELEGATIONS_PER_TURN = 4;
 
 const BINARY_VALIDATOR_EXTS = new Set(['.docx', '.xlsx', '.pptx', '.pdf', '.zip', '.png', '.jpg', '.jpeg']);
 
@@ -202,6 +212,7 @@ export interface SessionRunParams {
   taskSessionId?: string | null;
   extraContextBlock?: string;
   delegateDepth?: number;
+  parentSessionId?: string;
   rootSourceType?: AgentRunDTO['sourceType'];
   parentSignal?: AbortSignal;
   parentGetAssistantTextLength?: () => number;
@@ -211,6 +222,12 @@ export interface SessionRunParams {
   ) => void;
   harnessOverrides?: Partial<HarnessBudgetConfig>;
   skipPersonalMemory?: boolean;
+  onBeforeFinalizeRework?: (snapshot: {
+    content: string;
+    toolEvents: ToolEventDTO[];
+    attachments: ChannelAttachmentDTO[];
+    validatorReport: string;
+  }) => { reworkPrompt: string; eventTag?: string; progressStep?: string } | null;
 }
 
 export interface SessionRunOutcome {
@@ -225,6 +242,7 @@ export interface SessionRunOutcome {
   attachments: ChannelAttachmentDTO[];
   harnessEvents: string[];
   validatorReport: string;
+  reworkCount?: number;
   errorCode?: string;
 }
 
@@ -245,6 +263,8 @@ const WRITE_TOOLS = new Set([
   'export_office_document',
   'create_pptx_deck',
   'edit_pptx_deck',
+  'patch_docx_section',
+  'patch_xlsx_cells',
   ...PLUGIN_WRITE_TOOLS
 ]);
 
@@ -574,11 +594,39 @@ export function shouldSkipAutoKbLightSearch(userContent: string): boolean {
   return false;
 }
 
+function getApprovalScope(toolName: string): { key: string; label: string } {
+  if (toolName === 'run_local_command') {
+    return { key: 'local_command', label: '本会话记住：允许本机终端修改命令' };
+  }
+  if (WRITE_TOOLS.has(toolName)) {
+    return { key: 'write_project_files', label: '本会话记住：允许本项目内写入文件' };
+  }
+  return { key: `tool:${toolName}`, label: `本会话记住：允许调用 ${toolName}` };
+}
+
+function getSyncedProjectFileName(
+  appDb: AppDatabase | undefined,
+  tenantId: string | undefined,
+  projectId: string | null | undefined,
+  fileName: string
+): string | null {
+  if (!appDb || !tenantId || !projectId || !fileName) return null;
+  try {
+    const row = appDb.db
+      .prepare('SELECT name FROM project_files WHERE tenant_id = ? AND project_id = ? AND name = ? LIMIT 1')
+      .get(tenantId, projectId, fileName) as { name: string } | undefined;
+    return row?.name || null;
+  } catch {
+    return null;
+  }
+}
+
 function expandAttachmentMarkersForModel(
   raw: string,
   appDb?: AppDatabase,
   tenantId?: string,
-  userId?: string
+  userId?: string,
+  projectId?: string | null
 ): string {
   const re = /^<!--TELO_ATT:([\s\S]*?)-->\r?\n?/;
   const match = re.exec(raw);
@@ -615,8 +663,14 @@ function expandAttachmentMarkersForModel(
             }
           | undefined;
         if (row) {
+          const syncedName = getSyncedProjectFileName(appDb, tenantId, projectId, row.name);
+          const syncedNote = syncedName
+            ? `；原文件已同步至当前项目目录「${syncedName}」，可直接用于脚本计算、套版导出或 PPT 编辑`
+            : '';
           if (item.isImage || String(row.mime_type || '').startsWith('image/')) {
-            blocks.push(`[用户上传了图片附件「${row.name}」（attachmentId=${row.id}，${Math.max(1, Math.round(row.size_bytes / 1024))} KB）]`);
+            blocks.push(
+              `[用户上传了图片附件「${row.name}」（attachmentId=${row.id}，${Math.max(1, Math.round(row.size_bytes / 1024))} KB${syncedNote}）]`
+            );
           } else if (row.extracted_text && row.extracted_text.trim()) {
             const full = row.extracted_text;
             const excerpt = full.slice(0, 12000);
@@ -624,10 +678,10 @@ function expandAttachmentMarkersForModel(
               full.length > 12000
                 ? `\n…（已注入前 12,000 字，共 ${full.length} 字；如需阅读后半部分请调用 read_chat_attachment(attachmentId="${row.id}", offset=12000)）`
                 : '';
-            blocks.push(`【用户上传附件：${row.name}（attachmentId=${row.id}）】\n${excerpt}${truncNote}`);
+            blocks.push(`【用户上传附件：${row.name}（attachmentId=${row.id}${syncedNote}）】\n${excerpt}${truncNote}`);
           } else {
             blocks.push(
-              `[用户上传了附件「${row.name}」（attachmentId=${row.id}，${row.ext} 格式，未提取到纯文本正文）]`
+              `[用户上传了附件「${row.name}」（attachmentId=${row.id}，${row.ext} 格式，未提取到纯文本正文${syncedNote}）]`
             );
           }
           continue;
@@ -660,7 +714,8 @@ function extractTurnChatAttachmentContext(
   history: MessageDTO[],
   appDb: AppDatabase,
   tenantId: string,
-  userId: string
+  userId: string,
+  projectId?: string | null
 ): string {
   const re = /^<!--TELO_ATT:([\s\S]*?)-->\r?\n?/;
   const candidateTexts: string[] = [rawUserContent];
@@ -702,9 +757,15 @@ function extractTurnChatAttachmentContext(
               }
             | undefined;
           if (!row) continue;
+          const syncedName = getSyncedProjectFileName(appDb, tenantId, projectId, row.name);
+          const syncedNote = syncedName
+            ? `；原文件已同步至项目目录「${syncedName}」，可直接用脚本/套版/PPT 工具读取`
+            : '';
           const remaining = Math.max(0, 9000 - totalChars);
           if (item.isImage || String(row.mime_type || '').startsWith('image/')) {
-            blocks.push(`- 图片附件「${row.name}」（attachmentId=${row.id}，${Math.max(1, Math.round(row.size_bytes / 1024))} KB）`);
+            blocks.push(
+              `- 图片附件「${row.name}」（attachmentId=${row.id}，${Math.max(1, Math.round(row.size_bytes / 1024))} KB${syncedNote}）`
+            );
           } else if (row.extracted_text && row.extracted_text.trim()) {
             const perCap = Math.min(4500, remaining);
             const excerpt = perCap > 200 ? row.extracted_text.slice(0, perCap) : '';
@@ -712,11 +773,13 @@ function extractTurnChatAttachmentContext(
               row.extracted_text.length > excerpt.length
                 ? `\n…（已透传前 ${excerpt.length} 字，全文共 ${row.extracted_text.length} 字，请调用 \`read_chat_attachment(attachmentId="${row.id}", offset=${excerpt.length})\` 续读）`
                 : '';
-            const block = `### 附件：${row.name}（attachmentId=${row.id}）\n${excerpt}${moreNote}`;
+            const block = `### 附件：${row.name}（attachmentId=${row.id}${syncedNote}）\n${excerpt}${moreNote}`;
             blocks.push(block);
             totalChars += block.length;
           } else {
-            blocks.push(`- 附件「${row.name}」（attachmentId=${row.id}，${row.ext} 格式，未提取到纯文本正文）`);
+            blocks.push(
+              `- 附件「${row.name}」（attachmentId=${row.id}，${row.ext} 格式，未提取到纯文本正文${syncedNote}）`
+            );
           }
         } else if (item.inlineText && item.name && !seenIds.has(`inline:${item.name}`)) {
           seenIds.add(`inline:${item.name}`);
@@ -1704,6 +1767,35 @@ export class PiRuntimeManager {
   >();
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
   private readonly pendingClarities = new Map<string, PendingClarityEntry>();
+  private readonly childToParentSession = new Map<string, string>();
+  private readonly activeChildSessions = new Map<string, Set<string>>();
+  private readonly sessionRememberedApprovals = new Map<string, Set<string>>();
+
+  private resolveRootSessionId(sessionId: string): string {
+    let curr = sessionId;
+    const visited = new Set<string>();
+    while (this.childToParentSession.has(curr) && !visited.has(curr)) {
+      visited.add(curr);
+      curr = this.childToParentSession.get(curr)!;
+    }
+    return curr;
+  }
+
+  private resolveApprovalMemoryKey(sessionId: string): string {
+    const root = this.resolveRootSessionId(sessionId);
+    const chMatch = /^chn:([^:]+)(?::|$)/.exec(root);
+    return chMatch ? `chn:${chMatch[1]}` : root;
+  }
+
+  hasRememberedApproval(sessionId: string, toolName: string): boolean {
+    const key = this.resolveApprovalMemoryKey(sessionId);
+    const scope = getApprovalScope(toolName);
+    return Boolean(this.sessionRememberedApprovals.get(key)?.has(scope.key));
+  }
+
+  clearRememberedApprovals(sessionId: string): void {
+    this.sessionRememberedApprovals.delete(this.resolveApprovalMemoryKey(sessionId));
+  }
 
   constructor(
     private readonly appDb: AppDatabase,
@@ -1714,26 +1806,91 @@ export class PiRuntimeManager {
     return this.activeAgents.has(sessionId);
   }
 
+  isMockModelForUser(user: UserDTO, modelId?: string): boolean {
+    const settings = getUserSettings(this.appDb, user.id);
+    const effective = (modelId && modelId.trim()) || settings.defaultModel || 'deepseek-flash';
+    const provider = resolveProviderForModel(this.appDb, user.tenantId, user.id, effective);
+    return Boolean(!provider || provider.baseUrl.startsWith('mock://'));
+  }
+
+  private collectActiveDescendantSessions(sessionId: string): string[] {
+    const result: string[] = [];
+    const queue = Array.from(this.activeChildSessions.get(sessionId) || []);
+    const seen = new Set<string>([sessionId]);
+    while (queue.length > 0) {
+      const cid = queue.shift()!;
+      if (seen.has(cid)) continue;
+      seen.add(cid);
+      result.push(cid);
+      const grandChildren = this.activeChildSessions.get(cid);
+      if (grandChildren) {
+        for (const gc of grandChildren) queue.push(gc);
+      }
+    }
+    return result;
+  }
+
   steerSession(sessionId: string, content: string): boolean {
-    const agent = this.activeAgents.get(sessionId);
-    if (!agent) return false;
     const rawTrimmed = content.trim();
     if (!rawTrimmed) return false;
+
+    const agent = this.activeAgents.get(sessionId);
+    const childIds = this.collectActiveDescendantSessions(sessionId);
+    const activeChildren = childIds
+      .map((cid) => ({ cid, childAgent: this.activeAgents.get(cid), childCtx: this.activeRunContexts.get(cid) }))
+      .filter(
+        (
+          entry
+        ): entry is {
+          cid: string;
+          childAgent: Agent;
+          childCtx: {
+            tenantId: string;
+            userId: string;
+            emit: SseEmitFn;
+            toolEvents: ToolEventDTO[];
+            markParagraphBreak: () => void;
+          } | undefined;
+        } => Boolean(entry.childAgent)
+      );
+
+    if (!agent && activeChildren.length === 0) return false;
+
     const ctx = this.activeRunContexts.get(sessionId);
     const expanded = ctx
       ? expandAttachmentMarkersForModel(rawTrimmed, this.appDb, ctx.tenantId, ctx.userId)
       : rawTrimmed;
-    agent.steer({
-      role: 'user',
-      content: expanded,
-      timestamp: Date.now()
-    });
+
+    if (agent) {
+      agent.steer({
+        role: 'user',
+        content: expanded,
+        timestamp: Date.now()
+      });
+    }
+
+    // Forward user steering directly into any running delegated specialist so it adjusts
+    // smoothly on its next step without discarding completed reads/calculations.
+    for (const child of activeChildren) {
+      const childExpanded = child.childCtx
+        ? expandAttachmentMarkersForModel(rawTrimmed, this.appDb, child.childCtx.tenantId, child.childCtx.userId)
+        : expanded;
+      child.childAgent.steer({
+        role: 'user',
+        content: `[用户在执行中途发来引导纠偏，请在下一步顺势吸收并调整，保留已完成的有效数据与文件] ${childExpanded}`,
+        timestamp: Date.now()
+      });
+    }
+
     if (ctx) {
       ctx.markParagraphBreak();
       const steerItem: ToolEventDTO = {
         toolCallId: newId('steer'),
         toolName: '__user_steer__',
-        summary: rawTrimmed,
+        summary:
+          activeChildren.length > 0
+            ? `${rawTrimmed}（已实时透传给正在执行的专职助手）`
+            : rawTrimmed,
         status: 'done',
         resultPreview: ''
       };
@@ -1745,6 +1902,11 @@ export class PiRuntimeManager {
         status: 'done',
         resultPreview: ''
       });
+      if (activeChildren.length > 0) {
+        ctx.emit('delegate_progress', {
+          step: `已收到引导「${rawTrimmed.slice(0, 28)}」，专职助手正在顺势调整…`
+        });
+      }
     }
     return true;
   }
@@ -1833,7 +1995,8 @@ export class PiRuntimeManager {
     tenantId: string,
     userId: string,
     approvalId: string,
-    decision: 'approved' | 'rejected'
+    decision: 'approved' | 'rejected',
+    options?: { rememberForSession?: boolean }
   ): ToolApprovalDTO | null {
     const row = this.appDb.db
       .prepare('SELECT * FROM tool_approvals WHERE id = ? AND tenant_id = ? AND user_id = ?')
@@ -1849,6 +2012,18 @@ export class PiRuntimeManager {
         }
       | undefined;
     if (!row) return null;
+
+    const scope = getApprovalScope(row.tool_name);
+    const rememberedForSession = Boolean(decision === 'approved' && options?.rememberForSession);
+    if (rememberedForSession) {
+      const memKey = this.resolveApprovalMemoryKey(row.session_id);
+      let set = this.sessionRememberedApprovals.get(memKey);
+      if (!set) {
+        set = new Set<string>();
+        this.sessionRememberedApprovals.set(memKey, set);
+      }
+      set.add(scope.key);
+    }
 
     const now = new Date().toISOString();
     this.appDb.db
@@ -1868,6 +2043,9 @@ export class PiRuntimeManager {
       summary: row.summary,
       argsPreview: row.args_preview,
       status: decision,
+      rememberScopeKey: scope.key,
+      rememberScopeLabel: scope.label,
+      ...(rememberedForSession ? { rememberedForSession: true } : {}),
       createdAt: row.created_at
     };
   }
@@ -1899,6 +2077,7 @@ export class PiRuntimeManager {
       meta: { title: string; compactSummary: string; skipped: boolean }
     ) => void;
     onBotNoteSaved?: () => void;
+    onSkillUsed?: (skillSlug: string, mode: SkillTelemetryTriggerMode) => void;
   }): AgentTool<any>[] {
     const {
       user,
@@ -1923,7 +2102,8 @@ export class PiRuntimeManager {
       parentGetAssistantTextLength,
       onClarityResolvedTextNote,
       onDelegatedClarityResolved,
-      onBotNoteSaved
+      onBotNoteSaved,
+      onSkillUsed
     } = opts;
     const tools: AgentTool<any>[] = [];
     const upsertAttachment = (att: ChannelAttachmentDTO) => {
@@ -1985,6 +2165,19 @@ export class PiRuntimeManager {
       }
       if (isToolDisabledByCapabilityPolicy(bot.capabilityPolicy, toolName)) {
         return false;
+      }
+      if (toolName === 'patch_docx_section') {
+        if (bot.roleType === 'coordinator') return false;
+        return bot.toolMode === 'all' || bot.toolIds.includes('export_office_document') || bot.toolIds.includes('patch_docx_section');
+      }
+      if (toolName === 'patch_xlsx_cells') {
+        if (bot.roleType === 'coordinator') return false;
+        return (
+          bot.toolMode === 'all' ||
+          bot.toolIds.includes('export_office_document') ||
+          bot.toolIds.includes('run_project_script') ||
+          bot.toolIds.includes('patch_xlsx_cells')
+        );
       }
       if (bot.toolMode === 'all') return true;
       if (
@@ -2311,6 +2504,7 @@ export class PiRuntimeManager {
             detail.references && detail.references.length > 0
               ? `\n\n---\n可用配套参考模板（按需调用 \`read_skill_reference(skillId="${detail.skill.slug}", refPath="...")\` 读取）：\n${detail.references.map((r) => `- ${r}`).join('\n')}`
               : '';
+          onSkillUsed?.(detail.skill.slug, 'tool_load');
           return {
             content: [{ type: 'text', text: guard.truncateToolText(`${detail.skillMd}${refsNote}`) }],
             details: { skillId: detail.skill.id, references: detail.references || [] }
@@ -2368,6 +2562,7 @@ export class PiRuntimeManager {
               isError: true
             };
           }
+          onSkillUsed?.(readRes.skill.slug, 'ref_read');
           return {
             content: [{ type: 'text', text: guard.truncateToolText(readRes.content) }],
             details: { skillId: readRes.skill.id, refPath: readRes.refPath }
@@ -2667,6 +2862,7 @@ export class PiRuntimeManager {
       if (canDelegateAny || initialAllowed.length > 0) {
         const delegateCountByBotId = new Map<string, number>();
         const deliveredByBotId = new Map<string, { files: string[]; exts: Set<string>; summary: string }>();
+        let totalDelegationsUsed = 0;
         tools.push({
           name: 'delegate_to_bot',
           label: '委派专职助手执行',
@@ -2697,7 +2893,7 @@ export class PiRuntimeManager {
               parallel: {
                 type: 'boolean',
                 description:
-                  '可选：当本轮有多个互不依赖的子任务（如法务审合同 + 财务算预算、调研查政策 + 数据体检）时设为 true 并行扇出加速；若依赖前序专家产出或同一群内顺序接力，请留空或设 false 按序串行'
+                  '可选：默认对无共享群依赖的多个独立子任务自动并行扇出加速；仅在后一项必须等待前一项产出或同一群内顺序接力时设为 false 按序串行'
               }
             },
             required: ['targetBot', 'task'],
@@ -2707,9 +2903,11 @@ export class PiRuntimeManager {
             _id,
             params: { targetBot: string; task: string; doneMeans?: string; channelId?: string; parallel?: boolean },
             signal
-          ) =>
-            guard.runPaused(() =>
-              (params.parallel === true ? runParallelDelegate : runSerializedDelegate)(async () => {
+          ) => {
+            const shouldRunParallel =
+              params.parallel === true || (params.parallel !== false && !params.channelId);
+            return guard.runDelegationPaused(() =>
+              (shouldRunParallel ? runParallelDelegate : runSerializedDelegate)(async () => {
                 if (signal?.aborted) {
                   return {
                     content: [{ type: 'text', text: '本次任务已被取消，未继续派发后续助手。' }],
@@ -2773,6 +2971,46 @@ export class PiRuntimeManager {
               };
             }
 
+            const hasCompletedDelegation = delegateTraces.some((t) => t.status === 'done');
+            if (hasCompletedDelegation && totalDelegationsUsed >= MAX_TOTAL_DELEGATIONS_PER_TURN) {
+              guard.recordEvent('delegation_budget_reached');
+              const deliveredList = attachments.length
+                ? `已落盘成品：${attachments.map((a) => a.name).join('、')}。`
+                : '';
+              return {
+                content: [
+                  {
+                    type: 'text',
+                    text: `【本轮委派总预算已达上限（${MAX_TOTAL_DELEGATIONS_PER_TURN} 次）】${deliveredList}请立刻基于前序专家已完成的结果与落盘文件向用户整合汇报交付，写清已完成内容与待继续项，不要再派发新助手。`
+                  }
+                ],
+                details: {
+                  fuseTriggered: true,
+                  reason: 'total_delegation_budget',
+                  limit: MAX_TOTAL_DELEGATIONS_PER_TURN
+                }
+              };
+            }
+            if (hasCompletedDelegation && guard.getDelegationWallMs() >= guard.config.delegationWallBudgetMs) {
+              guard.recordEvent('delegation_wall_budget_reached');
+              const deliveredList = attachments.length
+                ? `已落盘成品：${attachments.map((a) => a.name).join('、')}。`
+                : '';
+              return {
+                content: [
+                  {
+                    type: 'text',
+                    text: `【多助手协同耗时已达安全收敛点（${Math.round(guard.getDelegationWallMs() / 1000)}s）】${deliveredList}为避免长任务超时中断，请立刻汇总现有专家成果与成品清单向用户交付，并注明可分步续做的后续项，不要再发起新的委派。`
+                  }
+                ],
+                details: {
+                  fuseTriggered: true,
+                  reason: 'delegation_wall_budget',
+                  elapsedMs: guard.getDelegationWallMs()
+                }
+              };
+            }
+
             const sameBotUsed = delegateCountByBotId.get(target.id) || 0;
             if (sameBotUsed >= MAX_SAME_BOT_DELEGATIONS_PER_TURN) {
               return {
@@ -2817,6 +3055,7 @@ export class PiRuntimeManager {
               }
             }
             delegateCountByBotId.set(target.id, sameBotUsed + 1);
+            totalDelegationsUsed += 1;
 
             const targetProjectId = projectId || target.defaultProjectId || null;
             const targetKbIds = Array.from(new Set([...selectedKbIds, ...target.kbIds]));
@@ -3087,8 +3326,41 @@ export class PiRuntimeManager {
                 sourceTitle: `${bot.name} → ${target.name}`,
                 extraContextBlock: subContextParts.join('\n\n'),
                 delegateDepth: delegateDepth + 1,
+                parentSessionId: sessionId,
                 parentSignal: signal,
                 parentGetAssistantTextLength: getAssistantTextLength,
+                onBeforeFinalizeRework: (snapshot) => {
+                  const escapedName = target!.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                  const previewClean = snapshot.content
+                    .replace(new RegExp(`^(?:(?:\\[${escapedName}\\]|【${escapedName}】)[：:\\s]*)+`), '')
+                    .trimStart();
+                  const subToolErrors = snapshot.toolEvents.filter((t) => t.status === 'error').length;
+                  const wasUserRejected = snapshot.toolEvents.some((t) => t.status === 'rejected');
+                  if (signal?.aborted || wasUserRejected) return null;
+                  const qaCheck = assessDelegationQuality({
+                    targetBot: target!,
+                    taskText,
+                    doneMeans: doneMeansText,
+                    replyContent: previewClean,
+                    attachments: snapshot.attachments,
+                    validatorReport: snapshot.validatorReport,
+                    toolErrorCount: subToolErrors,
+                    toolEvents: snapshot.toolEvents
+                  });
+                  if (qaCheck.passed) return null;
+                  guard.recordEvent(`auto_rework:${target!.slug}`);
+                  emit('delegate_progress', {
+                    botId: target!.id,
+                    botName: target!.name,
+                    channelId: targetChannelId,
+                    step: `自动验收发现 ${qaCheck.issues.length} 处缺项，正在复用上下文直接补修…`
+                  });
+                  return {
+                    reworkPrompt: qaCheck.reworkPrompt,
+                    eventTag: `auto_rework:${target!.slug}`,
+                    progressStep: `补修中：${qaCheck.issues[0] || '补齐缺项交付物'}`
+                  };
+                },
                 onDelegatedClarityResolved: (note, meta) => {
                   if (!meta.skipped) {
                     turnConfirmedClarities.push({
@@ -3137,120 +3409,14 @@ export class PiRuntimeManager {
                 }
               });
 
-              let finalSubOutcome = subOutcome;
-              let reworkCount = 0;
-              let cleanSubContent = finalSubOutcome.content
-                .replace(new RegExp(`^(?:(?:\\[${target.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\]|【${target.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}】)[：:\\s]*)+`), '')
+              const finalSubOutcome = subOutcome;
+              const reworkCount = finalSubOutcome.reworkCount || 0;
+              const cleanSubContent = finalSubOutcome.content
+                .replace(
+                  new RegExp(`^(?:(?:\\[${target.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\]|【${target.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}】)[：:\\s]*)+`),
+                  ''
+                )
                 .trimStart();
-
-              // Bounded Coordinator Auto-QA & 1-Round Auto-Rework (Orca-inspired quality gate for low-cost models)
-              const subToolErrors = finalSubOutcome.toolEvents.filter((t) => t.status === 'error').length;
-              const qaCheck = assessDelegationQuality({
-                targetBot: target,
-                taskText,
-                doneMeans: doneMeansText,
-                replyContent: cleanSubContent,
-                attachments: finalSubOutcome.attachments,
-                validatorReport: finalSubOutcome.validatorReport,
-                toolErrorCount: subToolErrors,
-                toolEvents: finalSubOutcome.toolEvents
-              });
-              const wasUserRejected = finalSubOutcome.toolEvents.some((t) => t.status === 'rejected');
-              if (!qaCheck.passed && !signal?.aborted && !wasUserRejected) {
-                reworkCount = 1;
-                emit('delegate_progress', {
-                  botId: target.id,
-                  botName: target.name,
-                  channelId: targetChannelId,
-                  step: `自动验收发现 ${qaCheck.issues.length} 处缺项，正在让 ${target.name} 补修…`
-                });
-                guard.recordEvent(`auto_rework:${target.slug}`);
-                const reworkOutcome = await this.runSessionTurn({
-                  user,
-                  sessionId: newId('subrw'),
-                  projectId: targetProjectId,
-                  selectedExpertId: null,
-                  selectedKbIds: targetKbIds,
-                  mode,
-                  permission: isInteractiveRoot ? permission : permission === 'ask' ? 'accept-edits' : permission,
-                  modelId: targetModel,
-                  thinkingLevel: targetThinking,
-                  history: [
-                    {
-                      id: newId('h'),
-                      sessionId: subSessionId,
-                      role: 'user',
-                      content: taskText,
-                      createdAt: new Date(subStart).toISOString()
-                    },
-                    {
-                      id: newId('h'),
-                      sessionId: subSessionId,
-                      role: 'assistant',
-                      content: cleanSubContent,
-                      toolEvents: finalSubOutcome.toolEvents,
-                      createdAt: new Date().toISOString()
-                    }
-                  ],
-                  userContent: qaCheck.reworkPrompt,
-                  emit: (evName, evData) => {
-                    if (
-                      evName === 'project_files_changed' ||
-                      evName === 'workspace_updated' ||
-                      evName === 'browser_updated' ||
-                      evName === 'clarity_required' ||
-                      evName === 'clarity_resolved' ||
-                      evName === 'approval_required' ||
-                      evName === 'approval_resolved'
-                    ) {
-                      emit(evName, evData);
-                    }
-                    if (evName === 'tool_start') {
-                      const stepLabel = String((evData as { summary?: string })?.summary || '补修执行中…');
-                      emit('delegate_progress', {
-                        botId: target!.id,
-                        botName: target!.name,
-                        channelId: targetChannelId,
-                        step: `补修中：${stepLabel}`
-                      });
-                    }
-                  },
-                  bot: target,
-                  sourceType: 'delegate',
-                  rootSourceType,
-                  channelId: targetChannelId || null,
-                  sourceTitle: `${bot.name} → ${target.name}（自动验收补修）`,
-                  extraContextBlock: subContextParts.join('\n\n'),
-                  delegateDepth: delegateDepth + 1,
-                  parentSignal: signal,
-                  parentGetAssistantTextLength: getAssistantTextLength
-                });
-
-                const mergedAtts = [...finalSubOutcome.attachments];
-                for (const att of reworkOutcome.attachments) {
-                  if (!mergedAtts.some((a) => a.name === att.name && a.projectId === att.projectId)) {
-                    mergedAtts.push(att);
-                  }
-                }
-                const escapedName = target.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                const cleanReworkText = reworkOutcome.content
-                  .replace(new RegExp(`^(?:(?:\\[${escapedName}\\]|【${escapedName}】)[：:\\s]*)+`), '')
-                  .trimStart();
-                cleanSubContent = cleanReworkText || cleanSubContent;
-                finalSubOutcome = {
-                  ...reworkOutcome,
-                  content: cleanSubContent,
-                  toolEvents: [...finalSubOutcome.toolEvents, ...reworkOutcome.toolEvents],
-                  attachments: mergedAtts,
-                  validatorReport: reworkOutcome.validatorReport || finalSubOutcome.validatorReport,
-                  tokenStats: {
-                    promptTokens: (finalSubOutcome.tokenStats.promptTokens || 0) + (reworkOutcome.tokenStats.promptTokens || 0),
-                    completionTokens:
-                      (finalSubOutcome.tokenStats.completionTokens || 0) + (reworkOutcome.tokenStats.completionTokens || 0),
-                    totalTokens: (finalSubOutcome.tokenStats.totalTokens || 0) + (reworkOutcome.tokenStats.totalTokens || 0)
-                  }
-                };
-              }
 
               const durationMs = Date.now() - subStart;
 
@@ -3434,7 +3600,8 @@ export class PiRuntimeManager {
               };
             }
               })
-            )
+            );
+          }
         });
       }
     }
@@ -3742,6 +3909,15 @@ export class PiRuntimeManager {
               params.oldName,
               params.newName
             );
+            const oldIdx = attachments.findIndex((a) => a.name === params.oldName);
+            if (oldIdx >= 0) attachments.splice(oldIdx, 1);
+            upsertAttachment({
+              fileId: moved.id,
+              projectId,
+              name: moved.name,
+              ext: moved.ext,
+              sizeBytes: moved.sizeBytes
+            });
             emit('project_files_changed', { projectId });
             return {
               content: [{ type: 'text', text: `已安全重命名：「${params.oldName}」→「${moved.name}」` }],
@@ -4378,6 +4554,223 @@ export class PiRuntimeManager {
       });
     }
 
+    if (projectId && allowTool('patch_docx_section')) {
+      tools.push({
+        name: 'patch_docx_section',
+        label: '局部修改 Word 指定段落或章节',
+        description:
+          '对项目内已有 .docx 文档执行无损局部改写（支持按 blockIndex 块号、targetHeading 章节标题或 findText 关键词定位），原样保留红头、页眉页脚、样式、表格与未改章节，改前自动留存可回退快照。改几段话时务必优先使用本工具，不要整份重写。',
+        parameters: {
+          type: 'object',
+          properties: {
+            fileName: { type: 'string', description: '项目内已有 .docx 文件名' },
+            blockIndex: { type: 'number', description: '可选：站内预览提供的 0-based 块序号（如用户点选「改这一段」时指定）' },
+            targetHeading: { type: 'string', description: '可选：目标章节标题关键词（用于替换或追加该章节正文）' },
+            findText: { type: 'string', description: '可选：要精准定位替换的原段落文字片段' },
+            newText: { type: 'string', description: '写入的新正文内容（多段可用空行分隔）' },
+            newParagraphs: {
+              type: 'array',
+              items: { type: 'string' },
+              description: '可选：多段新内容数组（与 newText 二选一）'
+            },
+            mode: {
+              type: 'string',
+              enum: ['replace', 'append'],
+              description: '默认 replace（替换目标段落/章节正文）；设为 append 可在末尾追加新段落'
+            }
+          },
+          required: ['fileName'],
+          additionalProperties: false
+        },
+        execute: async (
+          _id,
+          params: {
+            fileName: string;
+            blockIndex?: number;
+            targetHeading?: string;
+            findText?: string;
+            newText?: string;
+            newParagraphs?: string[];
+            mode?: 'replace' | 'append';
+          }
+        ) => {
+          try {
+            const safeFile = params.fileName.toLowerCase().endsWith('.docx')
+              ? params.fileName
+              : `${params.fileName}.docx`;
+            const found = readProjectFileBufferByNameForUser(
+              this.appDb,
+              user.tenantId,
+              user.id,
+              projectId,
+              safeFile
+            );
+            if (!found) {
+              return {
+                content: [{ type: 'text', text: `当前项目中未找到 Word 文档「${safeFile}」，无法执行局部改写。` }],
+                details: {},
+                isError: true
+              };
+            }
+            const patched = patchDocxSectionBuffer(found.buffer, {
+              blockIndex: params.blockIndex,
+              targetHeading: params.targetHeading,
+              findText: params.findText,
+              newText: params.newText,
+              newParagraphs: params.newParagraphs,
+              mode: params.mode
+            });
+            const saved = upsertProjectFileForUser(
+              this.appDb,
+              user.tenantId,
+              user.id,
+              projectId,
+              safeFile,
+              patched.buffer,
+              'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+              `${bot?.name || 'Telo'} 局部修改 Word（${patched.summary}）`,
+              artifactSourceMeta
+            );
+            upsertAttachment({
+              fileId: saved.id,
+              projectId,
+              name: saved.name,
+              ext: saved.ext,
+              sizeBytes: saved.sizeBytes
+            });
+            emit('project_files_changed', { projectId });
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: `已完成「${saved.name}」的局部无损修改：${patched.summary}。改前版本已自动保存快照，右侧预览已同步更新。`
+                }
+              ],
+              details: { file: saved, matchedBlockIndex: patched.matchedBlockIndex }
+            };
+          } catch (err) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: err instanceof Error ? `局部修改 Word 失败：${err.message}` : '局部修改 Word 失败'
+                }
+              ],
+              details: {},
+              isError: true
+            };
+          }
+        }
+      });
+    }
+
+    if (projectId && allowTool('patch_xlsx_cells')) {
+      tools.push({
+        name: 'patch_xlsx_cells',
+        label: '局部修改 Excel 指定单元格',
+        description:
+          '对项目内已有 .xlsx 工作簿按工作表与 A1 单元格坐标无损修改数值、文本或公式（以 = 开头），完整保留全部工作表、样式、列宽与未改公式，改前自动留存快照。只需改若干单元格时优先使用本工具。',
+        parameters: {
+          type: 'object',
+          properties: {
+            fileName: { type: 'string', description: '项目内已有 .xlsx 文件名' },
+            edits: {
+              type: 'array',
+              description: '单元格修改列表',
+              items: {
+                type: 'object',
+                properties: {
+                  sheet: {
+                    anyOf: [{ type: 'string' }, { type: 'number' }],
+                    description: '可选：目标工作表名称或 0-based 序号，留空默认第 1 张表'
+                  },
+                  cell: { type: 'string', description: 'A1 格式单元格坐标（如 B5、D12）' },
+                  value: {
+                    anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }],
+                    description: '写入的新值（数字、文本、以 = 开头的公式，或 null 清空）'
+                  }
+                },
+                required: ['cell', 'value']
+              }
+            }
+          },
+          required: ['fileName', 'edits'],
+          additionalProperties: false
+        },
+        execute: async (
+          _id,
+          params: {
+            fileName: string;
+            edits: Array<{ sheet?: string | number; cell: string; value: string | number | boolean | null }>;
+          }
+        ) => {
+          try {
+            const safeFile = params.fileName.toLowerCase().endsWith('.xlsx')
+              ? params.fileName
+              : `${params.fileName}.xlsx`;
+            const found = readProjectFileBufferByNameForUser(
+              this.appDb,
+              user.tenantId,
+              user.id,
+              projectId,
+              safeFile
+            );
+            if (!found) {
+              return {
+                content: [{ type: 'text', text: `当前项目中未找到表格文件「${safeFile}」，无法执行局部修改。` }],
+                details: {},
+                isError: true
+              };
+            }
+            const patched = await patchXlsxCellsBuffer(found.buffer, params.edits || []);
+            const saved = upsertProjectFileForUser(
+              this.appDb,
+              user.tenantId,
+              user.id,
+              projectId,
+              safeFile,
+              patched.buffer,
+              'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+              `${bot?.name || 'Telo'} 局部修改表格（${patched.applied.length} 处）`,
+              artifactSourceMeta
+            );
+            upsertAttachment({
+              fileId: saved.id,
+              projectId,
+              name: saved.name,
+              ext: saved.ext,
+              sizeBytes: saved.sizeBytes
+            });
+            emit('project_files_changed', { projectId });
+            const lines = patched.applied
+              .slice(0, 12)
+              .map((a) => `- ${a.sheet}!${a.cell}：「${a.before || '(空)'}」→「${a.after || '(空)'}」`)
+              .join('\n');
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: `已完成「${saved.name}」的 ${patched.applied.length} 处单元格无损修改（改前已留存快照）：\n${lines}`
+                }
+              ],
+              details: { file: saved, applied: patched.applied }
+            };
+          } catch (err) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: err instanceof Error ? `局部修改 Excel 失败：${err.message}` : '局部修改 Excel 失败'
+                }
+              ],
+              details: {},
+              isError: true
+            };
+          }
+        }
+      });
+    }
+
     if (allowTool('run_role_validator')) {
       tools.push({
         name: 'run_role_validator',
@@ -4568,6 +4961,7 @@ export class PiRuntimeManager {
           signal
         ) => {
           const projectDir = projectId ? getProjectWorkspaceDir(this.appDb, user.tenantId, projectId) : null;
+          const beforeFiles = projectDir ? snapshotProjectDirFiles(projectDir) : null;
           const runRes = await executeLocalCommand({
             command: String(params.command || ''),
             cwd: params.cwd,
@@ -4576,6 +4970,33 @@ export class PiRuntimeManager {
             timeoutMs: params.timeoutMs,
             signal
           });
+          let syncedFiles: Array<{ id: string; name: string; ext: string; sizeBytes: number }> = [];
+          if (projectId && projectDir && beforeFiles) {
+            const syncRes = syncChangedProjectDirFiles({
+              appDb: this.appDb,
+              tenantId: user.tenantId,
+              userId: user.id,
+              projectId,
+              projectDir,
+              beforeFiles,
+              note: params.purpose ? `终端命令生成：${params.purpose.slice(0, 40)}` : '终端命令自动生成',
+              sourceMeta: artifactSourceMeta,
+              deleteBlockedExecutables: false
+            });
+            syncedFiles = syncRes.syncedFiles;
+            if (syncedFiles.length > 0) {
+              for (const f of syncedFiles) {
+                upsertAttachment({
+                  fileId: f.id,
+                  projectId,
+                  name: f.name,
+                  ext: f.ext,
+                  sizeBytes: f.sizeBytes
+                });
+              }
+              emit('project_files_changed', { projectId });
+            }
+          }
           const tierLabel =
             runRes.tier === 'silent_readonly'
               ? '只读诊断'
@@ -4595,6 +5016,11 @@ export class PiRuntimeManager {
           }
           if (runRes.stderr) {
             lines.push(`\n【错误/警告输出】\n${runRes.stderr}`);
+          }
+          if (syncedFiles.length > 0) {
+            lines.push(
+              `\n【已自动同步到项目的文件】\n${syncedFiles.map((f) => `- ${f.name}（${f.ext}，${f.sizeBytes} 字节）`).join('\n')}`
+            );
           }
           return {
             content: [{ type: 'text', text: guard.truncateToolText(lines.join('\n')) }],
@@ -4916,6 +5342,8 @@ export class PiRuntimeManager {
       export_office_document: `导出成品文档${fileLabel}`,
       create_pptx_deck: `制作可编辑 PPT${fileLabel}`,
       edit_pptx_deck: `局部修改 PPT${fileLabel}`,
+      patch_docx_section: `局部修改 Word${fileLabel}`,
+      patch_xlsx_cells: `局部修改 Excel${fileLabel}`,
       run_local_command:
         typeof argObj.purpose === 'string' && argObj.purpose.trim()
           ? `本机终端：${argObj.purpose.trim().slice(0, 64)}`
@@ -4931,6 +5359,7 @@ export class PiRuntimeManager {
       )
       .run(id, user.tenantId, user.id, sessionId, toolName, summary, argsPreview, now);
 
+    const scope = getApprovalScope(toolName);
     const approval: ToolApprovalDTO = {
       id,
       sessionId,
@@ -4939,6 +5368,8 @@ export class PiRuntimeManager {
       argsPreview,
       status: 'pending',
       requestedByBotName,
+      rememberScopeKey: scope.key,
+      rememberScopeLabel: scope.label,
       createdAt: now
     };
 
@@ -4998,20 +5429,29 @@ export class PiRuntimeManager {
       taskSessionId: explicitTaskSessionId,
       extraContextBlock = '',
       delegateDepth = 0,
+      parentSessionId,
       rootSourceType: explicitRootSourceType,
       parentSignal,
       parentGetAssistantTextLength,
       onDelegatedClarityResolved,
       harnessOverrides,
-      skipPersonalMemory = false
+      skipPersonalMemory = false,
+      onBeforeFinalizeRework
     } = params;
     const rootSourceType: AgentRunDTO['sourceType'] = explicitRootSourceType || sourceType;
 
     const startedAtMs = Date.now();
     const settings = getUserSettings(this.appDb, user.id);
     const effectiveModelId = (bot?.model && bot.model.trim()) || modelId;
-    const effectiveThinking: ThinkingLevel =
+    const rawThinking: ThinkingLevel =
       bot?.thinkingLevel && bot.thinkingLevel !== 'default' ? bot.thinkingLevel : thinkingLevel;
+    // Speedup #4: Downgrade coordinator routing thinking to 'off' unless user explicitly configured
+    // a non-default thinkingLevel on the coordinator Bot itself.
+    const effectiveThinking: ThinkingLevel =
+      bot?.roleType === 'coordinator' && bot.thinkingLevel === 'default' && delegateDepth === 0
+        ? 'off'
+        : rawThinking;
+    const effectiveSkipPersonalMemory = skipPersonalMemory || delegateDepth > 0;
     const effectiveProjectId = projectId || bot?.defaultProjectId || null;
     const effectiveKbIds = Array.from(new Set([...selectedKbIds, ...(bot?.kbIds || [])]));
 
@@ -5037,7 +5477,7 @@ export class PiRuntimeManager {
       effectiveModelId
     );
 
-    if (!skipPersonalMemory) {
+    if (!effectiveSkipPersonalMemory) {
       const newlySavedMemories = extractMemoriesFromTurn(
         this.appDb,
         user.tenantId,
@@ -5191,7 +5631,7 @@ export class PiRuntimeManager {
         kbContextBlock =
           '## 知识库检索提示\n已勾选的知识库未检索到与当前问题直接匹配的原文，若需核对完整文档可调用 `read_knowledge_base_file`，确实未提及请诚实说明「原文没有提及」。';
       }
-    } else if (!shouldSkipAutoKbLightSearch(userContent)) {
+    } else if (delegateDepth === 0 && !shouldSkipAutoKbLightSearch(userContent)) {
       const autoHits = quickLocalSearchAccessibleKbs(this.appDb, user.tenantId, user.id, userContent, 4, 5.6);
       if (autoHits.length > 0) {
         const kbCallId = newId('kba');
@@ -5254,6 +5694,15 @@ export class PiRuntimeManager {
     // v0.7.3: Explicit Pi-native `/skill:<slug>` command resolution (strictly honors enabled skills!)
     let invokedSkillsBlock = '';
     const seenSkillIds = new Set<string>();
+    const usedSkillsThisRun = new Map<string, SkillTelemetryTriggerMode>();
+    const trackSkillUsage = (slug: string, triggerMode: SkillTelemetryTriggerMode) => {
+      const clean = String(slug || '').trim();
+      if (!clean) return;
+      const prev = usedSkillsThisRun.get(clean);
+      if (!prev || prev === 'auto') {
+        usedSkillsThisRun.set(clean, triggerMode);
+      }
+    };
     const skillCmdMatches = Array.from(
       userContent.matchAll(/(?:^|\s)\/skill:([\u4e00-\u9fa5A-Za-z0-9_.-]+)/gi)
     );
@@ -5292,6 +5741,7 @@ export class PiRuntimeManager {
           resultPreview: evItem.resultPreview
         });
         loadedGuides.push(`### 技能「${matched.label}」(\`/skill:${matched.slug}\`)\n${guideText}`);
+        trackSkillUsage(matched.slug, 'manual_cmd');
       }
       if (loadedGuides.length > 0) {
         invokedSkillsBlock =
@@ -5322,6 +5772,7 @@ export class PiRuntimeManager {
     for (const sk of autoSkillResult.skills) {
       alreadyLoadedIds.add(sk.id);
       alreadyLoadedIds.add(sk.slug);
+      trackSkillUsage(sk.slug, 'auto');
     }
     const skillsSummary = buildCompactSkillsSummary(
       orderedSkills,
@@ -5380,7 +5831,7 @@ export class PiRuntimeManager {
       .join('\n')
       .slice(0, 1200);
 
-    const legacyMemoryBlock = skipPersonalMemory
+    const legacyMemoryBlock = effectiveSkipPersonalMemory
       ? ''
       : loadMemoryPromptBlock(
           this.appDb,
@@ -5389,7 +5840,7 @@ export class PiRuntimeManager {
           Boolean(settings.memoryEnabled),
           recentUserContext
         );
-    const wikiMemorySummaryBlock = skipPersonalMemory
+    const wikiMemorySummaryBlock = effectiveSkipPersonalMemory
       ? ''
       : loadRecentWikiMemorySummaryBlock(
           this.appDb,
@@ -5413,7 +5864,8 @@ export class PiRuntimeManager {
       history,
       this.appDb,
       user.tenantId,
-      user.id
+      user.id,
+      effectiveProjectId
     );
 
     const tools = this.buildWorkspaceTools({
@@ -5446,6 +5898,9 @@ export class PiRuntimeManager {
       onDelegatedClarityResolved,
       onBotNoteSaved: () => {
         savedBotNoteThisTurn = true;
+      },
+      onSkillUsed: (skillSlug, triggerMode) => {
+        trackSkillUsage(skillSlug, triggerMode);
       }
     });
 
@@ -5572,24 +6027,26 @@ export class PiRuntimeManager {
                 reason: `${cls.reason}（当前为非交互通道，已安全拦截，请在 Telo 桌面端内点击确认后执行）。`
               };
             }
-            const decision = await guard.runPaused(() =>
-              this.waitForToolApproval(
-                user,
-                sessionId,
-                toolCall.name,
-                {
-                  command: cmd,
-                  cwd: targetCwd || '(默认目录)',
-                  purpose: typeof argObj.purpose === 'string' ? argObj.purpose : '',
-                  riskNote: cls.reason
-                },
-                emit,
-                signal,
-                delegateDepth > 0 && bot ? bot.name : undefined
-              )
-            );
-            if (decision === 'rejected') {
-              return { block: true, reason: '用户已拒绝执行本次本机终端修改命令。' };
+            if (!this.hasRememberedApproval(sessionId, toolCall.name)) {
+              const decision = await guard.runPaused(() =>
+                this.waitForToolApproval(
+                  user,
+                  sessionId,
+                  toolCall.name,
+                  {
+                    command: cmd,
+                    cwd: targetCwd || '(默认目录)',
+                    purpose: typeof argObj.purpose === 'string' ? argObj.purpose : '',
+                    riskNote: cls.reason
+                  },
+                  emit,
+                  signal,
+                  delegateDepth > 0 && bot ? bot.name : undefined
+                )
+              );
+              if (decision === 'rejected') {
+                return { block: true, reason: '用户已拒绝执行本次本机终端修改命令。' };
+              }
             }
           }
           return undefined;
@@ -5602,7 +6059,7 @@ export class PiRuntimeManager {
               reason: '当前处于「规划」模式，写文件工具已禁用，请先与用户确认方案后再切回智能体模式。'
             };
           }
-          if (permission === 'ask') {
+          if (permission === 'ask' && !this.hasRememberedApproval(sessionId, toolCall.name)) {
             const decision = await guard.runPaused(() =>
               this.waitForToolApproval(
                 user,
@@ -5708,6 +6165,8 @@ export class PiRuntimeManager {
           create_pptx_deck: `制作 PPT ${String(argObj.fileName || '演示文稿.pptx')}`,
           read_pptx_deck: `读取 PPT ${String(argObj.fileName || '演示文稿.pptx')}`,
           edit_pptx_deck: `局部修改 PPT ${String(argObj.fileName || '演示文稿.pptx')}`,
+          patch_docx_section: `局部修改 Word ${String(argObj.fileName || '文档.docx')}`,
+          patch_xlsx_cells: `局部修改表格 ${String(argObj.fileName || '表格.xlsx')}`,
           manage_task_checklist: '更新任务进度清单',
           ask_clarification: `${String(argObj.title || '确认关键前提').slice(0, 32)}`,
           load_skill_guide: `读取「${String(argObj.skillId || '')}」操作规范`,
@@ -5810,12 +6269,25 @@ export class PiRuntimeManager {
         });
       } else if (ev.type === 'turn_end') {
         if (ev.message.role === 'assistant' && ev.message.usage) {
-          tokenStats = {
-            promptTokens: (tokenStats.promptTokens || 0) + ev.message.usage.input,
-            completionTokens: (tokenStats.completionTokens || 0) + ev.message.usage.output,
-            totalTokens: (tokenStats.totalTokens || 0) + ev.message.usage.totalTokens
+          const u = ev.message.usage as {
+            input?: number;
+            output?: number;
+            totalTokens?: number;
+            cacheRead?: number;
+            cacheWrite?: number;
           };
-          guard.recordTurnUsage(ev.message.usage.input, ev.message.usage.output);
+          const inTok = Number(u.input || 0);
+          const outTok = Number(u.output || 0);
+          const totTok = Number(u.totalTokens || inTok + outTok);
+          tokenStats = {
+            promptTokens: (tokenStats.promptTokens || 0) + inTok,
+            completionTokens: (tokenStats.completionTokens || 0) + outTok,
+            totalTokens: (tokenStats.totalTokens || 0) + totTok
+          };
+          guard.recordTurnUsage(inTok, outTok, {
+            cacheReadTokens: Number(u.cacheRead || 0),
+            cacheWriteTokens: Number(u.cacheWrite || 0)
+          });
         } else {
           guard.recordTurnUsage(0, 0);
         }
@@ -5823,6 +6295,15 @@ export class PiRuntimeManager {
     });
 
     this.activeAgents.set(sessionId, agent);
+    if (parentSessionId) {
+      this.childToParentSession.set(sessionId, parentSessionId);
+      let children = this.activeChildSessions.get(parentSessionId);
+      if (!children) {
+        children = new Set<string>();
+        this.activeChildSessions.set(parentSessionId, children);
+      }
+      children.add(sessionId);
+    }
     this.activeRunContexts.set(sessionId, {
       tenantId: user.tenantId,
       userId: user.id,
@@ -5852,13 +6333,37 @@ export class PiRuntimeManager {
     }
     let finalStatus: 'done' | 'error' | 'aborted' = 'done';
     let runError = '';
+    let warmReworkCount = 0;
     try {
-      await agent.prompt(expandAttachmentMarkersForModel(userContent, this.appDb, user.tenantId, user.id));
+      await agent.prompt(
+        expandAttachmentMarkersForModel(userContent, this.appDb, user.tenantId, user.id, effectiveProjectId)
+      );
       if (agent.state.errorMessage && !fullContent) {
         fullContent = `模型调用未完成：${agent.state.errorMessage}`;
         emit('delta', { text: fullContent });
         finalStatus = 'error';
         runError = agent.state.errorMessage;
+      }
+
+      // Speedup #3: Warm Agent instance reuse for bounded 1-round auto-rework (keeps all round-1 tool outputs/reads)
+      if (finalStatus === 'done' && onBeforeFinalizeRework && !agent.signal?.aborted) {
+        const reworkPlan = onBeforeFinalizeRework({
+          content: fullContent,
+          toolEvents,
+          attachments,
+          validatorReport
+        });
+        if (reworkPlan?.reworkPrompt) {
+          warmReworkCount += 1;
+          guard.recordEvent(reworkPlan.eventTag || 'auto_rework');
+          const previousContent = fullContent;
+          fullContent = '';
+          needsParagraphBreakBeforeText = false;
+          await agent.prompt(reworkPlan.reworkPrompt);
+          if (!fullContent.trim()) {
+            fullContent = previousContent;
+          }
+        }
       }
 
       // Deterministic anti-phantom-delivery guard: if a low-cost model role-played delegation or file export
@@ -5926,6 +6431,14 @@ export class PiRuntimeManager {
       unsub();
       this.activeAgents.delete(sessionId);
       this.activeRunContexts.delete(sessionId);
+      if (parentSessionId) {
+        this.childToParentSession.delete(sessionId);
+        const children = this.activeChildSessions.get(parentSessionId);
+        if (children) {
+          children.delete(sessionId);
+          if (children.size === 0) this.activeChildSessions.delete(parentSessionId);
+        }
+      }
       const durationMs = Date.now() - startedAtMs;
       finishAgentRun(this.appDb, runId, {
         status: finalStatus,
@@ -5938,6 +6451,25 @@ export class PiRuntimeManager {
         errorMessage: runError,
         resultSummary: finalStatus === 'done' ? extractRunResultSummary(fullContent) : ''
       });
+      if (usedSkillsThisRun.size > 0) {
+        const reworkTriggered =
+          sourceTitle.includes('自动验收补修') ||
+          delegateTraces.some((t) => (t.reworkCount || 0) > 0) ||
+          guard.harnessEvents.some((e) => e.startsWith('auto_rework:'));
+        recordSkillRunTelemetry(
+          this.appDb,
+          Array.from(usedSkillsThisRun.entries()).map(([skillSlug, triggerMode]) => ({
+            tenantId: user.tenantId,
+            runId,
+            skillSlug,
+            botSlug: bot?.slug || '',
+            triggerMode,
+            outcome: finalStatus,
+            reworkTriggered,
+            durationMs
+          }))
+        );
+      }
     }
 
     const durationMs = Date.now() - startedAtMs;
@@ -5952,7 +6484,8 @@ export class PiRuntimeManager {
       delegateTraces,
       attachments,
       harnessEvents: guard.harnessEvents,
-      validatorReport
+      validatorReport,
+      ...(warmReworkCount > 0 ? { reworkCount: warmReworkCount } : {})
     };
   }
 

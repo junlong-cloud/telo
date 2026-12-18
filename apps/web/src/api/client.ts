@@ -1,4 +1,5 @@
 import type {
+  ActiveRunSummaryDTO,
   AdminCreateUserRequest,
   AdminOverviewResponse,
   AdminSharedKbDTO,
@@ -73,6 +74,8 @@ import type {
   MessageDTO,
   ModelProviderDTO,
   PptxDeckPreviewResponse,
+  PptxDirectEditRequest,
+  PptxDirectEditResponse,
   PredictNextInputRequest,
   PredictNextInputResponse,
   ProjectDTO,
@@ -116,6 +119,8 @@ import type {
   UpdateWikiPageRequest,
   UserDTO,
   UserSettingsDTO,
+  XlsxPatchRequest,
+  XlsxPatchResponse,
   WebPluginDTO,
   WikiConflictDTO,
   WikiGraphDTO,
@@ -192,6 +197,9 @@ export interface StreamEventHandlers {
   onMemorySaved?: (payload: { memory: MemoryItemDTO }) => void;
   onWorkspaceUpdated?: (payload: WorkspaceUpdatedEventDTO) => void;
   onDone?: (payload: { message: MessageDTO; session: SessionDTO }) => void;
+  onRunQueued?: (payload: { runId: string; queuePosition: number; maxConcurrent: number; message: string }) => void;
+  onRunStarted?: (payload: { runId: string }) => void;
+  onStreamIdle?: () => void;
   onError?: (payload: { message: string }) => void;
 }
 
@@ -285,6 +293,17 @@ function dispatchSseBlock(block: string, handlers: StreamEventHandlers): void {
     case 'done':
       handlers.onDone?.(parsed as { message: MessageDTO; session: SessionDTO });
       break;
+    case 'run_queued':
+      handlers.onRunQueued?.(
+        parsed as { runId: string; queuePosition: number; maxConcurrent: number; message: string }
+      );
+      break;
+    case 'run_started':
+      handlers.onRunStarted?.(parsed as { runId: string });
+      break;
+    case 'stream_idle':
+      handlers.onStreamIdle?.();
+      break;
     case 'error':
       handlers.onError?.(parsed as { message: string });
       break;
@@ -298,6 +317,10 @@ export const api = {
 
   // Auth
   authMe: () => requestJson<AuthMeResponse>('/api/auth/me'),
+  desktopLocalLogin: () =>
+    requestJson<{ user: UserDTO; autoLoggedIn?: boolean }>('/api/auth/desktop-local-login', {
+      method: 'POST'
+    }),
   authRegister: (body: RegisterRequest) =>
     requestJson<{ user: UserDTO }>('/api/auth/register', {
       method: 'POST',
@@ -450,14 +473,20 @@ export const api = {
     requestJson<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}/abort`, {
       method: 'POST'
     }),
-  resolveApproval: (approvalId: string, decision: 'approved' | 'rejected') =>
+  resolveApproval: (
+    approvalId: string,
+    decision: 'approved' | 'rejected',
+    rememberForSession = false
+  ) =>
     requestJson<{ approval: ToolApprovalDTO }>(
       `/api/approvals/${encodeURIComponent(approvalId)}/resolve`,
       {
         method: 'POST',
-        body: JSON.stringify({ decision })
+        body: JSON.stringify({ decision, rememberForSession })
       }
     ),
+  listActiveSessionRuns: () =>
+    requestJson<{ runs: ActiveRunSummaryDTO[] }>('/api/sessions/active-runs'),
   enhancePrompt: (body: EnhancePromptRequest) =>
     requestJson<EnhancePromptResponse>('/api/prompt/enhance', {
       method: 'POST',
@@ -613,9 +642,35 @@ export const api = {
     }),
 
   // v0.3.0: Multimodal Preview, Annotations & Snapshots
-  getProjectFilePreview: (projectId: string, fileId: string) =>
-    requestJson<ProjectFilePreviewResponse>(
-      `/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/preview`
+  getProjectFilePreview: (
+    projectId: string,
+    fileId: string,
+    opts?: { sheet?: string | number; offset?: number; limit?: number }
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.sheet !== undefined && String(opts.sheet).trim() !== '') qs.set('sheet', String(opts.sheet));
+    if (opts?.offset !== undefined && opts.offset > 0) qs.set('offset', String(opts.offset));
+    if (opts?.limit !== undefined && opts.limit > 0) qs.set('limit', String(opts.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<ProjectFilePreviewResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/preview${suffix}`
+    );
+  },
+  patchProjectXlsx: (projectId: string, fileId: string, body: XlsxPatchRequest) =>
+    requestJson<XlsxPatchResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/xlsx-patch`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body)
+      }
+    ),
+  editProjectPptx: (projectId: string, fileId: string, body: PptxDirectEditRequest) =>
+    requestJson<PptxDirectEditResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/pptx-edit`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body)
+      }
     ),
   getPptxSlides: (projectId: string, fileId: string) =>
     requestJson<PptxDeckPreviewResponse>(
@@ -894,6 +949,135 @@ export const api = {
     requestJson<{ ok: true }>(`/api/channels/${encodeURIComponent(channelId)}/abort`, {
       method: 'POST'
     }),
+  listActiveChannelRuns: () =>
+    requestJson<{ runs: ActiveRunSummaryDTO[] }>('/api/channels/active-runs'),
+  attachChannelStream: async (
+    channelId: string,
+    afterSeq: number,
+    handlers: {
+      onSeq?: (seq: number) => void;
+      onUserMessage?: (msg: ChannelMessageDTO) => void;
+      onMessagesReplaced?: (data: { removedIds: string[] }) => void;
+      onBotStart?: (info: { botId: string; botName: string; avatarStyle: string; avatarText: string }) => void;
+      onDelta?: (data: { text: string }) => void;
+      onThinkingDelta?: (data: { text: string }) => void;
+      onToolStart?: (data: { toolCallId: string; toolName: string; summary: string }) => void;
+      onToolEnd?: (data: {
+        toolCallId: string;
+        toolName: string;
+        status: 'done' | 'rejected' | 'error';
+        resultPreview: string;
+        citations?: KbToolCitationDTO[];
+      }) => void;
+      onDelegateStart?: (data: {
+        botId: string;
+        botName: string;
+        avatarStyle: string;
+        task: string;
+        channelId?: string;
+        channelName?: string;
+      }) => void;
+      onDelegateProgress?: (data: {
+        botId?: string;
+        botName?: string;
+        channelId?: string;
+        step: string;
+      }) => void;
+      onDelegateEnd?: (data: DelegateTraceItemDTO) => void;
+      onClarityRequired?: (clarity: ClarityRequestDTO) => void;
+      onClarityResolved?: (data: { clarityId: string; status: 'submitted' | 'skipped'; answers?: Record<string, string[]>; customNotes?: Record<string, string> }) => void;
+      onApprovalRequired?: (approval: ToolApprovalDTO) => void;
+      onApprovalResolved?: (data: { approvalId: string; decision: 'approved' | 'rejected' }) => void;
+      onWikiNotice?: (data: { notices: WikiNoticeDTO[] }) => void;
+      onProjectFilesChanged?: (data: { projectId: string }) => void;
+      onWorkspaceUpdated?: (data: WorkspaceUpdatedEventDTO) => void;
+      onBrowserUpdated?: (state: BrowserStateDTO) => void;
+      onRunQueued?: (data: { runId: string; queuePosition: number; maxConcurrent: number; message: string }) => void;
+      onRunStarted?: (data: { runId: string }) => void;
+      onStreamIdle?: () => void;
+      onBotDone?: (msg: ChannelMessageDTO) => void;
+      onDone?: (data: { messages: ChannelMessageDTO[]; channel: ChatChannelDTO }) => void;
+      onError?: (data: { message: string }) => void;
+    },
+    signal?: AbortSignal
+  ): Promise<void> => {
+    const qs = afterSeq > 0 ? `?afterSeq=${encodeURIComponent(String(afterSeq))}` : '';
+    const res = await fetch(`/api/channels/${encodeURIComponent(channelId)}/stream${qs}`, {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream' },
+      credentials: 'include',
+      signal
+    });
+    if (!res.ok) throw await parseErrorResponse(res);
+    if (!res.body) return;
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    const dispatch = (rawBlock: string) => {
+      let eventName = 'message';
+      let seqVal = 0;
+      const dataLines: string[] = [];
+      for (const line of rawBlock.split(/\r?\n/)) {
+        if (line.startsWith('id:')) {
+          const n = Number(line.slice(3).trim());
+          if (Number.isFinite(n) && n > 0) seqVal = n;
+        } else if (line.startsWith('event:')) eventName = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+      }
+      if (seqVal > 0) handlers.onSeq?.(seqVal);
+      if (!dataLines.length) return;
+      let parsed: any;
+      try {
+        parsed = JSON.parse(dataLines.join('\n'));
+      } catch {
+        return;
+      }
+      if (eventName === 'user_message') handlers.onUserMessage?.(parsed);
+      else if (eventName === 'messages_replaced') handlers.onMessagesReplaced?.(parsed);
+      else if (eventName === 'bot_start') handlers.onBotStart?.(parsed);
+      else if (eventName === 'delta') handlers.onDelta?.(parsed);
+      else if (eventName === 'thinking_delta') handlers.onThinkingDelta?.(parsed);
+      else if (eventName === 'tool_start') handlers.onToolStart?.(parsed);
+      else if (eventName === 'tool_end') handlers.onToolEnd?.(parsed);
+      else if (eventName === 'delegate_start') handlers.onDelegateStart?.(parsed);
+      else if (eventName === 'delegate_progress') handlers.onDelegateProgress?.(parsed);
+      else if (eventName === 'delegate_end') handlers.onDelegateEnd?.(parsed);
+      else if (eventName === 'clarity_required') handlers.onClarityRequired?.(parsed);
+      else if (eventName === 'clarity_resolved') handlers.onClarityResolved?.(parsed);
+      else if (eventName === 'approval_required') handlers.onApprovalRequired?.(parsed);
+      else if (eventName === 'approval_resolved') handlers.onApprovalResolved?.(parsed);
+      else if (eventName === 'wiki_notice') handlers.onWikiNotice?.(parsed);
+      else if (eventName === 'project_files_changed') handlers.onProjectFilesChanged?.(parsed);
+      else if (eventName === 'workspace_updated') handlers.onWorkspaceUpdated?.(parsed);
+      else if (eventName === 'browser_updated') handlers.onBrowserUpdated?.(parsed);
+      else if (eventName === 'run_queued') handlers.onRunQueued?.(parsed);
+      else if (eventName === 'run_started') handlers.onRunStarted?.(parsed);
+      else if (eventName === 'stream_idle') handlers.onStreamIdle?.();
+      else if (eventName === 'bot_done') handlers.onBotDone?.(parsed);
+      else if (eventName === 'done') handlers.onDone?.(parsed);
+      else if (eventName === 'error') handlers.onError?.(parsed);
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let m = buffer.match(/\r?\n\r?\n/);
+        while (m && m.index !== undefined) {
+          const blk = buffer.slice(0, m.index);
+          buffer = buffer.slice(m.index + m[0].length);
+          if (blk.trim()) dispatch(blk);
+          m = buffer.match(/\r?\n\r?\n/);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) dispatch(buffer);
+    } finally {
+      reader.releaseLock();
+    }
+  },
   streamChannelMessage: async (
     channelId: string,
     payload: {
@@ -940,6 +1124,8 @@ export const api = {
       onProjectFilesChanged?: (data: { projectId: string }) => void;
       onWorkspaceUpdated?: (data: WorkspaceUpdatedEventDTO) => void;
       onBrowserUpdated?: (state: BrowserStateDTO) => void;
+      onRunQueued?: (data: { runId: string; queuePosition: number; maxConcurrent: number; message: string }) => void;
+      onRunStarted?: (data: { runId: string }) => void;
       onBotDone?: (msg: ChannelMessageDTO) => void;
       onDone?: (data: { messages: ChannelMessageDTO[]; channel: ChatChannelDTO }) => void;
       onError?: (data: { message: string }) => void;
@@ -994,6 +1180,8 @@ export const api = {
       else if (eventName === 'project_files_changed') handlers.onProjectFilesChanged?.(parsed);
       else if (eventName === 'workspace_updated') handlers.onWorkspaceUpdated?.(parsed);
       else if (eventName === 'browser_updated') handlers.onBrowserUpdated?.(parsed);
+      else if (eventName === 'run_queued') handlers.onRunQueued?.(parsed);
+      else if (eventName === 'run_started') handlers.onRunStarted?.(parsed);
       else if (eventName === 'bot_done') handlers.onBotDone?.(parsed);
       else if (eventName === 'done') handlers.onDone?.(parsed);
       else if (eventName === 'error') handlers.onError?.(parsed);
@@ -1072,6 +1260,44 @@ export const api = {
       if (buffer.trim()) {
         dispatchSseBlock(buffer, handlers);
       }
+    } finally {
+      reader.releaseLock();
+    }
+  },
+
+  attachSessionStream: async (
+    sessionId: string,
+    afterSeq: number,
+    handlers: StreamEventHandlers,
+    signal?: AbortSignal
+  ): Promise<void> => {
+    const qs = afterSeq > 0 ? `?afterSeq=${encodeURIComponent(String(afterSeq))}` : '';
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/stream${qs}`, {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream' },
+      credentials: 'include',
+      signal
+    });
+    if (!res.ok) throw await parseErrorResponse(res);
+    if (!res.body) return;
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sep = buffer.match(/\r?\n\r?\n/);
+        while (sep && sep.index !== undefined) {
+          const block = buffer.slice(0, sep.index);
+          buffer = buffer.slice(sep.index + sep[0].length);
+          if (block.trim()) dispatchSseBlock(block, handlers);
+          sep = buffer.match(/\r?\n\r?\n/);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) dispatchSseBlock(buffer, handlers);
     } finally {
       reader.releaseLock();
     }
@@ -1237,10 +1463,17 @@ export const api = {
       method: 'POST'
     }),
 
-  // v0.11.2: Isolated Chat / Message Attachments (Context-Only)
-  uploadChatAttachment: async (file: File): Promise<{ attachment: ChatAttachmentDTO }> => {
+  // v0.11.2 + v0.17: Chat / Message Attachments (auto-synced to bound project or Bot default workspace)
+  uploadChatAttachment: async (
+    file: File,
+    hints?: { projectId?: string | null; channelId?: string | null; sessionId?: string | null; botId?: string | null }
+  ): Promise<{ attachment: ChatAttachmentDTO }> => {
     const form = new FormData();
     form.append('file', file);
+    if (hints?.projectId) form.append('projectId', hints.projectId);
+    if (hints?.channelId) form.append('channelId', hints.channelId);
+    if (hints?.sessionId) form.append('sessionId', hints.sessionId);
+    if (hints?.botId) form.append('botId', hints.botId);
     const res = await fetch('/api/attachments/upload', {
       method: 'POST',
       credentials: 'include',
@@ -1252,10 +1485,19 @@ export const api = {
     }
     return data as { attachment: ChatAttachmentDTO };
   },
-  getChatAttachmentPreview: (attachmentId: string) =>
-    requestJson<ChatAttachmentPreviewResponse>(
-      `/api/attachments/${encodeURIComponent(attachmentId)}/preview`
-    ),
+  getChatAttachmentPreview: (
+    attachmentId: string,
+    opts?: { sheet?: string | number; offset?: number; limit?: number }
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.sheet !== undefined && String(opts.sheet).trim() !== '') qs.set('sheet', String(opts.sheet));
+    if (opts?.offset !== undefined && opts.offset > 0) qs.set('offset', String(opts.offset));
+    if (opts?.limit !== undefined && opts.limit > 0) qs.set('limit', String(opts.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<ChatAttachmentPreviewResponse>(
+      `/api/attachments/${encodeURIComponent(attachmentId)}/preview${suffix}`
+    );
+  },
   getChatAttachmentRawUrl: (attachmentId: string, download = false) =>
     `/api/attachments/${encodeURIComponent(attachmentId)}/raw${download ? '?download=1' : ''}`
 };

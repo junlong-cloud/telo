@@ -4,6 +4,36 @@
 
 ---
 
+## [v0.17.0] — 2026-12-17（零阻力进门与丢文件即懂 + 后台不断流与插话透传 + 全格式站内直改预览 + 产出文件卡片 + Harness 稳态提速）
+
+### 零阻力进门、少打断授权与「丢文件即懂」（Module A）
+- **桌面端本机免登与一键重进（`auth.ts`、`AuthPage.tsx`、`App.tsx`）**：桌面端通过本机回环地址访问时默认免登直进「消息」工作台；主动退出登录后通过 `telo_manual_logout` Cookie 保持登出态，登录页提供「一键进入本机工作台」按钮（远端/网页端继续强制账号登录）。
+- **默认「自动写入文件」与本会话记住放行（`db.ts`、`harness.ts`、`pi-runtime.ts`、`ChatWorkspace.tsx`、`MessagesView.tsx`）**：新老用户一次性幂等迁移为 `defaultPermission = 'accept-edits'`（保留用户后续手动切回 `'ask'` 的选择）；权限确认卡新增「本会话记住并放行」，按频道/会话根作用域记忆后自动放行同类工具调用。
+- **整区拖拽上传、自动同步工作区与 3 枚意图胶囊（`AttachmentIntentPills.tsx`、`files.ts`、`Composer.tsx`、`MessagesView.tsx`）**：消息页与会话页均支持直接拖入文档/表格/PPT/PDF/图片，上传后自动同步落盘到绑定项目或助手默认工作区，并在输入框上方按文件后缀浮出 3 枚「快捷开工」意图胶囊，一点即开工。
+
+### 后台不断流、插话直达专职助手与平价模型提速（Module B）
+- **服务端后台任务托管与 3 路并发排队（`run-manager.ts`、`channels.ts`、`sessions.ts`、`client.ts`）**：新增 `BackgroundRunManager`，任务执行彻底脱离 HTTP 断连；切页、切频道或刷新页面后通过 `GET /api/{channels|sessions}/active-runs` 与 `.../stream` 自动重连回放不断流；单用户支持 3 路并发，超限自动排队并展示排队提示。
+- **桌面端关窗缩进托盘与系统通知直达（`apps/desktop/main.mjs`、`preload.cjs`、`utils/desktop.ts`、`SettingsModal.tsx`）**：桌面端默认关闭窗口最小化到系统托盘（可在「设置 → 应用与更新 → 电源与托盘」自由开关），任务完工、需要澄清拍板或等待权限确认时发送原生系统通知，点击直达对应频道或会话。
+- **中途「引导」递归穿透至正在执行的子专家（`harness.ts`、`pi-runtime.ts`）**：通过 `activeChildSessions` 建立总管到子专家会话映射，执行中途发出的「引导」指令直接送达当前干活的专职助手。
+- **低成本模型提速四连击（`pi-runtime.ts`、`bot-intelligence.ts`、`channels.ts`、`sessions.ts`）**：真实 LLM 自动 Wiki 提炼改为完工后异步执行；总管独立多专家委派默认自动并行；自动返工直接复用同 `Agent` 温上下文并补强 `.xlsx` 缺失返工门禁；总管默认思考档位在路由阶段自动降档并去除子专家冗余记忆/自动 KB 重复查询。
+
+### 交付物「站内看清、点哪改哪」与独立产出卡片（Module C & Deliverables）
+- **全格式共享预览组件（`UnifiedFilePreview.tsx`、`FilesPage.tsx`、`FileManagerPanel.tsx`、`doc-extract.ts`、`office-engine.ts`）**：
+  - **多工作表 Excel**：支持工作表切换、分页、公式栏与双击任意单元格零大模型直写（`POST /api/projects/:id/files/:fileId/xlsx-patch`），使用 `ExcelJS` 无损保留多表样式与公式，改数后自动重算 `SUM / AVERAGE / COUNT / MIN / MAX` 及算术公式缓存值并实时刷新合计。
+  - **原生 PDF**：`/raw` 返回 `inline` PDF，站内直出原生视图并支持切换「提取纯文本」（无内置 PDF 插件环境自动优雅降级）。
+  - **PPTX 零等待微调（`PptxPreviewPane.tsx`、`files.ts`）**：新增 4 套配色主题一键换色、前移 / 后移 / 删页与双击或点击「快速改字」内联编辑器，零等待直写 `/pptx-edit` 并自动留存改前快照。
+  - **Word 语义阅读与段落评论改写**：解析章节目录、加粗/斜体、列表与表格，悬停任意段落点「改这一段」填写要求后一键发给专职助手调用 `patch_docx_section` 无损 XML 写回；后端为 `.pptx / .docx / .xlsx` 统一留存改前二进制快照，并仅对专职助手挂载 `patch_docx_section` 与 `patch_xlsx_cells`。
+- **正文可点文件链接 + 双端「本轮产出文件」独立卡片 + `MD` 图标统一（`DeliverableFilesCard.tsx`、`deliverables.ts`、`RichMarkdown.tsx`、`FileTypeIcon.tsx`）**：补齐 `chat_messages.attachments_json` 持久化与 `syncChangedProjectDirFiles` 终端产物同步；正文文件名与结尾卡片均支持一键预览（右侧边栏直达）、下载与定位本机文件夹；Markdown 文件图标统一为居中 `MD`。
+
+### Harness 稳态与可观测升级（ECC-Inspired Reliability）
+- **真实 Token 占用感知与阶段边界压缩（`harness.ts`、`pi-runtime.ts`）**：基于真实 `usage` 计算窗口占用率，仅在里程碑工具完成后触发阶段边界压缩并在 `>=85%` 高水位注入一次性收敛指令，补齐总委派墙钟预算与单轮同专家熔断。
+- **隐私安全技能健康统计、基线评测门禁与 MCP 健康退避（`harness.ts`、`connectors.ts`、`biz-eval.ts`）**：新增 `skill_run_telemetry` 零 PII 统计与 `GET /api/admin/skills/health`；`biz-eval.ts` 支持 `--baseline` 胜率门禁与 `--trials` 稳态统计；MCP 连接器新增 4 秒预检与指数退避短路。
+
+### 已核验范围（Verified）
+- 全仓 `shared / server / web` `typecheck` & 生产构建 0 错、桌面端语法检查通过、服务端集成测试 **49/49 PASS**（含 `Suite 54.1–54.6`、`Suite 55` 产出卡片及 `Suite 55.1–55.3` 三模块全覆盖）、前端单测 **14/14 PASS**、离线 Harness **17/17 PASS（100%）**、Playwright E2E **15/15 PASS（0 错）**、模块 A/B/C 专项 Playwright 实机验证与两轮独立视觉 QA **PASS（0 P0 / 0 P1）**、真模型（`workbuddy/deepseek-v4.1-flash`）`S12` 实测 `360.7s`（较 `v0.15.0` 提速 `25.5%`，9 表 15 公式 `.xlsx` + `.docx` 全落盘），以及 Windows 安装包 `Telo-Setup-0.17.0.exe` 打包与实机冒烟测试全过。
+
+---
+
 ## [v0.16.0] — 2026-12-14（Mira 级助手体系、73 项合规技能、真运行时能力治理、双栏成员配置页与动态小猩猩形象引擎）
 
 ### 成员详情页全面改版与统一助手活动/笔记（Mira-Inspired Member Config & Unified Notes）
@@ -157,7 +187,7 @@
 ### 已核验范围（Verified）
 - **编译、全部 16 组测试、基准评测与桌面运行包**：全仓 `typecheck`、生产构建、**16/16 服务端集成测试全绿**（含扩展 `Suite 39` 验证 14 位助手/8 套专家团/市场默认未安装/一键添加复用/8 项 `SKILL.md` 载入与 4 领域自动意图预注入）、**6/6 Harness 基准评测**与桌面单文件运行包 `prepare:build` 全过。
 - **实机 Playwright 与双轮独立视觉审校**：验证助手市场「专家团 8」「单个助手 13」、日/夜间模式下全部 13 张单卡与「商务合规与招投标团」、一键添加及「标书助手」私信快捷开场引导（0 报错、0 溢出）；按首轮视觉反馈将「财务」调整为森林墨绿消除相邻色调接近后，第二轮复核确认全部卡片与私信页 **0 P0 / 0 P1**。
-- **桌面端封箱、离线 `xlsx` 实测、冷启动与双端同步**：产出 `Telo-Setup-0.12.4.exe`（85.67 MB / 89,833,152 字节，`sha256=58a76686ff95…`，中完整性干净权限，`7za t` 582 文件校验通过，35 项技能目录全量内置），`Telo.exe` 嵌入 6 档 Telo 图标与 `Telo / 0.12.4` 产品元数据；离线 `PACKAGED_XLSX_OK:0.18.5` 与打包版 `Telo.exe --smoke-test`（`SMOKE_EXIT=0`，`rendererErrors: []`）全部通过；已同步发布安装包与 UTF-8 `latest.json` 至 `<USER_HOME>\Downloads\Telo-Updates\` 及 `<USER_HOME>\Downloads\Telo-Setup-0.12.4.exe`，本机 WeKnora 4 个私人库核验未动，常驻 Web 服务升至 `v0.12.4`（`http://127.0.0.1:3100`）。
+- **桌面端封箱、离线 `xlsx` 实测、冷启动与双端同步**：产出 `Telo-Setup-0.12.4.exe`（85.67 MB / 89,833,152 字节，`sha256=58a76686ff95…`，中完整性干净权限，`7za t` 582 文件校验通过，35 项技能目录全量内置），`Telo.exe` 嵌入 6 档 Telo 图标与 `Telo / 0.12.4` 产品元数据；离线 `PACKAGED_XLSX_OK:0.18.5` 与打包版 `Telo.exe --smoke-test`（`SMOKE_EXIT=0`，`rendererErrors: []`）全部通过；已同步发布安装包与 UTF-8 `latest.json` 至 `C:\Users\<user>\Downloads\Telo-Updates\` 及 `C:\Users\<user>\Downloads\Telo-Setup-0.12.4.exe`，本机 WeKnora 4 个私人库核验未动，常驻 Web 服务升至 `v0.12.4`（`http://127.0.0.1:3100`）。
 
 ---
 
@@ -179,7 +209,7 @@
 ### 已核验范围（Verified）
 - **编译、回归测试与基准评测**：全仓 `typecheck`、生产构建、**16/16 服务端集成测试全绿**（含新增 `Suite 49` `v123-ux-kb.test.ts`，覆盖 `maxTurns=24`、低相关/无关官方库过滤 vs Telo 帮助查询正常命中、「会话」与「消息」双端原地重新生成无重复用户气泡）、**6/6 Harness 基准评测**全部通过。
 - **Playwright 实机交互与双轮独立视觉复核**：实机验证消息页与会话页的实时状态条（文案轮换 + 秒级计时）、7 步默认折叠为 3 步并展开/收起、底部「复制」切「已复制」、双端原地「重新生成」零重复气泡及深/浅色模式（0 报错、0 横向溢出）；修复首轮视觉评审指出的 2 处 P1（状态条转圈对比度、`read_skill` 英文标签）与 4 处 P2 后，第二轮复检确认 **0 P0 / 0 P1**。
-- **桌面端封箱、离线 `xlsx` 实测、冷启动与双端同步**：产出 `Telo-Setup-0.12.3.exe`（85.67 MB / 89,832,286 字节，`sha256=c4739179b99f…`，中完整性干净权限，`7za t` 582 文件校验通过），`Telo.exe` 嵌入 6 档 Telo 图标与 `Telo / 0.12.3` 元数据；离线 `PACKAGED_XLSX_OK:0.18.5` 与打包版 `Telo.exe --smoke-test`（`SMOKE_EXIT=0`，`rendererErrors: []`）全部通过；已同步发布安装包与 UTF-8 `latest.json` 至 `<USER_HOME>\Downloads\Telo-Updates\` 及 `<USER_HOME>\Downloads\Telo-Setup-0.12.3.exe`，本机 WeKnora 4 个私人库核验未动，常驻 Web 服务升至 `v0.12.3`（`http://127.0.0.1:3100`）。
+- **桌面端封箱、离线 `xlsx` 实测、冷启动与双端同步**：产出 `Telo-Setup-0.12.3.exe`（85.67 MB / 89,832,286 字节，`sha256=c4739179b99f…`，中完整性干净权限，`7za t` 582 文件校验通过），`Telo.exe` 嵌入 6 档 Telo 图标与 `Telo / 0.12.3` 元数据；离线 `PACKAGED_XLSX_OK:0.18.5` 与打包版 `Telo.exe --smoke-test`（`SMOKE_EXIT=0`，`rendererErrors: []`）全部通过；已同步发布安装包与 UTF-8 `latest.json` 至 `C:\Users\<user>\Downloads\Telo-Updates\` 及 `C:\Users\<user>\Downloads\Telo-Setup-0.12.3.exe`，本机 WeKnora 4 个私人库核验未动，常驻 Web 服务升至 `v0.12.3`（`http://127.0.0.1:3100`）。
 
 ---
 
@@ -195,8 +225,8 @@
 
 ### 已核验范围（Verified）
 - **全量回归与真机端到端实测**：全仓 `typecheck`、生产构建、**15/15 服务端集成测试**（含 `Suite 41` 更新拉起防复发回归断言）、**6/6 Harness 基准评测**、`7za t` 574 文件校验、离线 `PACKAGED_XLSX_OK:0.18.5` 与打包版 `Telo.exe --smoke-test`（`SMOKE_EXIT=0`，0 渲染器报错）全过。
-- **本机真机静默升级实测通过**：使用新版 `wscript` + 心跳握手更新器在本机将已安装的 `<USER_HOME>\AppData\Local\Programs\Telo\Telo.exe` 从 **`v0.11.8`** 原地静默升级至 **`v0.12.2`**——启动握手耗时 `845ms`、NSIS `/S /currentuser --updated /D=...` 31 秒完成（退出码 `0`）、核验 `ProductVersion=0.12.2` 并**自动重启拉起新版 Telo 桌面端**（`RUNNING_TELO_COUNT=5`，全程无黑框闪现，`update.log` 完整落盘）。
-- **双端发布同步**：`Telo-Setup-0.12.2.exe`（85.65 MB / 89,813,637 字节，`sha256=dfd9787089e0…`，中完整性干净权限）与 UTF-8 `latest.json` 已发布至 `<USER_HOME>\Downloads\Telo-Updates\` 及 `<USER_HOME>\Downloads\Telo-Setup-0.12.2.exe`，本机 WeKnora 4 个私人库核验未动，常驻 Web 服务升至 `v0.12.2`（`http://127.0.0.1:3100`）。
+- **本机真机静默升级实测通过**：使用新版 `wscript` + 心跳握手更新器在本机将已安装的 `C:\Users\<user>\AppData\Local\Programs\Telo\Telo.exe` 从 **`v0.11.8`** 原地静默升级至 **`v0.12.2`**——启动握手耗时 `845ms`、NSIS `/S /currentuser --updated /D=...` 31 秒完成（退出码 `0`）、核验 `ProductVersion=0.12.2` 并**自动重启拉起新版 Telo 桌面端**（`RUNNING_TELO_COUNT=5`，全程无黑框闪现，`update.log` 完整落盘）。
+- **双端发布同步**：`Telo-Setup-0.12.2.exe`（85.65 MB / 89,813,637 字节，`sha256=dfd9787089e0…`，中完整性干净权限）与 UTF-8 `latest.json` 已发布至 `C:\Users\<user>\Downloads\Telo-Updates\` 及 `C:\Users\<user>\Downloads\Telo-Setup-0.12.2.exe`，本机 WeKnora 4 个私人库核验未动，常驻 Web 服务升至 `v0.12.2`（`http://127.0.0.1:3100`）。
 
 ---
 
@@ -222,7 +252,7 @@
 ### 已核验范围（Verified）
 - **编译、回归测试与基准评测**：全仓 `typecheck`、生产构建、**15/15 服务端集成测试全绿**（含新增 `Suite 48` `v12-product-dev.test.ts` 完整覆盖三级终端分类矩阵、环境变量密钥剥离、只读静默/审批暂停放行/高危硬拦截 E2E、6 项新技能自动预注入、11 位内置助手与 7 套专家团及一句话新建）、**6/6 Harness 基准评测**全部通过。
 - **实机前端交互与视觉验收**：Playwright 实机核验「产品研发」详情页（含本机终端与 6 项改编技能）、「助手市场 → 产品研发与数字工具团」与「产品研发」首次私信 3 条起手卡片点击回填（0 报错、0 横向溢出），经独立视觉质检员双轮复核全部通过（**0 P0 / 0 P1**）。
-- **桌面端封箱、离线 `xlsx` 实测、冷启动与双端同步**：产出 `Telo-Setup-0.12.1.exe`（85.65 MB / 89,815,038 字节，`sha256=f0a43a322b98…`，中完整性干净权限，`7za t` 575 文件完整性校验通过），`Telo.exe` 嵌入 6 档 Telo 图标与 `Telo / 0.12.1` 产品元数据；离线 `PACKAGED_XLSX_OK:0.18.5` 与打包版 `Telo.exe --smoke-test` 冷启动冒烟通过（`SMOKE_EXIT=0`，`localBashTool: true`，0 渲染器报错）；已同步发布安装包与 UTF-8 `latest.json` 至 `<USER_HOME>\Downloads\Telo-Updates\` 及 `<USER_HOME>\Downloads\Telo-Setup-0.12.1.exe`，本机 WeKnora 4 个私人库核验未动，常驻 Web 服务升至 `v0.12.1`（`http://127.0.0.1:3100`）。
+- **桌面端封箱、离线 `xlsx` 实测、冷启动与双端同步**：产出 `Telo-Setup-0.12.1.exe`（85.65 MB / 89,815,038 字节，`sha256=f0a43a322b98…`，中完整性干净权限，`7za t` 575 文件完整性校验通过），`Telo.exe` 嵌入 6 档 Telo 图标与 `Telo / 0.12.1` 产品元数据；离线 `PACKAGED_XLSX_OK:0.18.5` 与打包版 `Telo.exe --smoke-test` 冷启动冒烟通过（`SMOKE_EXIT=0`，`localBashTool: true`，0 渲染器报错）；已同步发布安装包与 UTF-8 `latest.json` 至 `C:\Users\<user>\Downloads\Telo-Updates\` 及 `C:\Users\<user>\Downloads\Telo-Setup-0.12.1.exe`，本机 WeKnora 4 个私人库核验未动，常驻 Web 服务升至 `v0.12.1`（`http://127.0.0.1:3100`）。
 
 ---
 
@@ -246,7 +276,7 @@
 ### 已核验范围（Verified）
 - **编译、回归测试与基准评测**：全仓 `typecheck`、生产构建、**14/14 服务端集成测试全绿**（含新增 `Suite 42` `v12-bot-intelligence.test.ts` 覆盖沙箱执行/拦截/回写、备忘 CRUD、纠错自动捕获、前提门禁、技能预注入与质检返工）、**6/6 Harness 基准评测**全部通过。
 - **实机前端交互与视觉验收**：Playwright 实机核验「成员」页 7 项核心能力（`开工必查前提`、`完工验收标准`、`岗位铁律与禁区`、`岗位备忘` 实时新增与回显、`run_project_script` 工具项、0 报错、0 横向溢出）及独立视觉复审 **0 P0 / 0 P1**（并完成多行编辑框与对齐微调）。
-- **桌面端封箱、离线 `xlsx` 实测、冷启动与双端同步**：产出 `Telo-Setup-0.12.0.exe`（85.64 MB / 89,798,806 字节，`sha256=e6b258b1b997…`，中完整性干净权限，`7za t` 569 文件完整性校验通过），`Telo.exe` 嵌入 6 档 Telo 图标与 `Telo / 0.12.0` 产品元数据；打包态 `ELECTRON_RUN_AS_NODE=1 require('xlsx')` 实测零外装离线写出 15,950 字节真实 Excel 工作簿（`PACKAGED_XLSX_OK:0.18.5`）；打包版 `Telo.exe --smoke-test` 冷启动冒烟通过（`SMOKE_EXIT=0`，0 渲染器报错）；已同步发布安装包与 UTF-8 `latest.json` 至 `<USER_HOME>\Downloads\Telo-Updates\` 及 `<USER_HOME>\Downloads\Telo-Setup-0.12.0.exe`，本机 WeKnora 4 个私人库核验未动，常驻 Web 服务升至 `v0.12.0`（`http://127.0.0.1:3100`）。
+- **桌面端封箱、离线 `xlsx` 实测、冷启动与双端同步**：产出 `Telo-Setup-0.12.0.exe`（85.64 MB / 89,798,806 字节，`sha256=e6b258b1b997…`，中完整性干净权限，`7za t` 569 文件完整性校验通过），`Telo.exe` 嵌入 6 档 Telo 图标与 `Telo / 0.12.0` 产品元数据；打包态 `ELECTRON_RUN_AS_NODE=1 require('xlsx')` 实测零外装离线写出 15,950 字节真实 Excel 工作簿（`PACKAGED_XLSX_OK:0.18.5`）；打包版 `Telo.exe --smoke-test` 冷启动冒烟通过（`SMOKE_EXIT=0`，0 渲染器报错）；已同步发布安装包与 UTF-8 `latest.json` 至 `C:\Users\<user>\Downloads\Telo-Updates\` 及 `C:\Users\<user>\Downloads\Telo-Setup-0.12.0.exe`，本机 WeKnora 4 个私人库核验未动，常驻 Web 服务升至 `v0.12.0`（`http://127.0.0.1:3100`）。
 
 ---
 
@@ -262,7 +292,7 @@
 
 ### 已核验范围（Verified）
 - **编译、回归测试与实机页面核验**：全仓 `typecheck`、生产构建、**13/13 服务端集成测试**、**6/6 Harness 基准评测**、`apply-telo-update.ps1` PowerShell AST 语法校验（0 报错）及 Playwright 双态（Web + 桌面态）设置页实机核验（「外观」仅保留 3 张视觉卡、「应用与更新」完整呈现「版本与更新」「存储」「电源」「快捷键参考」且无已移除卡片、0 报错、0 横向溢出）全部通过。
-- **桌面端封箱、图标回读、冷启动与双端同步**：产出 `Telo-Setup-0.11.8.exe`（85.56 MB，`sha256=09730fbf9779…`，中完整性干净权限），`Telo.exe` 嵌入 6 档 Telo 图标与 `Telo / 0.11.8` 产品元数据，打包版 `Telo.exe --smoke-test` 冷启动冒烟通过（`SMOKE_EXIT=0`，0 渲染器报错）；已同步发布安装包与 UTF-8 `latest.json` 至 `<USER_HOME>\Downloads\Telo-Updates\` 及 `<USER_HOME>\Downloads\Telo-Setup-0.11.8.exe`，本机 WeKnora 4 个私人库核验未动，常驻 Web 服务运行在 `v0.11.8`（`http://127.0.0.1:3100`）。
+- **桌面端封箱、图标回读、冷启动与双端同步**：产出 `Telo-Setup-0.11.8.exe`（85.56 MB，`sha256=09730fbf9779…`，中完整性干净权限），`Telo.exe` 嵌入 6 档 Telo 图标与 `Telo / 0.11.8` 产品元数据，打包版 `Telo.exe --smoke-test` 冷启动冒烟通过（`SMOKE_EXIT=0`，0 渲染器报错）；已同步发布安装包与 UTF-8 `latest.json` 至 `C:\Users\<user>\Downloads\Telo-Updates\` 及 `C:\Users\<user>\Downloads\Telo-Setup-0.11.8.exe`，本机 WeKnora 4 个私人库核验未动，常驻 Web 服务运行在 `v0.11.8`（`http://127.0.0.1:3100`）。
 
 ---
 
@@ -276,7 +306,7 @@
 
 ### 已核验范围（Verified）
 - **全量回归与实机验收**：全仓 `typecheck`、生产构建、**13/13 服务端集成测试全绿**（含 `Suite 47` 知识库连续精读与出处溯源测试）、**6/6 Harness 基准评测**、Playwright 9 项全链路交互验收（加粗出处点击、固定「参考来源」芯片含历史旧消息兼容、右侧多片段切换、「在知识库中打开」自动展开全文、0 报错、0 溢出）及双轮独立视觉复核（日/夜间 **0 P0 / 0 P1**）。
-- **桌面端封箱、图标回读、真机冷启动与双端同步**：已产出 `v0.11.7` 单文件服务端运行包 `server-bundle.mjs`（5.34 MB）与完整 Windows NSIS 安装包 `Telo-Setup-0.11.7.exe`（85.56 MB，`sha256=64c267f08f3b…`，中完整性干净权限），`Telo.exe` 嵌入 6 档 Telo 图标与 `Telo / 0.11.7` 产品元数据，打包版 `Telo.exe --smoke-test` 冷启动冒烟通过（`SMOKE_EXIT=0`，0 渲染器报错）；已同步发布安装包与 UTF-8 `latest.json` 至 `<USER_HOME>\Downloads\Telo-Updates\` 及 `<USER_HOME>\Downloads\Telo-Setup-0.11.7.exe`，本机 WeKnora 4 个私人库核验未动，常驻 Web 服务同步升至 `v0.11.7`（`http://127.0.0.1:3100`）。
+- **桌面端封箱、图标回读、真机冷启动与双端同步**：已产出 `v0.11.7` 单文件服务端运行包 `server-bundle.mjs`（5.34 MB）与完整 Windows NSIS 安装包 `Telo-Setup-0.11.7.exe`（85.56 MB，`sha256=64c267f08f3b…`，中完整性干净权限），`Telo.exe` 嵌入 6 档 Telo 图标与 `Telo / 0.11.7` 产品元数据，打包版 `Telo.exe --smoke-test` 冷启动冒烟通过（`SMOKE_EXIT=0`，0 渲染器报错）；已同步发布安装包与 UTF-8 `latest.json` 至 `C:\Users\<user>\Downloads\Telo-Updates\` 及 `C:\Users\<user>\Downloads\Telo-Setup-0.11.7.exe`，本机 WeKnora 4 个私人库核验未动，常驻 Web 服务同步升至 `v0.11.7`（`http://127.0.0.1:3100`）。
 
 ---
 
@@ -302,7 +332,7 @@
 
 ### 已核验范围（Verified）
 - **编译、全部 13 组测试与基准评测**：全仓 `typecheck`、生产构建、**13/13 集成测试全绿**（含新增 `Suite 45` 连接器优先联网与 GBK 解码、`Suite 46` 超时暂停/并行委派串行化与共享口径/群自动拉总管/Word `<w:tbl>` 往返/校验过滤/附件去重/中文前缀清理/僵尸回收，及知识库连续阅读回归）、**6/6 Harness 基准评测**全部通过；真实联网实测百度（1371ms）/ 搜狗 `site:edu.shandong.gov.cn`（871ms）/ `fetch_webpage` 抓取省教育厅全文（104ms、4,064 字、零浏览器启动）。
-- **桌面端封箱、图标回读、真机冷启动与本地常驻同步**：产出 `Telo-Setup-0.11.6.exe`（85.56 MB，`sha256=ae87f261ea52…`，中完整性干净权限），`Telo.exe` 嵌入 6 档 Telo 图标与 `Telo / 0.11.6` 产品元数据，打包版 `Telo.exe --smoke-test` 冷启动冒烟通过（`SMOKE_EXIT=0`，0 渲染器报错）；已同步发布安装包与 UTF-8 `latest.json` 至 `<USER_HOME>\Downloads\Telo-Updates\` 及 `<USER_HOME>\Downloads\Telo-Setup-0.11.6.exe`，本机 WeKnora 4 个私人库核验未动，常驻 Web 服务升至 `v0.11.6`（`http://127.0.0.1:3100`）。
+- **桌面端封箱、图标回读、真机冷启动与本地常驻同步**：产出 `Telo-Setup-0.11.6.exe`（85.56 MB，`sha256=ae87f261ea52…`，中完整性干净权限），`Telo.exe` 嵌入 6 档 Telo 图标与 `Telo / 0.11.6` 产品元数据，打包版 `Telo.exe --smoke-test` 冷启动冒烟通过（`SMOKE_EXIT=0`，0 渲染器报错）；已同步发布安装包与 UTF-8 `latest.json` 至 `C:\Users\<user>\Downloads\Telo-Updates\` 及 `C:\Users\<user>\Downloads\Telo-Setup-0.11.6.exe`，本机 WeKnora 4 个私人库核验未动，常驻 Web 服务升至 `v0.11.6`（`http://127.0.0.1:3100`）。
 
 ---
 
@@ -331,7 +361,7 @@
 ### 已核验范围（Verified）
 - **编译、44 组集成测试与基准评测**：全仓 `typecheck`、生产构建、单文件桌面服务打包与真文件实测（`server-bundle.mjs` 5.30 MB，直接上传实测工作区真实 `.xlsx`/`.docx`含表格/`.pptx`/2.68 MB `.pdf` 全部零报错解析出准确分段与 Markdown 表格）、**10/10 测试文件全部 44 组集成测试**（新增 `Suite 43` + `Suite 44` 全格式回归）及 **6/6 Harness 基准评测**全部通过。
 - **实机 Playwright 交互闭环与两轮独立视觉审校**：使用用户真实 2.68 MB《2025 级大数据与会计专业（三二连读）人才培养方案.pdf》完成上传解析（44 段、16,207 字、检索命中「培养目标」）、定时任务三格选择器/双列时分/双月日历（日间与暗色双模式零溢出）、「消息」与「会话」双端排队/撤回/引导/自动出队实机验收（0 控制台报错、0 页面异常），全部截图经两轮独立视觉审校确认 **0 P0 / 0 P1**；本机 WeKnora 4 个私人库未触碰。
-- **桌面端正式封箱、图标回读与真机冷启动冒烟**：已成功产出 `Telo-Setup-0.11.5.exe`（85.55 MB，`sha256=70d709c6f1c6…`，中完整性干净权限）并推送至 `<USER_HOME>\Downloads\Telo-Updates\`（含 UTF-8 `latest.json` 清单，支持应用内一键原地升级）与 `<USER_HOME>\Downloads\Telo-Setup-0.11.5.exe`；`Telo.exe` PE 资源回读确认嵌入 6 档 Telo 图标与 `Telo / 0.11.5` 版本信息，打包版 `Telo.exe --smoke-test` 冷启动冒烟通过（`SMOKE_EXIT=0`）。
+- **桌面端正式封箱、图标回读与真机冷启动冒烟**：已成功产出 `Telo-Setup-0.11.5.exe`（85.55 MB，`sha256=70d709c6f1c6…`，中完整性干净权限）并推送至 `C:\Users\<user>\Downloads\Telo-Updates\`（含 UTF-8 `latest.json` 清单，支持应用内一键原地升级）与 `C:\Users\<user>\Downloads\Telo-Setup-0.11.5.exe`；`Telo.exe` PE 资源回读确认嵌入 6 档 Telo 图标与 `Telo / 0.11.5` 版本信息，打包版 `Telo.exe --smoke-test` 冷启动冒烟通过（`SMOKE_EXIT=0`）。
 
 ---
 
@@ -350,7 +380,7 @@
 
 ### 已核验范围（Verified）
 - **编译、42 组集成测试与基准评测**：全仓 `typecheck`、生产构建、单文件桌面打包准备、**8/8 测试文件全部 42 组集成测试**（新增 `Suite 42` 真实流式 OpenAI 协议端到端回归：同轮启用+派活、专家发起澄清回传 `Telo Bot` 确认续跑、未安装内置专家直接派活自动启用、专家团建群+双专家上下文接力、`ask` 权限确认透传、微信非交互通道防挂起）及 **6/6 Harness 基准评测**全部通过。
-- **实机 Playwright 交互闭环、独立视觉审校与真机安装包冒烟**：真实浏览器完整跑通「`Telo Bot` 启用并派活 → `教研专家` 澄清卡片回传 `Telo Bot` 顶部停靠 → 点击确认续跑落盘 → 左侧预览实时更新 → 点『查看执行记录』直达教研专家私聊核对派活、确认回执与交付物」（0 报错），3 张实景截图经独立视觉审校全过（0 P0 / 0 P1）；打包版 `Telo.exe --smoke-test` 冷启动通过，`Telo-Setup-0.11.4.exe` 与 `latest.json` 已发布至 `<USER_HOME>\Downloads\Telo-Updates\`；本机 WeKnora 原有 4 个私人库一条未动。
+- **实机 Playwright 交互闭环、独立视觉审校与真机安装包冒烟**：真实浏览器完整跑通「`Telo Bot` 启用并派活 → `教研专家` 澄清卡片回传 `Telo Bot` 顶部停靠 → 点击确认续跑落盘 → 左侧预览实时更新 → 点『查看执行记录』直达教研专家私聊核对派活、确认回执与交付物」（0 报错），3 张实景截图经独立视觉审校全过（0 P0 / 0 P1）；打包版 `Telo.exe --smoke-test` 冷启动通过，`Telo-Setup-0.11.4.exe` 与 `latest.json` 已发布至 `C:\Users\<user>\Downloads\Telo-Updates\`；本机 WeKnora 原有 4 个私人库一条未动。
 
 ---
 
@@ -369,7 +399,7 @@
 
 ### 已核验范围（Verified）
 - **编译、全套集成测试与基准评测**：全仓 `typecheck`、生产构建、单文件桌面打包准备、**7/7 测试文件全部 41 组集成测试**（新增微信 `getupdates → AI 空思考回复 → sendmessage` 真实闭环回归测试，以及非管理员对官方说明重建向量 `200` + 常规他人共享库 `403` 隔离测试）及 **6/6 Harness 基准评测**全部通过。
-- **打包版 `Telo.exe` 真机冷启动 + 更新源发布 + Playwright 与视觉复核**：`Telo-Setup-0.11.3.exe` 与 `latest.json` 已发布至 `<USER_HOME>\Downloads\Telo-Updates\`（支持从 `v0.11.2` 直接在软件内测试原地一键升级）；Playwright 实测验证个人版成员页 4 格配置无多余团队项、IM 页真实下载 512×512 PNG 头像（约 137 KB）及截图视觉复核通过（0 报错、0 P0/P1）；本机 WeKnora 原有 4 个私人库一条未动。
+- **打包版 `Telo.exe` 真机冷启动 + 更新源发布 + Playwright 与视觉复核**：`Telo-Setup-0.11.3.exe` 与 `latest.json` 已发布至 `C:\Users\<user>\Downloads\Telo-Updates\`（支持从 `v0.11.2` 直接在软件内测试原地一键升级）；Playwright 实测验证个人版成员页 4 格配置无多余团队项、IM 页真实下载 512×512 PNG 头像（约 137 KB）及截图视觉复核通过（0 报错、0 P0/P1）；本机 WeKnora 原有 4 个私人库一条未动。
 
 ---
 
@@ -415,7 +445,7 @@
 
 ### 已核验范围（Verified）
 - **编译、全套集成测试与 Harness 评测**：全仓 `typecheck`、全量生产构建、`prepare-build.mjs` 单文件打包、**6/6 测试文件全部 40 组后端集成测试**（Suite 40 新增会话置顶/归档/移项目、项目置顶与 `/api/projects/:id/local-path` 校验）及 **6/6 Harness 基准评测**全部通过。
-- **打包版 `Telo.exe` 真机冒烟 + 权限校验**：真实打包的 `Telo-Setup-0.11.1.exe`（已输出干净中完整性副本至 `<USER_HOME>\Downloads\Telo-Setup-0.11.1.exe` 避免 `NSIS Error`）与解包版 `Telo.exe --smoke-test` 运行单文件 `server-bundle.mjs` 启动成功（退出码 `0`、`version: 0.11.1`、0 报错）。
+- **打包版 `Telo.exe` 真机冒烟 + 权限校验**：真实打包的 `Telo-Setup-0.11.1.exe`（已输出干净中完整性副本至 `C:\Users\<user>\Downloads\Telo-Setup-0.11.1.exe` 避免 `NSIS Error`）与解包版 `Telo.exe --smoke-test` 运行单文件 `server-bundle.mjs` 启动成功（退出码 `0`、`version: 0.11.1`、0 报错）。
 - **实机 Playwright 验收、视觉复审与隐私隔离**：在 `http://127.0.0.1:3100` 跑通会话 6 项右键菜单（置顶/归档/恢复/移动到项目二级菜单）、项目 5 项菜单与编辑弹窗、图片缩略图弹窗预览、文件胶囊直开右侧边栏预览及日/夜间模式视觉复核（0 报错、0 禁用品牌词、0 P0/P1）；本机 WeKnora 原有 4 个私人库再次核验一条未动。
 
 ---

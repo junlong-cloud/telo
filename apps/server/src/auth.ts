@@ -6,7 +6,39 @@ import { DEFAULT_TENANT_ID } from './db.js';
 import { generateSessionToken, hashPassword, hashToken, newId, verifyPassword } from './crypto.js';
 
 export const SESSION_COOKIE_NAME = 'teachcub_session';
+export const MANUAL_LOGOUT_COOKIE_NAME = 'telo_manual_logout';
 const SESSION_TTL_DAYS = 14;
+
+function isLoopbackRequest(req: Request): boolean {
+  const remoteAddr = String(req.socket?.remoteAddress || req.ip || '').trim().toLowerCase();
+  const host = String(req.hostname || '').trim().toLowerCase();
+  const loopbackAddr =
+    remoteAddr === '127.0.0.1' ||
+    remoteAddr === '::1' ||
+    remoteAddr === '::ffff:127.0.0.1' ||
+    remoteAddr === '';
+  const loopbackHost = !host || host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  return loopbackAddr && loopbackHost;
+}
+
+function isDesktopLocalAutoLoginEnabled(): boolean {
+  return (
+    process.env.TELO_RUNTIME_TARGET === 'desktop' &&
+    process.env.TELO_DISABLE_DESKTOP_AUTOLOGIN !== '1'
+  );
+}
+
+function resolveLocalDesktopDefaultUser(appDb: AppDatabase): UserDTO | null {
+  const row = appDb.db
+    .prepare(
+      `SELECT * FROM users
+       WHERE tenant_id = ? AND COALESCE(disabled, 0) = 0
+       ORDER BY CASE WHEN username = 'admin' THEN 0 WHEN role = 'admin' THEN 1 ELSE 2 END, created_at ASC
+       LIMIT 1`
+    )
+    .get(DEFAULT_TENANT_ID) as UserRow | undefined;
+  return row ? mapUserRow(row) : null;
+}
 
 export interface AuthedRequest extends Request {
   authUser?: UserDTO;
@@ -121,7 +153,23 @@ export function createAuthRouter(appDb: AppDatabase): Router {
   const { resolveUser } = createAuthMiddleware(appDb);
 
   router.get('/me', (req, res) => {
-    const user = resolveUser(req);
+    let user = resolveUser(req);
+    let autoLoggedIn = false;
+    const desktopLocalEligible = isDesktopLocalAutoLoginEnabled() && isLoopbackRequest(req);
+    const cookies = (req.cookies as Record<string, string> | undefined) || {};
+    const manualLogout = cookies[MANUAL_LOGOUT_COOKIE_NAME] === '1';
+    const skipAutoLogin = String(req.query.skipAutoLogin || '') === '1';
+
+    if (!user && desktopLocalEligible && !manualLogout && !skipAutoLogin) {
+      const localUser = resolveLocalDesktopDefaultUser(appDb);
+      if (localUser) {
+        appDb.ensureUserDefaults(localUser.tenantId, localUser.id);
+        issueSession(appDb, res, localUser);
+        user = localUser;
+        autoLoggedIn = true;
+      }
+    }
+
     const tenantId = user?.tenantId ?? DEFAULT_TENANT_ID;
     const tenant = appDb.db
       .prepare('SELECT sso_enabled FROM tenants WHERE id = ?')
@@ -141,13 +189,33 @@ export function createAuthRouter(appDb: AppDatabase): Router {
 
     const payload: AuthMeResponse = {
       user,
+      ...(autoLoggedIn ? { autoLoggedIn: true } : {}),
       authModes: {
         local: true,
         campusSsoEnabled: Boolean(tenant?.sso_enabled),
-        ...(campusSsoName ? { campusSsoName } : {})
+        ...(campusSsoName ? { campusSsoName } : {}),
+        ...(desktopLocalEligible ? { desktopLocalAutoLogin: true } : {})
       }
     };
     res.json(payload);
+  });
+
+  router.post('/desktop-local-login', (req, res) => {
+    if (!isDesktopLocalAutoLoginEnabled() || !isLoopbackRequest(req)) {
+      res.status(403).json({ error: '当前运行模式不支持本机免密直进，请使用账号密码登录' });
+      return;
+    }
+    const localUser = resolveLocalDesktopDefaultUser(appDb);
+    if (!localUser) {
+      res.status(404).json({ error: '未找到可用的本机默认账号，请先注册或登录' });
+      return;
+    }
+    appDb.ensureUserDefaults(localUser.tenantId, localUser.id);
+    issueSession(appDb, res, localUser);
+    if ((req.cookies as Record<string, string> | undefined)?.[MANUAL_LOGOUT_COOKIE_NAME]) {
+      res.clearCookie(MANUAL_LOGOUT_COOKIE_NAME, { path: '/' });
+    }
+    res.json({ user: localUser, autoLoggedIn: true });
   });
 
   router.post('/register', (req, res) => {
@@ -198,6 +266,9 @@ export function createAuthRouter(appDb: AppDatabase): Router {
       createdAt: now
     };
     issueSession(appDb, res, user);
+    if ((req.cookies as Record<string, string> | undefined)?.[MANUAL_LOGOUT_COOKIE_NAME]) {
+      res.clearCookie(MANUAL_LOGOUT_COOKIE_NAME, { path: '/' });
+    }
     res.status(201).json({ user });
   });
 
@@ -226,6 +297,9 @@ export function createAuthRouter(appDb: AppDatabase): Router {
 
     appDb.ensureUserDefaults(user.tenantId, user.id);
     issueSession(appDb, res, user);
+    if ((req.cookies as Record<string, string> | undefined)?.[MANUAL_LOGOUT_COOKIE_NAME]) {
+      res.clearCookie(MANUAL_LOGOUT_COOKIE_NAME, { path: '/' });
+    }
     res.json({ user });
   });
 
@@ -235,6 +309,12 @@ export function createAuthRouter(appDb: AppDatabase): Router {
       appDb.db.prepare('DELETE FROM auth_sessions WHERE token_hash = ?').run(hashToken(token));
     }
     res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
+    res.cookie(MANUAL_LOGOUT_COOKIE_NAME, '1', {
+      httpOnly: true,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: 30 * 24 * 60 * 60 * 1000
+    });
     res.json({ ok: true });
   });
 

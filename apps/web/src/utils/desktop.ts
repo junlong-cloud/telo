@@ -57,6 +57,18 @@ export interface TeloDesktopBridge {
     resolvedTheme: 'light' | 'dark',
     themeMode?: 'light' | 'dark' | 'system'
   ) => Promise<{ ok: boolean; error?: string }>;
+  getCloseToTray?: () => Promise<{ closeToTray: boolean }>;
+  setCloseToTray?: (enabled: boolean) => Promise<{ ok: boolean; closeToTray?: boolean; error?: string }>;
+  notify?: (payload: {
+    title: string;
+    body: string;
+    channelId?: string;
+    sessionId?: string;
+    force?: boolean;
+  }) => Promise<{ ok: boolean; skipped?: string }>;
+  onNotificationClick?: (
+    listener: (payload: { channelId?: string | null; sessionId?: string | null }) => void
+  ) => () => void;
   getUpdateState?: () => Promise<DesktopUpdateState>;
   getUpdateConfig?: () => Promise<DesktopUpdateConfig>;
   setUpdateConfig?: (patch: {
@@ -143,6 +155,55 @@ export async function setDesktopTheme(
   } catch {
     return false;
   }
+}
+
+export async function setDesktopCloseToTray(enabled: boolean): Promise<boolean> {
+  if (!window.teloDesktop?.setCloseToTray) return false;
+  try {
+    const res = await window.teloDesktop.setCloseToTray(enabled);
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function notifyDesktop(payload: {
+  title: string;
+  body: string;
+  channelId?: string;
+  sessionId?: string;
+  force?: boolean;
+}): Promise<boolean> {
+  if (window.teloDesktop?.notify) {
+    try {
+      const res = await window.teloDesktop.notify(payload);
+      return Boolean(res?.ok);
+    } catch {
+      return false;
+    }
+  }
+  // Web browser fallback when page is in background and Notification permission is already granted
+  if (
+    typeof window !== 'undefined' &&
+    'Notification' in window &&
+    document.visibilityState === 'hidden' &&
+    Notification.permission === 'granted'
+  ) {
+    try {
+      new Notification(payload.title, { body: payload.body });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function onDesktopNotificationClick(
+  listener: (payload: { channelId?: string | null; sessionId?: string | null }) => void
+): () => void {
+  if (!window.teloDesktop?.onNotificationClick) return () => {};
+  return window.teloDesktop.onNotificationClick(listener);
 }
 
 export async function getDesktopUpdateState(): Promise<DesktopUpdateState | null> {

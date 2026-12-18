@@ -21,6 +21,10 @@ import { maskApiKey, newId } from './crypto.js';
 
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 const MCP_REQUEST_TIMEOUT_MS = 20_000;
+const MCP_HEALTH_TTL_MS = 2 * 60 * 1000;
+const MCP_HEALTH_PREFLIGHT_TIMEOUT_MS = 4_000;
+const MCP_HEALTH_BASE_BACKOFF_MS = 30 * 1000;
+const MCP_HEALTH_MAX_BACKOFF_MS = 10 * 60 * 1000;
 const MAX_TOOL_RESULT_CHARS = 12_000;
 const MAX_TOOLS_PER_CONNECTOR = 100;
 const SESSION_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -194,6 +198,159 @@ interface CachedMcpSession {
 }
 
 const connectorSessionCache = new Map<string, CachedMcpSession>();
+
+export interface McpConnectorHealthState {
+  status: 'unknown' | 'healthy' | 'unhealthy';
+  consecutiveFailures: number;
+  lastCheckedAt: number;
+  lastError: string;
+  lastHttpStatus?: number;
+  backoffUntil: number;
+  authError: boolean;
+}
+
+const connectorHealthCache = new Map<string, McpConnectorHealthState>();
+
+function isMcpAuthFailure(errMsg: string, httpStatus?: number): boolean {
+  if (httpStatus === 401 || httpStatus === 403) return true;
+  return /\b(?:401|403)\b|unauthori[sz]ed|forbidden|auth(?:entication)?\s+(?:failed|expired|invalid)|invalid\s+(?:api[_ -]?key|token)/i.test(
+    errMsg
+  );
+}
+
+export function getMcpConnectorHealth(connectorId: string): McpConnectorHealthState | null {
+  const cur = connectorHealthCache.get(connectorId);
+  return cur ? { ...cur } : null;
+}
+
+export function resetMcpConnectorHealth(connectorId?: string): void {
+  if (connectorId) {
+    connectorHealthCache.delete(connectorId);
+    connectorSessionCache.delete(connectorId);
+  } else {
+    connectorHealthCache.clear();
+    connectorSessionCache.clear();
+  }
+}
+
+export function recordMcpConnectorSuccess(connectorId: string, nowMs = Date.now()): McpConnectorHealthState {
+  const next: McpConnectorHealthState = {
+    status: 'healthy',
+    consecutiveFailures: 0,
+    lastCheckedAt: nowMs,
+    lastError: '',
+    backoffUntil: 0,
+    authError: false
+  };
+  connectorHealthCache.set(connectorId, next);
+  return next;
+}
+
+export function recordMcpConnectorFailure(
+  connectorId: string,
+  err: unknown,
+  opts?: { nowMs?: number; baseBackoffMs?: number; maxBackoffMs?: number }
+): McpConnectorHealthState {
+  const nowMs = opts?.nowMs ?? Date.now();
+  const baseBackoff = Math.max(1000, opts?.baseBackoffMs ?? MCP_HEALTH_BASE_BACKOFF_MS);
+  const maxBackoff = Math.max(baseBackoff, opts?.maxBackoffMs ?? MCP_HEALTH_MAX_BACKOFF_MS);
+  const prev = connectorHealthCache.get(connectorId);
+  const consecutiveFailures = (prev?.consecutiveFailures || 0) + 1;
+  const httpStatus = (err as { httpStatus?: number } | null)?.httpStatus;
+  const msg = (err instanceof Error ? err.message : String(err || '连接器不可用')).slice(0, 300);
+  const authError = isMcpAuthFailure(msg, httpStatus);
+  const delayMs = Math.min(maxBackoff, baseBackoff * Math.pow(2, consecutiveFailures - 1));
+  const next: McpConnectorHealthState = {
+    status: 'unhealthy',
+    consecutiveFailures,
+    lastCheckedAt: nowMs,
+    lastError: msg,
+    ...(typeof httpStatus === 'number' ? { lastHttpStatus: httpStatus } : {}),
+    backoffUntil: nowMs + delayMs,
+    authError
+  };
+  connectorHealthCache.set(connectorId, next);
+  connectorSessionCache.delete(connectorId);
+  return next;
+}
+
+export async function preflightMcpConnectorHealth(
+  row: McpConnectorRow,
+  opts?: { nowMs?: number; ttlMs?: number; timeoutMs?: number; baseBackoffMs?: number }
+): Promise<
+  | { ok: true; cached: boolean }
+  | { ok: false; skippedByBackoff: boolean; retryAfterSec: number; authError: boolean; message: string }
+> {
+  const nowMs = opts?.nowMs ?? Date.now();
+  const ttlMs = opts?.ttlMs ?? MCP_HEALTH_TTL_MS;
+  const timeoutMs = Math.max(500, opts?.timeoutMs ?? MCP_HEALTH_PREFLIGHT_TIMEOUT_MS);
+  const cached = connectorHealthCache.get(row.id);
+
+  if (cached && cached.status === 'unhealthy' && nowMs < cached.backoffUntil) {
+    const retryAfterSec = Math.max(1, Math.ceil((cached.backoffUntil - nowMs) / 1000));
+    const message = cached.authError
+      ? `连接器「${row.name}」鉴权失效并处于故障退避中（约 ${retryAfterSec} 秒后重试，原因：${cached.lastError}）。请勿继续重试该连接器，改用其他方式完成任务或提示用户在「设置 → 连接器」更新令牌后重新测通。`
+      : `连接器「${row.name}」当前不可用并处于故障退避中（约 ${retryAfterSec} 秒后自动恢复探测，原因：${cached.lastError}）。请勿重复调用该连接器，请改用备用方案或向用户说明。`;
+    return {
+      ok: false,
+      skippedByBackoff: true,
+      retryAfterSec,
+      authError: cached.authError,
+      message
+    };
+  }
+
+  if (cached && cached.status === 'healthy' && nowMs - cached.lastCheckedAt < ttlMs) {
+    return { ok: true, cached: true };
+  }
+
+  try {
+    const safeUrl = await assertConnectorUrlSafeForRequest(row.endpoint_url);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(safeUrl.toString(), {
+        method: 'HEAD',
+        headers: { 'User-Agent': 'Telo-MCP-Client/1.0' },
+        redirect: 'manual',
+        signal: controller.signal
+      });
+      void res.body?.cancel?.();
+      if (res.status >= 500) {
+        const err = Object.assign(new Error(`连接器预检返回 HTTP ${res.status}`), { httpStatus: res.status });
+        const failed = recordMcpConnectorFailure(row.id, err, {
+          nowMs,
+          baseBackoffMs: opts?.baseBackoffMs
+        });
+        const retryAfterSec = Math.max(1, Math.ceil((failed.backoffUntil - nowMs) / 1000));
+        return {
+          ok: false,
+          skippedByBackoff: false,
+          retryAfterSec,
+          authError: false,
+          message: `连接器「${row.name}」健康探测失败（HTTP ${res.status}），已进入 ${retryAfterSec} 秒退避期。请改用其他方案或稍后再试。`
+        };
+      }
+      // Any routed 2xx/3xx/4xx response proves endpoint reachability; real auth/protocol checks run in callMcpConnectorTool
+      return { ok: true, cached: false };
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (err) {
+    const failed = recordMcpConnectorFailure(row.id, err, {
+      nowMs,
+      baseBackoffMs: opts?.baseBackoffMs
+    });
+    const retryAfterSec = Math.max(1, Math.ceil((failed.backoffUntil - nowMs) / 1000));
+    return {
+      ok: false,
+      skippedByBackoff: false,
+      retryAfterSec,
+      authError: failed.authError,
+      message: `连接器「${row.name}」无法连通（${failed.lastError}），已进入 ${retryAfterSec} 秒故障退避期。请勿重复调用该连接器，请改用其他方式继续。`
+    };
+  }
+}
 
 export function isLocalMcpAllowed(): boolean {
   return process.env.TELO_ALLOW_LOCAL_MCP === '1' || process.env.TELO_RUNTIME_TARGET === 'desktop';
@@ -377,6 +534,8 @@ function rowToConnectorDto(appDb: AppDatabase, row: McpConnectorRow): McpConnect
     row.status === 'connected' || row.status === 'error' ? row.status : 'idle';
   const transport: McpConnectorDTO['transport'] = row.transport === 'sse' ? 'sse' : 'http';
 
+  const healthState = connectorHealthCache.get(row.id);
+
   return {
     id: row.id,
     presetId: row.preset_id || '',
@@ -396,6 +555,20 @@ function rowToConnectorDto(appDb: AppDatabase, row: McpConnectorRow): McpConnect
     tools: parseToolsJson(row.tools_json),
     lastError: row.last_error || '',
     lastTestedAt: row.last_tested_at ?? null,
+    ...(healthState
+      ? {
+          health: {
+            status: healthState.status,
+            consecutiveFailures: healthState.consecutiveFailures,
+            backoffUntil:
+              healthState.backoffUntil > Date.now()
+                ? new Date(healthState.backoffUntil).toISOString()
+                : null,
+            authError: healthState.authError,
+            lastError: healthState.lastError
+          }
+        }
+      : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
@@ -916,6 +1089,7 @@ export async function testMcpConnectorForUser(
   const now = new Date().toISOString();
   try {
     const probe = await probeAndListMcpTools(appDb, row, MCP_REQUEST_TIMEOUT_MS);
+    recordMcpConnectorSuccess(row.id);
     const latencyMs = Date.now() - t0;
     appDb.db
       .prepare(
@@ -940,6 +1114,7 @@ export async function testMcpConnectorForUser(
       connector: dto
     };
   } catch (err) {
+    recordMcpConnectorFailure(row.id, err);
     const latencyMs = Date.now() - t0;
     const errMsg = err instanceof Error ? err.message : '连接测通失败';
     appDb.db
@@ -1041,10 +1216,18 @@ export function buildConnectorToolsForUser(
       const connectorName = row.name;
       const remoteToolName = t.name;
 
+      const healthHint = (() => {
+        const hs = connectorHealthCache.get(connectorId);
+        if (hs && hs.status === 'unhealthy' && Date.now() < hs.backoffUntil) {
+          return '（当前连接异常退避中）';
+        }
+        return '';
+      })();
+
       agentTools.push({
         name: normalizedName,
         label: `${connectorName} · ${remoteToolName}`,
-        description: `[连接器：${connectorName}] ${t.description || `调用外部连接器「${connectorName}」的 ${remoteToolName} 工具`}`,
+        description: `[连接器：${connectorName}${healthHint}] ${t.description || `调用外部连接器「${connectorName}」的 ${remoteToolName} 工具`}`,
         parameters: sanitizeToolSchema(t.inputSchema) as any,
         execute: async (_toolCallId, params: Record<string, unknown>) => {
           const freshRow = appDb.db
@@ -1059,6 +1242,21 @@ export function buildConnectorToolsForUser(
               isError: true
             };
           }
+          const preflight = await preflightMcpConnectorHealth(freshRow);
+          if (!preflight.ok) {
+            return {
+              content: [{ type: 'text', text: preflight.message }],
+              details: {
+                connectorId,
+                connectorName,
+                remoteTool: remoteToolName,
+                skippedByBackoff: preflight.skippedByBackoff,
+                retryAfterSec: preflight.retryAfterSec,
+                authError: preflight.authError
+              },
+              isError: true
+            };
+          }
           try {
             const out = await callMcpConnectorTool(
               appDb,
@@ -1067,6 +1265,7 @@ export function buildConnectorToolsForUser(
               params && typeof params === 'object' ? params : {},
               MCP_REQUEST_TIMEOUT_MS
             );
+            recordMcpConnectorSuccess(connectorId);
             return {
               content: [{ type: 'text', text: out.text }],
               details: {
@@ -1077,10 +1276,22 @@ export function buildConnectorToolsForUser(
               ...(out.isError ? { isError: true } : {})
             };
           } catch (err) {
+            const failed = recordMcpConnectorFailure(connectorId, err);
+            const retryAfterSec = Math.max(1, Math.ceil((failed.backoffUntil - Date.now()) / 1000));
             const msg = err instanceof Error ? err.message : '连接器调用失败';
+            const hint = failed.authError
+              ? `（鉴权异常，已退避 ${retryAfterSec} 秒；请提示用户在「设置 → 连接器」更新令牌）`
+              : `（已进入 ${retryAfterSec} 秒故障退避期，请勿重复尝试该连接器）`;
             return {
-              content: [{ type: 'text', text: `调用连接器「${connectorName} · ${remoteToolName}」失败：${msg}` }],
-              details: { connectorId, connectorName, remoteTool: remoteToolName },
+              content: [{ type: 'text', text: `调用连接器「${connectorName} · ${remoteToolName}」失败：${msg}${hint}` }],
+              details: {
+                connectorId,
+                connectorName,
+                remoteTool: remoteToolName,
+                consecutiveFailures: failed.consecutiveFailures,
+                retryAfterSec,
+                authError: failed.authError
+              },
               isError: true
             };
           }
@@ -1625,8 +1836,8 @@ export function createConnectorsRouter(appDb: AppDatabase): Router {
         user.id
       );
 
-    if (connectionChanged) {
-      connectorSessionCache.delete(existing.id);
+    if (connectionChanged || body.enabled !== undefined) {
+      resetMcpConnectorHealth(existing.id);
     }
 
     const updated = appDb.db
@@ -1644,7 +1855,7 @@ export function createConnectorsRouter(appDb: AppDatabase): Router {
       res.status(404).json({ error: '未找到该连接器' });
       return;
     }
-    connectorSessionCache.delete(req.params.id);
+    resetMcpConnectorHealth(req.params.id);
     res.json({ ok: true });
   });
 

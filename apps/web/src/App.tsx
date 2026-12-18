@@ -1,10 +1,12 @@
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  ActiveRunSummaryDTO,
   AgentRunDTO,
   AuthMeResponse,
   BotDTO,
   BotTeamDTO,
   BrowserStateDTO,
+  ChannelAttachmentDTO,
   ChatChannelDTO,
   ClarityRequestDTO,
   CreateKbRequest,
@@ -67,10 +69,15 @@ import {
 } from './utils/attachments';
 import {
   isDesktopApp,
+  notifyDesktop,
+  onDesktopNotificationClick,
   openNativePath,
+  setDesktopCloseToTray,
   setDesktopTheme,
+  showNativeItemInFolder,
   subscribeDesktopUpdateState
 } from './utils/desktop';
+import { findMatchingProjectFile } from './utils/deliverables';
 
 const AuthPage = lazy(() =>
   import('./components/AuthPage').then((m) => ({ default: m.AuthPage }))
@@ -123,11 +130,12 @@ const DEFAULT_SETTINGS: UserSettingsDTO = {
   transcriptDensity: 'comfortable',
   contextDisplay: 'remaining',
   defaultMode: 'agent',
-  defaultPermission: 'ask',
+  defaultPermission: 'accept-edits',
   defaultModel: '',
   thinkingLevel: 'default',
   globalInstructions: '',
-  memoryEnabled: true
+  memoryEnabled: true,
+  desktopCloseToTray: true
 };
 
 interface PendingConfirm {
@@ -353,7 +361,7 @@ export const App: React.FC = () => {
   const [enhanceUndoText, setEnhanceUndoText] = useState<string | null>(null);
   const [isEnhancing, setIsEnhancing] = useState(false);
   const [draftMode, setDraftMode] = useState<RunMode>('agent');
-  const [draftPermission, setDraftPermission] = useState<PermissionPolicy>('ask');
+  const [draftPermission, setDraftPermission] = useState<PermissionPolicy>('accept-edits');
   const [draftModel, setDraftModel] = useState<string>('');
   const [draftThinkingLevel, setDraftThinkingLevel] = useState<ThinkingLevel>('medium');
   const [draftSelectedKbIds, setDraftSelectedKbIds] = useState<string[]>([]);
@@ -400,32 +408,6 @@ export const App: React.FC = () => {
         : activeSession?.projectId;
     return pid ? projects.find((p) => p.id === pid) ?? null : null;
   }, [projects, activeSession?.projectId, route, pinnedPanelProjectId, activeChannel?.projectId]);
-
-  const handleOpenFileRef = useCallback(
-    (fileName: string, preferredProjectId?: string | null) => {
-      const pid = preferredProjectId || activeProject?.id || null;
-      const matched =
-        pid && activeProject?.id === pid
-          ? projectFiles.find(
-              (f) => f.name === fileName || f.name.toLowerCase() === fileName.toLowerCase()
-            )
-          : undefined;
-      if (pid && matched) {
-        setPinnedPanelProjectId(pid);
-        activeProjectIdRef.current = pid;
-        openRightPanelTab('files');
-        setRequestedPanelFile({
-          projectId: pid,
-          fileId: matched.id,
-          fileName: matched.name,
-          tick: Date.now()
-        });
-        return;
-      }
-      void handleCitationClick({ citation: fileName });
-    },
-    [activeProject?.id, projectFiles, openRightPanelTab, handleCitationClick]
-  );
 
   const installedBots = useMemo(() => bots.filter((b) => b.installed && b.enabled), [bots]);
   const runningBotCount = useMemo(() => agentRuns.filter((r) => r.status === 'running').length, [agentRuns]);
@@ -521,6 +503,27 @@ export const App: React.FC = () => {
     }
   }, [settings.themeMode]);
 
+  // Sync desktop close-to-tray preference
+  useEffect(() => {
+    if (!isDesktopApp()) return;
+    void setDesktopCloseToTray(settings.desktopCloseToTray !== false);
+  }, [settings.desktopCloseToTray]);
+
+  // Jump straight to the notified channel/session when clicking a desktop OS notification
+  useEffect(() => {
+    if (!isDesktopApp()) return;
+    return onDesktopNotificationClick(({ channelId, sessionId }) => {
+      if (channelId) {
+        setActiveChannelId(channelId);
+        setRoute('messages');
+      } else if (sessionId) {
+        setActiveSessionId(sessionId);
+        activeSessionIdRef.current = sessionId;
+        setRoute('chat');
+      }
+    });
+  }, []);
+
   // Apply Screen Wake Lock when keepAwake or preventScreenSleep is enabled
   useEffect(() => {
     const wantsLock = Boolean(settings.keepAwake || settings.preventScreenSleep);
@@ -602,6 +605,127 @@ export const App: React.FC = () => {
     void loadProjectFiles(pid);
   }, [rightPanelOpen, activeProject?.id, loadProjectFiles]);
 
+  const handleOpenFileRef = useCallback(
+    async (fileName: string, preferredProjectId?: string | null) => {
+      const pid = preferredProjectId || activeProject?.id || null;
+      if (pid) {
+        let matched =
+          activeProject?.id === pid ? findMatchingProjectFile(projectFiles, fileName) : undefined;
+        let freshFiles: ProjectFileDTO[] | null = null;
+        if (!matched) {
+          try {
+            const res = await api.listProjectFiles(pid);
+            freshFiles = res.files;
+            matched = findMatchingProjectFile(res.files, fileName);
+          } catch {
+            // ignore and fall back to citation lookup
+          }
+        }
+        if (matched) {
+          setPinnedPanelProjectId(pid);
+          activeProjectIdRef.current = pid;
+          if (freshFiles) {
+            setProjectFiles(freshFiles);
+            setFilesRefreshTick((t) => t + 1);
+          }
+          setRequestedPanelFile({
+            projectId: pid,
+            fileId: matched.id,
+            fileName: matched.name,
+            tick: Date.now()
+          });
+          openRightPanelTab('files');
+          if (!freshFiles) {
+            void loadProjectFiles(pid, true);
+          }
+          return;
+        }
+      }
+      void handleCitationClick({ citation: fileName });
+    },
+    [activeProject?.id, projectFiles, openRightPanelTab, loadProjectFiles, handleCitationClick]
+  );
+
+  const handlePreviewDeliverable = useCallback(
+    (att: ChannelAttachmentDTO, fallbackProjectId?: string | null) => {
+      const pid = att.projectId || fallbackProjectId || activeProject?.id || null;
+      if (pid) {
+        setPinnedPanelProjectId(pid);
+        activeProjectIdRef.current = pid;
+        setRequestedPanelFile({
+          projectId: pid,
+          fileId: att.fileId,
+          fileName: att.name,
+          tick: Date.now()
+        });
+        openRightPanelTab('files');
+        void loadProjectFiles(pid, true);
+        return;
+      }
+      void handleOpenFileRef(att.name, fallbackProjectId);
+    },
+    [activeProject?.id, openRightPanelTab, loadProjectFiles, handleOpenFileRef]
+  );
+
+  const handleOpenDeliverableFolder = useCallback(
+    async (att: ChannelAttachmentDTO, fallbackProjectId?: string | null) => {
+      const pid = att.projectId || fallbackProjectId || activeProject?.id || null;
+      if (!pid) {
+        notify('当前文件未关联项目文件夹');
+        return;
+      }
+      if (isDesktopApp()) {
+        try {
+          let targetFileId = att.fileId;
+          if (!targetFileId) {
+            const localHit =
+              activeProject?.id === pid ? findMatchingProjectFile(projectFiles, att.name) : undefined;
+            if (localHit) {
+              targetFileId = localHit.id;
+            } else {
+              const { files } = await api.listProjectFiles(pid);
+              targetFileId = findMatchingProjectFile(files, att.name)?.id;
+            }
+          }
+          if (targetFileId) {
+            const loc = await api.getProjectFileLocalPath(pid, targetFileId);
+            if (loc.exists && loc.absPath) {
+              const ok = await showNativeItemInFolder(loc.absPath);
+              if (ok) {
+                notify(`已在文件夹中定位：${att.name}`);
+                return;
+              }
+            }
+            if (loc.folderPath) {
+              const opened = await openNativePath(loc.folderPath);
+              if (opened.ok) {
+                notify(`已打开文件夹：${loc.folderPath}`);
+                return;
+              }
+            }
+          }
+          const projLoc = await api.getProjectLocalPath(pid);
+          if (projLoc.folderPath) {
+            const opened = await openNativePath(projLoc.folderPath);
+            if (opened.ok) {
+              notify(`已打开文件夹：${projLoc.folderPath}`);
+              return;
+            }
+          }
+        } catch {
+          // fallback to right sidebar files panel
+        }
+      }
+      setPinnedPanelProjectId(pid);
+      activeProjectIdRef.current = pid;
+      setRequestedPanelFile(null);
+      openRightPanelTab('files');
+      void loadProjectFiles(pid, true);
+      notify('已在右侧边栏打开项目文件夹');
+    },
+    [activeProject?.id, projectFiles, openRightPanelTab, loadProjectFiles, notify]
+  );
+
   const loadSessionDetail = useCallback(
     async (sessionId: string, silent = false) => {
       if (!silent) {
@@ -619,6 +743,7 @@ export const App: React.FC = () => {
         setMessages(detail.messages);
         setApprovals(detail.pendingApprovals || []);
         if (detail.session.projectId) {
+          activeProjectIdRef.current = detail.session.projectId;
           void loadProjectFiles(detail.session.projectId);
         } else {
           setProjectFiles([]);
@@ -787,6 +912,189 @@ export const App: React.FC = () => {
       void loadWorkspaceData();
     }
   }, [user, loadWorkspaceData]);
+
+  // Reconnect to any server-side background run when viewing a session (e.g. after tab switch or page reload)
+  useEffect(() => {
+    if (!user || !activeSessionId) return;
+    const targetSid = activeSessionId;
+    // Detach local readers for OTHER sessions (never aborts server background runs)
+    for (const [sid, ac] of Array.from(abortControllersRef.current.entries())) {
+      if (sid !== targetSid) {
+        ac.abort();
+        abortControllersRef.current.delete(sid);
+      }
+    }
+    if (abortControllersRef.current.has(targetSid)) return;
+
+    let cancelled = false;
+    void api
+      .listActiveSessionRuns()
+      .then((res) => {
+        if (cancelled || activeSessionIdRef.current !== targetSid) return;
+        const activeRun = res.runs.find((r) => r.scopeId === targetSid);
+        if (!activeRun || abortControllersRef.current.has(targetSid)) return;
+
+        const controller = new AbortController();
+        abortControllersRef.current.set(targetSid, controller);
+        setStreamingSessionIds((prev) => (prev.includes(targetSid) ? prev : [...prev, targetSid]));
+        setStreamingDraft({
+          content: '',
+          thinking: '',
+          toolEvents: [],
+          model: activeSession?.model || draftModel
+        });
+        let reattachedDone = false;
+
+        void api
+          .attachSessionStream(
+            targetSid,
+            0,
+            {
+              onMessagesReplaced: ({ removedIds }) => {
+                if (activeSessionIdRef.current !== targetSid) return;
+                if (removedIds && removedIds.length > 0) {
+                  const rm = new Set(removedIds);
+                  setMessages((prev) => prev.filter((m) => !rm.has(m.id)));
+                }
+              },
+              onUserMessage: (realMsg) => {
+                if (activeSessionIdRef.current !== targetSid) return;
+                setMessages((prev) => (prev.some((m) => m.id === realMsg.id) ? prev : [...prev, realMsg]));
+              },
+              onDelta: ({ text: delta }) => {
+                if (activeSessionIdRef.current !== targetSid) return;
+                setStreamingDraft((cur) =>
+                  cur ? { ...cur, content: cur.content + delta } : { content: delta, thinking: '', toolEvents: [] }
+                );
+              },
+              onThinkingDelta: ({ text: delta }) => {
+                if (activeSessionIdRef.current !== targetSid) return;
+                setStreamingDraft((cur) =>
+                  cur ? { ...cur, thinking: cur.thinking + delta } : { content: '', thinking: delta, toolEvents: [] }
+                );
+              },
+              onToolStart: ({ toolCallId, toolName, summary }) => {
+                if (activeSessionIdRef.current !== targetSid) return;
+                setStreamingDraft((cur) => {
+                  const base = cur ?? { content: '', thinking: '', toolEvents: [] };
+                  const exists = base.toolEvents.some((e) => e.toolCallId === toolCallId);
+                  const nextEvents = exists
+                    ? base.toolEvents.map((e) =>
+                        e.toolCallId === toolCallId ? { ...e, toolName, summary, status: 'running' as const } : e
+                      )
+                    : [...base.toolEvents, { toolCallId, toolName, summary, status: 'running' as const }];
+                  return { ...base, toolEvents: nextEvents };
+                });
+              },
+              onToolEnd: ({ toolCallId, toolName, status, resultPreview, citations }) => {
+                if (activeSessionIdRef.current !== targetSid) return;
+                setStreamingDraft((cur) => {
+                  const base = cur ?? { content: '', thinking: '', toolEvents: [] };
+                  const exists = base.toolEvents.some((e) => e.toolCallId === toolCallId);
+                  const nextEvents = exists
+                    ? base.toolEvents.map((e) =>
+                        e.toolCallId === toolCallId
+                          ? { ...e, toolName, status, resultPreview, ...(citations ? { citations } : {}) }
+                          : e
+                      )
+                    : [
+                        ...base.toolEvents,
+                        { toolCallId, toolName, summary: toolName, status, resultPreview, ...(citations ? { citations } : {}) }
+                      ];
+                  return { ...base, toolEvents: nextEvents };
+                });
+              },
+              onApprovalRequired: (approval) => {
+                void notifyDesktop({
+                  title: 'Telo 会话等待权限确认',
+                  body: approval.summary || '有操作需要你确认放行',
+                  sessionId: targetSid
+                });
+                if (activeSessionIdRef.current !== targetSid) return;
+                setApprovals((prev) =>
+                  prev.some((a) => a.id === approval.id)
+                    ? prev.map((a) => (a.id === approval.id ? approval : a))
+                    : [...prev, approval]
+                );
+              },
+              onApprovalResolved: ({ approvalId, decision }) => {
+                if (activeSessionIdRef.current !== targetSid) return;
+                setApprovals((prev) => prev.map((a) => (a.id === approvalId ? { ...a, status: decision } : a)));
+              },
+              onClarityRequired: (clarity) => {
+                void notifyDesktop({
+                  title: 'Telo 会话需要你拍板',
+                  body: clarity.title || '有待确认的口径问题',
+                  sessionId: targetSid
+                });
+                if (activeSessionIdRef.current !== targetSid) return;
+                setClarities((prev) =>
+                  prev.some((c) => c.id === clarity.id)
+                    ? prev.map((c) => (c.id === clarity.id ? clarity : c))
+                    : [...prev, clarity]
+                );
+              },
+              onClarityResolved: ({ clarityId, status, answers, customNotes }) => {
+                if (activeSessionIdRef.current !== targetSid) return;
+                setClarities((prev) =>
+                  prev.map((c) => (c.id === clarityId ? { ...c, status, answers, customNotes } : c))
+                );
+              },
+              onProjectFilesChanged: ({ projectId }) => {
+                void refreshProjects();
+                if (activeProjectIdRef.current === projectId) {
+                  void loadProjectFiles(projectId, true);
+                }
+              },
+              onWorkspaceUpdated: (payload) => {
+                if (Array.isArray(payload?.scopes) && payload.scopes.length > 0) {
+                  void handleWorkspaceUpdated(payload.scopes);
+                }
+              },
+              onDone: ({ message, session }) => {
+                reattachedDone = true;
+                void notifyDesktop({
+                  title: `${session.title || '会话任务'} 已完成`,
+                  body: stripAttachmentMarkerForPreview(message.content).replace(/[#>*`\s]+/g, ' ').trim().slice(0, 90) || '任务已完成',
+                  sessionId: targetSid
+                });
+                setSessions((prev) => [session, ...prev.filter((s) => s.id !== session.id)]);
+                if (activeSessionIdRef.current !== targetSid) return;
+                setStreamingDraft(null);
+                setApprovals((prev) => prev.filter((a) => a.status === 'pending'));
+                setMessages((prev) =>
+                  prev.some((m) => m.id === message.id)
+                    ? prev.map((m) => (m.id === message.id ? message : m))
+                    : [...prev, message]
+                );
+              },
+              onError: ({ message }) => {
+                if (activeSessionIdRef.current !== targetSid) return;
+                setStreamError(message || '后台任务执行出错');
+              }
+            },
+            controller.signal
+          )
+          .catch(() => {})
+          .finally(() => {
+            if (abortControllersRef.current.get(targetSid) === controller) {
+              abortControllersRef.current.delete(targetSid);
+            }
+            setStreamingSessionIds((prev) => prev.filter((id) => id !== targetSid));
+            if (activeSessionIdRef.current === targetSid) {
+              setStreamingDraft(null);
+              if (!reattachedDone) {
+                void loadSessionDetail(targetSid, true);
+              }
+            }
+          });
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, activeSessionId]);
 
   // Global keyboard shortcuts: Ctrl+B, Ctrl+K, Ctrl+\
   useEffect(() => {
@@ -1511,14 +1819,22 @@ export const App: React.FC = () => {
     const rawTrimmed = text.trim();
     if (!isRegenerate && !rawTrimmed && stagedAttachments.length === 0) return;
 
-    // Upload staged attachments ONLY upon actual send into isolated chat_attachments (never pollutes project files!)
+    // Upload staged attachments & auto-sync into bound project / workspace so specialist scripts can use them directly
     const uploadedAttachments: ChatAttachmentItem[] = [];
+    const syncedProjectIds = new Set<string>();
+    const uploadHints = {
+      sessionId: activeSessionId || null,
+      projectId: activeSession?.projectId || null
+    };
     for (const item of stagedAttachments) {
       if (item.rawFile && !item.attachmentId) {
         try {
-          const { attachment } = await api.uploadChatAttachment(item.rawFile);
+          const { attachment } = await api.uploadChatAttachment(item.rawFile, uploadHints);
           if (item.previewUrl?.startsWith('blob:')) {
             URL.revokeObjectURL(item.previewUrl);
+          }
+          if (attachment.syncedProjectId) {
+            syncedProjectIds.add(attachment.syncedProjectId);
           }
           uploadedAttachments.push({
             id: item.id,
@@ -1528,7 +1844,9 @@ export const App: React.FC = () => {
             mimeType: attachment.mimeType,
             sizeBytes: attachment.sizeBytes,
             isImage: attachment.isImage,
-            previewUrl: attachment.isImage ? attachment.rawUrl : undefined
+            previewUrl: attachment.isImage ? attachment.rawUrl : undefined,
+            ...(attachment.syncedProjectId ? { projectId: attachment.syncedProjectId } : {}),
+            ...(attachment.syncedFileId ? { fileId: attachment.syncedFileId } : {})
           });
         } catch (err) {
           handleApiFailure(err, `上传附件「${item.name}」失败`);
@@ -1536,6 +1854,14 @@ export const App: React.FC = () => {
         }
       } else {
         uploadedAttachments.push(item);
+      }
+    }
+    if (syncedProjectIds.size > 0) {
+      void refreshProjects();
+      for (const pid of syncedProjectIds) {
+        if (activeProjectIdRef.current === pid) {
+          void loadProjectFiles(pid, true);
+        }
       }
     }
 
@@ -1668,6 +1994,11 @@ export const App: React.FC = () => {
             });
           },
           onApprovalRequired: (approval) => {
+            void notifyDesktop({
+              title: 'Telo 会话等待权限确认',
+              body: approval.summary || '助手请求确认一项操作，点此查看',
+              sessionId: targetSessionId
+            });
             if (activeSessionIdRef.current !== targetSessionId) return;
             setApprovals((prev) => {
               const exists = prev.some((a) => a.id === approval.id);
@@ -1683,6 +2014,11 @@ export const App: React.FC = () => {
             );
           },
           onClarityRequired: (clarity) => {
+            void notifyDesktop({
+              title: 'Telo 会话需要你拍板',
+              body: clarity.title || '有待确认的口径问题，点此查看',
+              sessionId: targetSessionId
+            });
             if (activeSessionIdRef.current !== targetSessionId) return;
             setClarities((prev) => {
               const exists = prev.some((c) => c.id === clarity.id);
@@ -1752,6 +2088,15 @@ export const App: React.FC = () => {
           },
           onDone: ({ message, session }) => {
             completedNormally = true;
+            const excerpt = stripAttachmentMarkerForPreview(message.content)
+              .replace(/[#>*`\s]+/g, ' ')
+              .trim()
+              .slice(0, 90);
+            void notifyDesktop({
+              title: `${session.title || '会话任务'} 已完成`,
+              body: excerpt || '任务已执行完毕，点此查看结果',
+              sessionId: targetSessionId
+            });
             setSessions((prev) => {
               const rest = prev.filter((s) => s.id !== session.id);
               return [session, ...rest];
@@ -1842,13 +2187,20 @@ export const App: React.FC = () => {
 
   const handleResolveApproval = async (
     approvalId: string,
-    decision: 'approved' | 'rejected'
+    decision: 'approved' | 'rejected',
+    rememberForSession = false
   ) => {
     setResolvingApprovalIds((prev) => ({ ...prev, [approvalId]: true }));
     try {
-      const { approval } = await api.resolveApproval(approvalId, decision);
+      const { approval } = await api.resolveApproval(approvalId, decision, rememberForSession);
       setApprovals((prev) => prev.map((a) => (a.id === approval.id ? approval : a)));
-      notify(decision === 'approved' ? '已同意工具执行' : '已拒绝该工具调用');
+      notify(
+        decision === 'approved'
+          ? rememberForSession
+            ? '已同意并在本会话自动放行同类操作'
+            : '已同意工具执行'
+          : '已拒绝该工具调用'
+      );
     } catch (err) {
       handleApiFailure(err, '提交权限确认失败');
     } finally {
@@ -2217,11 +2569,18 @@ export const App: React.FC = () => {
     setSteeringQueueId(item.id);
     try {
       const uploadedAttachments: ChatAttachmentItem[] = [];
+      const uploadHints = {
+        sessionId: sid,
+        projectId: activeSession?.projectId || null
+      };
       for (const att of item.attachments) {
         if (att.rawFile && !att.attachmentId) {
-          const { attachment } = await api.uploadChatAttachment(att.rawFile);
+          const { attachment } = await api.uploadChatAttachment(att.rawFile, uploadHints);
           if (att.previewUrl?.startsWith('blob:')) {
             URL.revokeObjectURL(att.previewUrl);
+          }
+          if (attachment.syncedProjectId && activeProjectIdRef.current === attachment.syncedProjectId) {
+            void loadProjectFiles(attachment.syncedProjectId, true);
           }
           uploadedAttachments.push({
             id: att.id,
@@ -2231,7 +2590,9 @@ export const App: React.FC = () => {
             mimeType: attachment.mimeType,
             sizeBytes: attachment.sizeBytes,
             isImage: attachment.isImage,
-            previewUrl: attachment.isImage ? attachment.rawUrl : undefined
+            previewUrl: attachment.isImage ? attachment.rawUrl : undefined,
+            ...(attachment.syncedProjectId ? { projectId: attachment.syncedProjectId } : {}),
+            ...(attachment.syncedFileId ? { fileId: attachment.syncedFileId } : {})
           });
         } else {
           uploadedAttachments.push(att);
@@ -2424,7 +2785,9 @@ export const App: React.FC = () => {
               void loadSessionDetail(sid);
             }}
             onClickCitation={(target) => void handleCitationClick(target)}
-            onClickFileRef={(fname, pid) => handleOpenFileRef(fname, pid)}
+            onClickFileRef={(fname, pid) => void handleOpenFileRef(fname, pid)}
+            onPreviewDeliverable={(att, pid) => handlePreviewDeliverable(att, pid)}
+            onOpenDeliverableFolder={(att, pid) => handleOpenDeliverableFolder(att, pid)}
             onWikiChanged={refreshWiki}
             onWorkspaceUpdated={handleWorkspaceUpdated}
             onNotify={notify}
@@ -2484,6 +2847,7 @@ export const App: React.FC = () => {
           rightPanelOpen={rightPanelOpen}
           activeSession={activeSession}
           activeProjectName={activeProject?.name ?? activeSession?.projectName ?? null}
+          projectFiles={activeProject && activeProject.id === activeSession?.projectId ? projectFiles : []}
           messages={messages}
           loadingMessages={loadingMessages}
           streamingDraft={streamingDraft}
@@ -2530,7 +2894,14 @@ export const App: React.FC = () => {
           onResolveClarity={handleResolveClarity}
           onOpenWikiPage={handleOpenWikiPage}
           onClickCitation={(target) => void handleCitationClick(target)}
-          onClickFileRef={(fname) => handleOpenFileRef(fname, activeProject?.id)}
+          onClickFileRef={(fname) => void handleOpenFileRef(fname, activeProject?.id ?? activeSession?.projectId)}
+          onPreviewDeliverable={(att, pid) =>
+            handlePreviewDeliverable(att, pid ?? activeProject?.id ?? activeSession?.projectId)
+          }
+          onOpenDeliverableFolder={(att, pid) =>
+            handleOpenDeliverableFolder(att, pid ?? activeProject?.id ?? activeSession?.projectId)
+          }
+          onNotify={notify}
           onEnhancePrompt={() => void handleEnhancePrompt()}
           onUndoEnhance={handleUndoEnhance}
           onChangeMode={(mode) => void handleUpdateSessionConfig({ mode })}

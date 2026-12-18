@@ -669,7 +669,9 @@ export function assessDelegationQuality(opts: {
   const issues: string[] = [];
   const cleanReply = String(replyContent || '').trim();
   const doneSpec = String(doneMeans || '').trim();
-  const isWaitingForUser = /ask_clarification|等你确认|请先确认|请确认后继续/.test(cleanReply);
+  const isWaitingForUser =
+    toolEvents.some((ev) => ev.toolName === 'ask_clarification') ||
+    (attachments.length === 0 && /(?:请你确认|请先确认以下|等你确认后|需你拍板|请回复确认)/.test(cleanReply));
 
   // 1. Validator failed without repair
   if (validatorReport && /提示需修订|失败|error|未通过/i.test(validatorReport) && !/通过/.test(validatorReport)) {
@@ -678,30 +680,49 @@ export function assessDelegationQuality(opts: {
 
   // 2. Deliverable file requested explicitly in taskText OR doneMeans, yet missing or wrong extension
   const noFileOverride = /仅(?:分析|回答|建议|讨论|梳理大纲|先给思路|不要生成文件|先不写文件|直接输出|直接回复)/i.test(taskText);
+  const combinedSpec = `${taskText}\n${doneSpec}`;
   const taskExplicitlyRequestsFile =
     !noFileOverride &&
     /(?:导出|生成|输出|制作|写一份|落盘|产出|交付).{0,24}(?:\.docx|\.xlsx|\.pptx|\.html|\.csv|Word|Excel|PPT|文档|表格|课件|报告|台账|对账表|方案)/i.test(
-      `${taskText}\n${doneSpec}`
+      combinedSpec
     );
 
   if (taskExplicitlyRequestsFile && targetBot.slug !== 'growth-mentor' && !isWaitingForUser) {
+    const extMatches = Array.from(combinedSpec.matchAll(/\.(docx|xlsx|pptx|html|csv)\b/gi)).map((m) =>
+      m[1].toLowerCase()
+    );
+    if (
+      (targetBot.slug === 'sheet-analyst' || targetBot.slug === 'finance-specialist') &&
+      /(?:Excel|电子表格|工作簿|汇总表|核验表|对账表|检查清单表|台账表)/i.test(combinedSpec)
+    ) {
+      extMatches.push('xlsx');
+    }
+    const uniqueRequiredExts = Array.from(new Set(extMatches));
+    const actualExts = new Set(
+      attachments.map((a) => String(a.ext || a.name.split('.').pop() || '').replace(/^\./, '').toLowerCase())
+    );
+    const docxOrMdAllowed = /(?:\.docx\s*(?:或|\/)\s*\.md|\.md\s*(?:或|\/)\s*\.docx)/i.test(combinedSpec);
     if (attachments.length === 0) {
-      issues.push('任务或验收标准明确要求产出交付文件，但本轮尚未写入或导出任何文件，请直接把完整成品落盘到项目目录');
-    } else if (doneSpec) {
-      // Check specific extension explicitly demanded in doneMeans (e.g. ".xlsx", ".docx", ".pptx", ".html")
-      const extMatches = Array.from(doneSpec.matchAll(/\.(docx|xlsx|pptx|html|csv)\b/gi)).map((m) =>
-        m[1].toLowerCase()
+      const xlsxHint = uniqueRequiredExts.includes('xlsx')
+        ? '；请直接调用 export_office_document(format: "xlsx", fileName: "...", sheets: [...]) 落盘带真实公式的多表 .xlsx'
+        : '';
+      issues.push(
+        `任务或验收标准明确要求产出交付文件，但本轮尚未写入或导出任何文件，请直接把完整成品落盘到项目目录${xlsxHint}`
       );
-      const uniqueRequiredExts = Array.from(new Set(extMatches));
-      const actualExts = new Set(
-        attachments.map((a) => String(a.ext || a.name.split('.').pop() || '').replace(/^\./, '').toLowerCase())
-      );
-      const missingExts = uniqueRequiredExts.filter((ext) => !actualExts.has(ext));
+    } else if (uniqueRequiredExts.length > 0) {
+      const missingExts = uniqueRequiredExts.filter((ext) => {
+        if (actualExts.has(ext)) return false;
+        if (ext === 'docx' && docxOrMdAllowed && actualExts.has('md')) return false;
+        return true;
+      });
       if (missingExts.length > 0) {
+        const xlsxHint = missingExts.includes('xlsx')
+          ? '；请直接调用 export_office_document(format: "xlsx", fileName: "...", sheets: [...]) 导出真实 .xlsx，不要只写 .md 文本'
+          : '';
         issues.push(
-          `验收标准明确要求产出 ${missingExts.map((e) => `.${e}`).join(' / ')} 成品，但当前仅产出 ${
+          `任务或验收标准明确要求产出 ${missingExts.map((e) => `.${e}`).join(' / ')} 成品，但当前仅产出 ${
             attachments.map((a) => a.name).join('、') || '无文件'
-          }，请补齐对应格式成品`
+          }，请补齐对应格式成品${xlsxHint}`
         );
       }
     }

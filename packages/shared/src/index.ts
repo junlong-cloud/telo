@@ -35,10 +35,12 @@ export interface UserDTO {
 
 export interface AuthMeResponse {
   user: UserDTO | null;
+  autoLoggedIn?: boolean;
   authModes: {
     local: boolean;
     campusSsoEnabled: boolean;
     campusSsoName?: string;
+    desktopLocalAutoLogin?: boolean;
   };
 }
 
@@ -77,6 +79,7 @@ export interface UserSettingsDTO {
   autoTitleModel?: string;
   predictNextInput?: boolean;
   enhancePromptModel?: string;
+  desktopCloseToTray?: boolean;
 }
 
 export interface ScanProviderModelsRequest {
@@ -288,6 +291,9 @@ export interface ToolApprovalDTO {
   argsPreview: string;
   status: 'pending' | 'approved' | 'rejected';
   requestedByBotName?: string;
+  rememberScopeKey?: string;
+  rememberScopeLabel?: string;
+  rememberedForSession?: boolean;
   createdAt: string;
 }
 
@@ -307,6 +313,7 @@ export interface MessageDTO {
   tokenStats?: TokenStatsDTO;
   toolEvents?: ToolEventDTO[];
   wikiNotices?: WikiNoticeDTO[];
+  attachments?: ChannelAttachmentDTO[];
   createdAt: string;
 }
 
@@ -524,7 +531,118 @@ export interface MemoriesResponse {
 // v0.3.0: Multimodal File Preview, Annotations & Snapshots, Admin Backend, Scheduled Tasks
 // ============================================================================
 
-export type PreviewFileKind = 'markdown' | 'text' | 'docx' | 'pptx' | 'image' | 'table' | 'binary';
+export type PreviewFileKind = 'markdown' | 'text' | 'docx' | 'pptx' | 'pdf' | 'image' | 'table' | 'binary';
+
+export interface SpreadsheetCellDTO {
+  col: number;
+  ref: string;
+  value: string;
+  formula?: string;
+  editable: boolean;
+}
+
+export interface SpreadsheetRowDTO {
+  rowNumber: number;
+  cells: SpreadsheetCellDTO[];
+}
+
+export interface SpreadsheetSheetPreviewDTO {
+  name: string;
+  index: number;
+  totalRows: number;
+  totalCols: number;
+  offsetRow: number;
+  limitRows: number;
+  headers: string[];
+  rows: SpreadsheetRowDTO[];
+}
+
+export interface SpreadsheetPreviewDTO {
+  sheetNames: string[];
+  activeSheetIndex: number;
+  activeSheetName: string;
+  editable: boolean;
+  sheet: SpreadsheetSheetPreviewDTO;
+}
+
+export interface DocxRunDTO {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+}
+
+export interface DocxBlockDTO {
+  id: string;
+  blockIndex: number;
+  kind: 'heading' | 'paragraph' | 'list_item' | 'table';
+  level?: number;
+  text?: string;
+  runs?: DocxRunDTO[];
+  sectionTitle?: string;
+  table?: {
+    headers: string[];
+    rows: string[][];
+  };
+}
+
+export interface DocxPreviewDTO {
+  title: string;
+  headings: Array<{ blockIndex: number; level: number; text: string }>;
+  blocks: DocxBlockDTO[];
+  totalBlocks: number;
+  truncated: boolean;
+}
+
+export interface XlsxCellPatchItem {
+  sheet?: string | number;
+  cell: string;
+  value: string | number | boolean | null;
+}
+
+export interface XlsxPatchRequest {
+  edits: XlsxCellPatchItem[];
+  reason?: string;
+}
+
+export interface XlsxPatchResponse {
+  file: ProjectFileDTO;
+  applied: Array<{ sheet: string; cell: string; before: string; after: string }>;
+  spreadsheet: SpreadsheetPreviewDTO | null;
+}
+
+export type PptxDirectEditOperationDTO =
+  | {
+      type: 'update_slide';
+      slideIndex: number;
+      title?: string;
+      subtitle?: string;
+      sectionTag?: string;
+      bullets?: string[];
+      notes?: string;
+      textReplacements?: Array<{ find: string; replace: string }>;
+    }
+  | {
+      type: 'delete_slide';
+      slideIndex: number;
+    }
+  | {
+      type: 'reorder_slides';
+      order: number[];
+    }
+  | {
+      type: 'set_theme';
+      theme: PptxThemeKey;
+    };
+
+export interface PptxDirectEditRequest {
+  operations: PptxDirectEditOperationDTO[];
+  reason?: string;
+}
+
+export interface PptxDirectEditResponse {
+  file: ProjectFileDTO;
+  deck: PptxDeckPreviewResponse;
+}
 
 export interface ProjectFilePreviewResponse {
   file: ProjectFileDTO;
@@ -536,6 +654,8 @@ export interface ProjectFilePreviewResponse {
     headers: string[];
     rows: string[][];
   };
+  spreadsheet?: SpreadsheetPreviewDTO;
+  docxPreview?: DocxPreviewDTO;
 }
 
 export type AnnotationMode = 'text' | 'box' | 'brush' | 'cell';
@@ -661,6 +781,35 @@ export interface AdminOverviewResponse {
   users: AdminUserDTO[];
   governance: TenantGovernanceDTO;
   sharedKbs: AdminSharedKbDTO[];
+}
+
+export type SkillTelemetryTriggerMode = 'auto' | 'manual_cmd' | 'tool_load' | 'ref_read';
+
+export interface SkillHealthItemDTO {
+  skillSlug: string;
+  label: string;
+  domainLabel: string;
+  totalRuns: number;
+  successRuns: number;
+  errorRuns: number;
+  abortedRuns: number;
+  reworkRuns: number;
+  successRate: number;
+  reworkRate: number;
+  avgDurationMs: number;
+  triggerBreakdown: Record<SkillTelemetryTriggerMode, number>;
+  lastUsedAt: string | null;
+  status: 'healthy' | 'watch' | 'unused';
+}
+
+export interface AdminSkillHealthResponse {
+  windowDays: number;
+  totalCatalogSkills: number;
+  activeSkillCount: number;
+  unusedSkillCount: number;
+  watchSkillCount: number;
+  totalSkillRuns: number;
+  skills: SkillHealthItemDTO[];
 }
 
 export type ScheduleRepeatKind =
@@ -1895,6 +2044,13 @@ export interface McpConnectorDTO {
   tools: McpConnectorToolDTO[];
   lastError: string;
   lastTestedAt: string | null;
+  health?: {
+    status: 'unknown' | 'healthy' | 'unhealthy';
+    consecutiveFailures: number;
+    backoffUntil: string | null;
+    authError?: boolean;
+    lastError?: string;
+  };
   createdAt: string;
   updatedAt: string;
 }
@@ -1968,6 +2124,10 @@ export interface ChatAttachmentDTO {
   isImage: boolean;
   rawUrl: string;
   textLength: number;
+  syncedProjectId?: string;
+  syncedProjectName?: string;
+  syncedFileId?: string;
+  syncedFileName?: string;
   createdAt: string;
 }
 
@@ -1978,5 +2138,18 @@ export interface ChatAttachmentPreviewResponse {
   isText: boolean;
   rawUrl: string;
   table?: { headers: string[]; rows: string[][] };
+  spreadsheet?: SpreadsheetPreviewDTO;
+  docxPreview?: DocxPreviewDTO;
   pptxDeck?: PptxDeckPreviewResponse;
+}
+
+export interface ActiveRunSummaryDTO {
+  runId: string;
+  scopeType: 'channel' | 'session';
+  scopeId: string;
+  status: 'queued' | 'running' | 'done' | 'error' | 'aborted';
+  queuePosition: number;
+  activeBotName?: string;
+  latestStep?: string;
+  startedAt: number;
 }

@@ -175,7 +175,7 @@ function buildSafeChildEnv(repoRoot: string, projectDir: string, language: Proje
   return env;
 }
 
-function snapshotDirFiles(dir: string): Map<string, { size: number; mtimeMs: number }> {
+export function snapshotProjectDirFiles(dir: string): Map<string, { size: number; mtimeMs: number }> {
   const map = new Map<string, { size: number; mtimeMs: number }>();
   try {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -192,6 +192,80 @@ function snapshotDirFiles(dir: string): Map<string, { size: number; mtimeMs: num
     // ignore
   }
   return map;
+}
+
+export function syncChangedProjectDirFiles(opts: {
+  appDb: AppDatabase;
+  tenantId: string;
+  userId: string;
+  projectId: string;
+  projectDir: string;
+  beforeFiles: Map<string, { size: number; mtimeMs: number }>;
+  note: string;
+  sourceMeta?: ProjectFileSourceMeta;
+  deleteBlockedExecutables?: boolean;
+}): { syncedFiles: ProjectFileDTO[]; warnings: string[] } {
+  const {
+    appDb,
+    tenantId,
+    userId,
+    projectId,
+    projectDir,
+    beforeFiles,
+    note,
+    sourceMeta,
+    deleteBlockedExecutables = true
+  } = opts;
+  const syncedFiles: ProjectFileDTO[] = [];
+  const warnings: string[] = [];
+  const afterFiles = snapshotProjectDirFiles(projectDir);
+  for (const [rawName, afterStat] of afterFiles.entries()) {
+    const prev = beforeFiles.get(rawName);
+    const changed = !prev || prev.size !== afterStat.size || Math.abs(prev.mtimeMs - afterStat.mtimeMs) > 1;
+    if (!changed) continue;
+
+    const absPath = path.resolve(projectDir, rawName);
+    if (!absPath.startsWith(projectDir + path.sep)) continue;
+
+    const lowerExt = path.extname(rawName).toLowerCase();
+    if (BLOCKED_OUTPUT_EXTS.has(lowerExt)) {
+      if (deleteBlockedExecutables) {
+        try {
+          fs.unlinkSync(absPath);
+        } catch {
+          // ignore
+        }
+        warnings.push(`已拦截并清理不允许生成的可执行文件：${rawName}`);
+      }
+      continue;
+    }
+
+    if (afterStat.size > MAX_SYNC_FILE_BYTES) {
+      warnings.push(`文件「${rawName}」超过 30MB 同步上限，未自动登记到项目列表。`);
+      continue;
+    }
+
+    try {
+      const safeName = sanitizeFileName(rawName);
+      if (safeName !== rawName) continue;
+      const buf = fs.readFileSync(absPath);
+      const saved = upsertProjectFileForUser(
+        appDb,
+        tenantId,
+        userId,
+        projectId,
+        safeName,
+        buf,
+        undefined,
+        note,
+        sourceMeta
+      );
+      syncedFiles.push(saved);
+    } catch (err) {
+      warnings.push(`同步产物「${rawName}」失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return { syncedFiles, warnings };
 }
 
 function isEsmNodeScript(code: string): boolean {
@@ -264,7 +338,7 @@ export async function runProjectScriptForUser(opts: {
   }
 
   const projectDir = getProjectWorkspaceDir(appDb, tenantId, projectId);
-  const beforeFiles = snapshotDirFiles(projectDir);
+  const beforeFiles = snapshotProjectDirFiles(projectDir);
 
   // Store temp script strictly outside projectDir so no _临时 script files ever pollute user's project
   const ext = requestedLang === 'python' ? '.py' : isEsmNodeScript(code) ? '.mjs' : '.cjs';
@@ -345,52 +419,18 @@ export async function runProjectScriptForUser(opts: {
   }
 
   // Scan projectDir for newly generated or modified deliverables and sync into project_files
-  const syncedFiles: ProjectFileDTO[] = [];
-  const afterFiles = snapshotDirFiles(projectDir);
-  for (const [rawName, afterStat] of afterFiles.entries()) {
-    const prev = beforeFiles.get(rawName);
-    const changed = !prev || prev.size !== afterStat.size || Math.abs(prev.mtimeMs - afterStat.mtimeMs) > 1;
-    if (!changed) continue;
-
-    const absPath = path.resolve(projectDir, rawName);
-    if (!absPath.startsWith(projectDir + path.sep)) continue;
-
-    const lowerExt = path.extname(rawName).toLowerCase();
-    if (BLOCKED_OUTPUT_EXTS.has(lowerExt)) {
-      try {
-        fs.unlinkSync(absPath);
-      } catch {
-        // ignore
-      }
-      warnings.push(`已拦截并清理不允许生成的可执行文件：${rawName}`);
-      continue;
-    }
-
-    if (afterStat.size > MAX_SYNC_FILE_BYTES) {
-      warnings.push(`文件「${rawName}」超过 30MB 同步上限，未自动登记到项目列表。`);
-      continue;
-    }
-
-    try {
-      const safeName = sanitizeFileName(rawName);
-      if (safeName !== rawName) continue;
-      const buf = fs.readFileSync(absPath);
-      const saved = upsertProjectFileForUser(
-        appDb,
-        tenantId,
-        userId,
-        projectId,
-        safeName,
-        buf,
-        undefined,
-        params.purpose ? `脚本生成：${params.purpose.slice(0, 40)}` : '项目脚本自动生成',
-        sourceMeta
-      );
-      syncedFiles.push(saved);
-    } catch (err) {
-      warnings.push(`同步产物「${rawName}」失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
+  const { syncedFiles, warnings: syncWarnings } = syncChangedProjectDirFiles({
+    appDb,
+    tenantId,
+    userId,
+    projectId,
+    projectDir,
+    beforeFiles,
+    note: params.purpose ? `脚本生成：${params.purpose.slice(0, 40)}` : '项目脚本自动生成',
+    sourceMeta,
+    deleteBlockedExecutables: true
+  });
+  warnings.push(...syncWarnings);
 
   const durationMs = Date.now() - startedAt;
   const cleanStdout = truncateTailSafe(stdout.trim(), MAX_STDOUT_CHARS);

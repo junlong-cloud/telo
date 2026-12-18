@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef } from 'react';
 import { renderMarkdown } from '../utils/markdown';
+import { extractInlineFileRef } from '../utils/deliverables';
 
 interface RichMarkdownProps {
   content: string;
@@ -24,13 +25,29 @@ function enhanceMarkdownHtml(rawHtml: string): string {
   const parser = new DOMParser();
   const doc = parser.parseFromString(rawHtml, 'text/html');
 
-  // 1. Style external links with clean arrow indicator
+  // 1. Style external links with clean arrow indicator; intercept local/relative file links for sidebar preview
   doc.querySelectorAll('a[href]').forEach((a) => {
-    const href = a.getAttribute('href') || '';
+    const href = (a.getAttribute('href') || '').trim();
     if (/^https?:\/\//i.test(href)) {
       a.classList.add('telo-ext-link');
       a.setAttribute('target', '_blank');
       a.setAttribute('rel', 'noopener noreferrer');
+      return;
+    }
+    if (!href || /^(?:mailto:|tel:|#|\/api\/)/i.test(href)) return;
+    let decodedHref = href;
+    try {
+      decodedHref = decodeURIComponent(href);
+    } catch {
+      // keep raw href
+    }
+    const candidate = extractInlineFileRef(decodedHref) || extractInlineFileRef(a.textContent || '');
+    if (candidate) {
+      const ext = candidate.slice(candidate.lastIndexOf('.') + 1).toLowerCase();
+      a.classList.add('telo-tok-file', `ext-${ext}`);
+      a.setAttribute('data-file-ref', candidate);
+      a.setAttribute('title', `点击在右侧边栏预览 ${candidate}`);
+      a.removeAttribute('target');
     }
   });
 
@@ -122,9 +139,28 @@ function enhanceMarkdownHtml(rawHtml: string): string {
     }
   });
 
-  // 4. Semantic inline badges in text nodes (skipping code/pre/a/button/already-converted cite chips)
+  // 3.6. Upgrade inline `<code>` filename spans (never inside `<pre>` code blocks) into clickable file links
+  doc.querySelectorAll('code').forEach((codeEl) => {
+    if (codeEl.closest('pre, a, button, .telo-md-table-bar, .telo-md-code-bar, .telo-tok-cite, .telo-tok-file')) {
+      return;
+    }
+    const rawCodeText = (codeEl.textContent || '').trim();
+    const matchedFile = extractInlineFileRef(rawCodeText);
+    if (!matchedFile) return;
+    const ext = matchedFile.slice(matchedFile.lastIndexOf('.') + 1).toLowerCase();
+    const span = doc.createElement('span');
+    span.className = `telo-tok-file ext-${ext}`;
+    span.setAttribute('data-file-ref', matchedFile);
+    span.setAttribute('role', 'button');
+    span.setAttribute('tabindex', '0');
+    span.setAttribute('title', `点击在右侧边栏预览 ${matchedFile}`);
+    span.textContent = rawCodeText;
+    codeEl.parentNode?.replaceChild(span, codeEl);
+  });
+
+  // 4. Semantic inline badges in text nodes (skipping code/pre/a/button/already-converted chips)
   const TOKEN_RE =
-    /(\[(?:出处|来源)[：:][^\]]+\]|(?:出处|来源|引自)[：:]\s*[《「『][^》」』]{2,90}[》」』]|(?:出处|来源|引自)[：:]\s*[\u4e00-\u9fa5A-Za-z0-9_()（）\s.-]{2,70}\.(?:pdf|docx?|xlsx?|pptx?|md|txt|csv|html?)|@Wiki:[\u4e00-\u9fa5A-Za-z0-9_《》-]+|(?<![A-Za-z0-9_])\/skill:[\u4e00-\u9fa5A-Za-z0-9_.-]+|(?<![A-Za-z0-9_])\/(?:btw|new|plan|clear|compact|export|repair|stop)\b|(?<![A-Za-z0-9_])[\u4e00-\u9fa5A-Za-z0-9_()（）.-]{1,64}\.(?:docx?|xlsx?|pptx?|pdf|md|html?|csv|png|jpg|jpeg|webp)\b|技能[「《]([^」》]{1,24})[」》]|@[\u4e00-\u9fa5A-Za-z0-9_-]{2,14})/gi;
+    /(\[(?:出处|来源)[：:][^\]]+\]|(?:出处|来源|引自)[：:]\s*[《「『][^》」』]{2,90}[》」』]|(?:出处|来源|引自)[：:]\s*[\u4e00-\u9fa5A-Za-z0-9_()（）\s.-]{2,70}\.(?:pdf|docx?|xlsx?|pptx?|md|txt|csv|html?)|@Wiki:[\u4e00-\u9fa5A-Za-z0-9_《》-]+|(?<![A-Za-z0-9_])\/skill:[\u4e00-\u9fa5A-Za-z0-9_.-]+|(?<![A-Za-z0-9_])\/(?:btw|new|plan|clear|compact|export|repair|stop)\b|(?<![A-Za-z0-9_/:])[\u4e00-\u9fa5A-Za-z0-9_()（）….-]{1,80}\.(?:docx?|xlsx?|pptx?|pdf|md|markdown|txt|html?|csv|json|xml|ya?ml|png|jpg|jpeg|webp|gif|svg|rtf)\b|技能[「《]([^」》]{1,24})[」》]|@[\u4e00-\u9fa5A-Za-z0-9_-]{2,14})/gi;
 
   const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
   const textNodes: Text[] = [];
@@ -133,7 +169,7 @@ function enhanceMarkdownHtml(rawHtml: string): string {
     const parent = node.parentElement;
     if (
       parent &&
-      !parent.closest('code, pre, a, button, .telo-md-table-bar, .telo-md-code-bar, .telo-tok-cite') &&
+      !parent.closest('code, pre, a, button, .telo-md-table-bar, .telo-md-code-bar, .telo-tok-cite, .telo-tok-file') &&
       node.nodeValue &&
       TOKEN_RE.test(node.nodeValue)
     ) {
@@ -142,6 +178,30 @@ function enhanceMarkdownHtml(rawHtml: string): string {
     TOKEN_RE.lastIndex = 0;
     node = walker.nextNode();
   }
+
+  const trimLeadingUnmatchedOpen = (raw: string): { prefix: string; body: string } => {
+    let prefix = '';
+    let body = raw;
+    while (body.startsWith('.') && !body.startsWith('./')) {
+      prefix += body[0];
+      body = body.slice(1);
+    }
+    const stripBalanced = (openCh: string, closeCh: string) => {
+      while (body.startsWith(openCh)) {
+        const opens = body.split(openCh).length - 1;
+        const closes = body.split(closeCh).length - 1;
+        if (opens > closes) {
+          prefix += openCh;
+          body = body.slice(1);
+        } else {
+          break;
+        }
+      }
+    };
+    stripBalanced('(', ')');
+    stripBalanced('（', '）');
+    return { prefix, body };
+  };
 
   for (const tn of textNodes) {
     const txt = tn.nodeValue || '';
@@ -168,30 +228,46 @@ function enhanceMarkdownHtml(rawHtml: string): string {
         span.setAttribute('tabindex', '0');
         span.setAttribute('title', '点击在右侧边栏查看原文并高亮出处');
         span.textContent = token.startsWith('[') && token.endsWith(']') ? token.slice(1, -1) : token;
+        frag.appendChild(span);
       } else if (token.startsWith('@Wiki:')) {
         const title = token.slice(6);
         span.className = 'telo-tok-wiki';
         span.setAttribute('data-wiki-title', title);
         span.textContent = `Wiki · ${title}`;
+        frag.appendChild(span);
       } else if (token.startsWith('/skill:')) {
         span.className = 'telo-tok-skill';
         span.textContent = token;
+        frag.appendChild(span);
       } else if (token.startsWith('/')) {
         span.className = 'telo-tok-cmd';
         span.textContent = token;
+        frag.appendChild(span);
       } else if (token.startsWith('技能')) {
         span.className = 'telo-tok-skill';
         span.textContent = token;
+        frag.appendChild(span);
       } else if (token.startsWith('@')) {
         span.className = 'telo-tok-mention';
         span.textContent = token;
+        frag.appendChild(span);
       } else {
-        const ext = token.slice(token.lastIndexOf('.') + 1).toLowerCase();
-        span.className = `telo-tok-file ext-${ext}`;
-        span.setAttribute('data-file-ref', token);
-        span.textContent = token;
+        const { prefix, body } = trimLeadingUnmatchedOpen(token);
+        const matchedFile = extractInlineFileRef(body);
+        if (!matchedFile) {
+          frag.appendChild(doc.createTextNode(token));
+        } else {
+          if (prefix) frag.appendChild(doc.createTextNode(prefix));
+          const ext = matchedFile.slice(matchedFile.lastIndexOf('.') + 1).toLowerCase();
+          span.className = `telo-tok-file ext-${ext}`;
+          span.setAttribute('data-file-ref', matchedFile);
+          span.setAttribute('role', 'button');
+          span.setAttribute('tabindex', '0');
+          span.setAttribute('title', `点击在右侧边栏预览 ${matchedFile}`);
+          span.textContent = body;
+          frag.appendChild(span);
+        }
       }
-      frag.appendChild(span);
       last = m.index + token.length;
     }
     if (last < txt.length) {
@@ -275,6 +351,9 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = ({
 
       const fileChip = target.closest<HTMLElement>('[data-file-ref]');
       if (fileChip && onClickFileRef) {
+        if (fileChip.tagName === 'A') {
+          e.preventDefault();
+        }
         const fname = fileChip.getAttribute('data-file-ref');
         if (fname) onClickFileRef(fname);
         return;
@@ -289,6 +368,13 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Enter' && e.key !== ' ') return;
       const target = e.target as HTMLElement | null;
+      const fileChip = target?.closest<HTMLElement>('[data-file-ref]');
+      if (fileChip && onClickFileRef) {
+        e.preventDefault();
+        const fname = fileChip.getAttribute('data-file-ref');
+        if (fname) onClickFileRef(fname);
+        return;
+      }
       const citeChip = target?.closest<HTMLElement>('[data-cite-raw]');
       if (citeChip && onClickCitation) {
         e.preventDefault();

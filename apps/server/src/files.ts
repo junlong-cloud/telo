@@ -11,6 +11,8 @@ import type {
   FileAnnotationDTO,
   FileSnapshotDTO,
   PptxDeckPreviewResponse,
+  PptxDirectEditRequest,
+  PptxDirectEditResponse,
   PreviewFileKind,
   ProjectDTO,
   ProjectFileContentResponse,
@@ -18,19 +20,26 @@ import type {
   ProjectFileLocalPathResponse,
   ProjectFilePreviewResponse,
   ProjectGroupDTO,
-  ProjectLocalPathResponse
+  ProjectLocalPathResponse,
+  UserDTO,
+  XlsxPatchRequest,
+  XlsxPatchResponse
 } from '@teachcub/shared';
 import type { AppDatabase } from './db.js';
 import type { AuthedRequest } from './auth.js';
+import { ensureBotDefaultWorkspaceForUser, getBotByIdOrSlug } from './bots.js';
 import { newId } from './crypto.js';
 import { extractTextForIndexing, extractTextForIndexingAsync } from './kb.js';
 import {
   decodeTextBufferSmart,
   extractDocumentTextAsync,
+  extractDocxStructuredPreview,
+  extractSpreadsheetFullPreview,
   extractSpreadsheetPreview,
   RICH_BINARY_DOC_EXTS
 } from './doc-extract.js';
-import { formatPptxOutlineText, parsePptxBuffer } from './pptx-studio.js';
+import { editPptxBuffer, formatPptxOutlineText, parsePptxBuffer, type PptxEditOperation } from './pptx-studio.js';
+import { patchXlsxCellsBuffer } from './office-engine.js';
 
 interface GroupRow {
   id: string;
@@ -492,7 +501,7 @@ export function upsertProjectFileForUser(
     .prepare('SELECT * FROM project_files WHERE project_id = ? AND name = ?')
     .get(projectId, safeName) as unknown as FileRow | undefined;
 
-  // Auto-save pre-edit snapshot when modifying an existing text/table or .pptx file
+  // Auto-save pre-edit snapshot when modifying an existing text/table or binary Office (.pptx/.docx/.xlsx) file
   let beforeText: string | null = null;
   let beforeBinary: Buffer | null = null;
   if (existing && (TEXT_EXTENSIONS.has(ext) || mime.startsWith('text/'))) {
@@ -500,7 +509,7 @@ export function upsertProjectFileForUser(
     if (prevAbs && fs.existsSync(prevAbs)) {
       beforeText = fs.readFileSync(prevAbs, 'utf8');
     }
-  } else if (existing && ext === 'PPTX') {
+  } else if (existing && (ext === 'PPTX' || ext === 'DOCX' || ext === 'XLSX')) {
     const prevAbs = resolveProjectFileAbsPath(appDb, existing);
     if (prevAbs && fs.existsSync(prevAbs)) {
       beforeBinary = fs.readFileSync(prevAbs);
@@ -563,17 +572,32 @@ export function upsertProjectFileForUser(
       const snapDir = path.resolve(appDb.uploadsDir, '_snapshots');
       fs.mkdirSync(snapDir, { recursive: true });
       fs.writeFileSync(path.join(snapDir, `${snapId}.bin`), beforeBinary);
-      let beforeSummary = `[PPTX 二进制版本 · ${beforeBinary.byteLength} 字节]`;
-      let afterSummary = `[PPTX 二进制版本 · ${buffer.byteLength} 字节]`;
-      try {
-        beforeSummary = formatPptxOutlineText(parsePptxBuffer(beforeBinary));
-      } catch {
-        // keep fallback summary
-      }
-      try {
-        afterSummary = formatPptxOutlineText(parsePptxBuffer(buffer));
-      } catch {
-        // keep fallback summary
+      let beforeSummary = `[${ext} 二进制版本 · ${beforeBinary.byteLength} 字节]`;
+      let afterSummary = `[${ext} 二进制版本 · ${buffer.byteLength} 字节]`;
+      if (ext === 'PPTX') {
+        try {
+          beforeSummary = formatPptxOutlineText(parsePptxBuffer(beforeBinary));
+        } catch {
+          // keep fallback summary
+        }
+        try {
+          afterSummary = formatPptxOutlineText(parsePptxBuffer(buffer));
+        } catch {
+          // keep fallback summary
+        }
+      } else {
+        try {
+          const prevText = extractTextForIndexing(safeName, beforeBinary).trim();
+          if (prevText) beforeSummary = prevText.slice(0, 6000);
+        } catch {
+          // keep fallback summary
+        }
+        try {
+          const nextText = extractTextForIndexing(safeName, buffer).trim();
+          if (nextText) afterSummary = nextText.slice(0, 6000);
+        } catch {
+          // keep fallback summary
+        }
       }
       appDb.db
         .prepare(
@@ -587,7 +611,7 @@ export function upsertProjectFileForUser(
           projectId,
           existing.id,
           safeName,
-          snapshotReason || 'PPTX 修订快照',
+          snapshotReason || `${ext} 修订快照`,
           beforeSummary,
           afterSummary,
           now
@@ -623,6 +647,167 @@ export function upsertProjectFileForUser(
 
   const created = appDb.db.prepare('SELECT * FROM project_files WHERE id = ?').get(id) as unknown as FileRow;
   return mapFileRow(created);
+}
+
+export function resolveUploadTargetProject(
+  appDb: AppDatabase,
+  user: UserDTO,
+  hints: { projectId?: string; channelId?: string; sessionId?: string; botId?: string }
+): { projectId: string; projectName: string; sourceTitle: string } | null {
+  if (hints.projectId) {
+    const p = appDb.db
+      .prepare('SELECT id, name FROM projects WHERE id = ? AND tenant_id = ? AND user_id = ?')
+      .get(hints.projectId, user.tenantId, user.id) as { id: string; name: string } | undefined;
+    if (p) return { projectId: p.id, projectName: p.name, sourceTitle: `项目 · ${p.name}` };
+  }
+
+  if (hints.sessionId) {
+    const s = appDb.db
+      .prepare('SELECT title, project_id FROM chat_sessions WHERE id = ? AND tenant_id = ? AND user_id = ?')
+      .get(hints.sessionId, user.tenantId, user.id) as { title: string; project_id: string | null } | undefined;
+    if (s?.project_id) {
+      const p = appDb.db
+        .prepare('SELECT id, name FROM projects WHERE id = ? AND tenant_id = ? AND user_id = ?')
+        .get(s.project_id, user.tenantId, user.id) as { id: string; name: string } | undefined;
+      if (p) return { projectId: p.id, projectName: p.name, sourceTitle: `会话 · ${s.title}` };
+    }
+  }
+
+  if (hints.channelId) {
+    const ch = appDb.db
+      .prepare('SELECT id, kind, name, project_id, member_bot_ids_json FROM chat_channels WHERE id = ? AND tenant_id = ? AND user_id = ?')
+      .get(hints.channelId, user.tenantId, user.id) as
+      | { id: string; kind: string; name: string; project_id: string | null; member_bot_ids_json: string }
+      | undefined;
+    if (ch) {
+      const sourceTitle = ch.kind === 'group' ? `群聊 · ${ch.name}` : `私信 · ${ch.name}`;
+      if (ch.project_id) {
+        const p = appDb.db
+          .prepare('SELECT id, name FROM projects WHERE id = ? AND tenant_id = ? AND user_id = ?')
+          .get(ch.project_id, user.tenantId, user.id) as { id: string; name: string } | undefined;
+        if (p) return { projectId: p.id, projectName: p.name, sourceTitle };
+      }
+      let memberIds: string[] = [];
+      try {
+        memberIds = JSON.parse(ch.member_bot_ids_json || '[]') as string[];
+      } catch {
+        memberIds = [];
+      }
+      const targetBotId = hints.botId || memberIds[0] || 'telo-bot';
+      const targetBot =
+        getBotByIdOrSlug(appDb, user.tenantId, targetBotId) ||
+        getBotByIdOrSlug(appDb, user.tenantId, 'telo-bot');
+      if (targetBot) {
+        const ws = ensureBotDefaultWorkspaceForUser(appDb, user, targetBot);
+        return { projectId: ws.projectId, projectName: ws.projectName, sourceTitle };
+      }
+    }
+  }
+
+  if (hints.botId) {
+    const bot = getBotByIdOrSlug(appDb, user.tenantId, hints.botId);
+    if (bot) {
+      const ws = ensureBotDefaultWorkspaceForUser(appDb, user, bot);
+      return { projectId: ws.projectId, projectName: ws.projectName, sourceTitle: `私信 · ${bot.name}` };
+    }
+  }
+
+  return null;
+}
+
+export function syncChatAttachmentToProject(
+  appDb: AppDatabase,
+  user: UserDTO,
+  attachmentId: string,
+  projectId: string,
+  opts?: { sourceTitle?: string }
+): { file: ProjectFileDTO; changed: boolean } | null {
+  const proj = appDb.db
+    .prepare('SELECT id FROM projects WHERE id = ? AND tenant_id = ? AND user_id = ?')
+    .get(projectId, user.tenantId, user.id) as { id: string } | undefined;
+  if (!proj) return null;
+
+  const att = appDb.db
+    .prepare('SELECT * FROM chat_attachments WHERE id = ? AND tenant_id = ? AND user_id = ?')
+    .get(attachmentId, user.tenantId, user.id) as
+    | {
+        id: string;
+        name: string;
+        mime_type: string;
+        size_bytes: number;
+        storage_rel_path: string;
+      }
+    | undefined;
+  if (!att) return null;
+
+  const absAtt = path.resolve(appDb.uploadsDir, att.storage_rel_path);
+  if (!fs.existsSync(absAtt)) return null;
+  const buf = fs.readFileSync(absAtt);
+  const safeName = sanitizeFileName(att.name);
+
+  const existing = appDb.db
+    .prepare('SELECT * FROM project_files WHERE project_id = ? AND name = ?')
+    .get(projectId, safeName) as unknown as FileRow | undefined;
+  if (existing && Number(existing.size_bytes) === buf.byteLength) {
+    const prevAbs = resolveProjectFileAbsPath(appDb, existing);
+    if (prevAbs && fs.existsSync(prevAbs)) {
+      try {
+        if (fs.readFileSync(prevAbs).equals(buf)) {
+          return { file: mapFileRow(existing), changed: false };
+        }
+      } catch {
+        // fall through to upsert
+      }
+    }
+  }
+
+  const file = upsertProjectFileForUser(
+    appDb,
+    user.tenantId,
+    user.id,
+    projectId,
+    safeName,
+    buf,
+    att.mime_type || undefined,
+    '对话拖入附件同步',
+    {
+      sourceType: 'upload',
+      sourceId: att.id,
+      sourceTitle: opts?.sourceTitle || '对话拖入附件',
+      updaterName: user.displayName || user.username
+    }
+  );
+  return { file, changed: true };
+}
+
+export function syncMessageAttachmentsToProject(
+  appDb: AppDatabase,
+  user: UserDTO,
+  rawContent: string,
+  projectId: string | null | undefined,
+  opts?: { sourceTitle?: string }
+): Array<{ attachmentId: string; file: ProjectFileDTO; changed: boolean }> {
+  if (!projectId || !rawContent) return [];
+  const match = /^<!--TELO_ATT:([\s\S]*?)-->\r?\n?/.exec(rawContent);
+  if (!match) return [];
+  const results: Array<{ attachmentId: string; file: ProjectFileDTO; changed: boolean }> = [];
+  try {
+    const items = JSON.parse(match[1] || '[]') as Array<{ attachmentId?: string }>;
+    if (!Array.isArray(items)) return [];
+    const seen = new Set<string>();
+    for (const item of items) {
+      const attId = typeof item.attachmentId === 'string' ? item.attachmentId.trim() : '';
+      if (!attId || seen.has(attId)) continue;
+      seen.add(attId);
+      const synced = syncChatAttachmentToProject(appDb, user, attId, projectId, opts);
+      if (synced) {
+        results.push({ attachmentId: attId, ...synced });
+      }
+    }
+  } catch {
+    // ignore malformed marker
+  }
+  return results;
 }
 
 export function renameProjectFileForUser(
@@ -1678,6 +1863,14 @@ export function createProjectsRouter(appDb: AppDatabase): Router {
     let content = '';
     let isText = false;
     let table: { headers: string[]; rows: string[][] } | undefined;
+    let spreadsheet: ProjectFilePreviewResponse['spreadsheet'];
+    let docxPreview: ProjectFilePreviewResponse['docxPreview'];
+
+    const reqSheet = typeof req.query.sheet === 'string' && req.query.sheet.trim() ? req.query.sheet.trim() : undefined;
+    const reqOffset = Number.isFinite(Number(req.query.offset)) ? Math.max(0, Number(req.query.offset)) : 0;
+    const reqLimit = Number.isFinite(Number(req.query.limit)) && Number(req.query.limit) > 0
+      ? Math.min(300, Math.max(10, Number(req.query.limit)))
+      : 100;
 
     if (IMAGE_EXTENSIONS.has(ext) || row.mime_type.startsWith('image/')) {
       kind = 'image';
@@ -1688,13 +1881,35 @@ export function createProjectsRouter(appDb: AppDatabase): Router {
         isText = true;
         table = parseCsvTable(content);
       } else {
-        table = extractXlsxTable(buf);
+        spreadsheet =
+          extractSpreadsheetFullPreview(buf, {
+            sheet: reqSheet,
+            offset: reqOffset,
+            limit: reqLimit,
+            editable: ext === 'XLSX'
+          }) || undefined;
+        if (spreadsheet && spreadsheet.sheet.rows.length > 0) {
+          const firstRow = spreadsheet.sheet.rows[0]!;
+          table = {
+            headers: firstRow.cells.map((c) => c.value),
+            rows: spreadsheet.sheet.rows.slice(1).map((r) => r.cells.map((c) => c.value))
+          };
+        } else {
+          table = extractXlsxTable(buf);
+        }
       }
     } else if (ext === 'DOCX' || ext === 'DOC') {
       kind = 'docx';
       content = await extractTextForIndexingAsync(row.name, buf);
       isText = content.length > 0;
-    } else if (ext === 'PDF' || ext === 'PPT') {
+      if (ext === 'DOCX') {
+        docxPreview = extractDocxStructuredPreview(buf) || undefined;
+      }
+    } else if (ext === 'PDF') {
+      kind = 'pdf';
+      content = await extractTextForIndexingAsync(row.name, buf);
+      isText = content.length > 0;
+    } else if (ext === 'PPT') {
       content = await extractTextForIndexingAsync(row.name, buf);
       kind = content.length > 0 ? 'text' : 'binary';
       isText = content.length > 0;
@@ -1717,9 +1932,134 @@ export function createProjectsRouter(appDb: AppDatabase): Router {
       content,
       isText,
       rawUrl,
-      table
+      table,
+      ...(spreadsheet ? { spreadsheet } : {}),
+      ...(docxPreview ? { docxPreview } : {})
     };
     res.json(payload);
+  });
+
+  // Zero-LLM lossless Excel single/multi-cell direct edit (preserves styles, formulas, all sheets & auto-saves binary snapshot)
+  router.post('/projects/:projectId/files/:fileId/xlsx-patch', async (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const row = appDb.db
+      .prepare('SELECT * FROM project_files WHERE id = ? AND project_id = ? AND tenant_id = ? AND user_id = ?')
+      .get(req.params.fileId, req.params.projectId, user.tenantId, user.id) as unknown as FileRow | undefined;
+    if (!row) {
+      res.status(404).json({ error: '未找到该表格文件' });
+      return;
+    }
+    if (row.ext.toUpperCase() !== 'XLSX') {
+      res.status(400).json({ error: '仅支持对 .xlsx 电子表格执行无损单元格直改' });
+      return;
+    }
+    const absPath = resolveProjectFileAbsPath(appDb, row);
+    if (!absPath || !fs.existsSync(absPath)) {
+      res.status(404).json({ error: '文件实体不存在' });
+      return;
+    }
+    const body = (req.body || {}) as Partial<XlsxPatchRequest>;
+    if (!Array.isArray(body.edits) || body.edits.length === 0) {
+      res.status(400).json({ error: '请至少提供一项单元格修改内容' });
+      return;
+    }
+    try {
+      const prevBuf = fs.readFileSync(absPath);
+      const patched = await patchXlsxCellsBuffer(prevBuf, body.edits);
+      const saved = upsertProjectFileForUser(
+        appDb,
+        user.tenantId,
+        user.id,
+        row.project_id,
+        row.name,
+        patched.buffer,
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        body.reason || `站内修改表格（${patched.applied.map((a) => `${a.sheet}!${a.cell}`).slice(0, 4).join('、')}）`,
+        {
+          sourceType: 'upload',
+          sourceTitle: '站内表格微调',
+          updaterName: user.displayName || user.username
+        }
+      );
+      const activeSheetHint = body.edits[0]?.sheet;
+      const spreadsheet = extractSpreadsheetFullPreview(patched.buffer, {
+        sheet: activeSheetHint,
+        offset: 0,
+        limit: 100,
+        editable: true
+      });
+      const payload: XlsxPatchResponse = {
+        file: saved,
+        applied: patched.applied,
+        spreadsheet
+      };
+      res.json(payload);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '修改单元格失败' });
+    }
+  });
+
+  // Zero-LLM instant PPTX edit (rename text, delete/reorder slides, switch theme with automatic binary snapshot)
+  router.post('/projects/:projectId/files/:fileId/pptx-edit', (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const row = appDb.db
+      .prepare('SELECT * FROM project_files WHERE id = ? AND project_id = ? AND tenant_id = ? AND user_id = ?')
+      .get(req.params.fileId, req.params.projectId, user.tenantId, user.id) as unknown as FileRow | undefined;
+    if (!row) {
+      res.status(404).json({ error: '未找到该演示文稿文件' });
+      return;
+    }
+    if (row.ext.toUpperCase() !== 'PPTX') {
+      res.status(400).json({ error: '仅支持对 .pptx 演示文稿执行站内精修' });
+      return;
+    }
+    const absPath = resolveProjectFileAbsPath(appDb, row);
+    if (!absPath || !fs.existsSync(absPath)) {
+      res.status(404).json({ error: '文件实体不存在' });
+      return;
+    }
+    const body = (req.body || {}) as Partial<PptxDirectEditRequest>;
+    const operations = Array.isArray(body.operations) ? (body.operations as PptxEditOperation[]) : [];
+    if (operations.length === 0) {
+      res.status(400).json({ error: '请至少提供一项 PPT 修改指令' });
+      return;
+    }
+    try {
+      const prevBuf = fs.readFileSync(absPath);
+      const nextBuf = editPptxBuffer(prevBuf, operations);
+      const saved = upsertProjectFileForUser(
+        appDb,
+        user.tenantId,
+        user.id,
+        row.project_id,
+        row.name,
+        nextBuf,
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        body.reason || '站内 PPT 瞬时精修',
+        {
+          sourceType: 'upload',
+          sourceTitle: '站内 PPT 精修',
+          updaterName: user.displayName || user.username
+        }
+      );
+      const parsed = parsePptxBuffer(nextBuf);
+      const deck: PptxDeckPreviewResponse = {
+        file: saved,
+        title: parsed.title,
+        theme: parsed.theme,
+        palette: parsed.palette,
+        slideCount: parsed.slideCount,
+        widthEmu: parsed.widthEmu,
+        heightEmu: parsed.heightEmu,
+        isTeloNative: parsed.isTeloNative,
+        slides: parsed.slides,
+        downloadUrl: `/api/projects/${encodeURIComponent(row.project_id)}/files/${encodeURIComponent(saved.id)}/download`
+      };
+      const payload: PptxDirectEditResponse = { file: saved, deck };
+      res.json(payload);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '站内修改 PPT 失败' });
+    }
   });
 
   // v0.9.0 PPTX Structured Slide-by-Slide Preview API
@@ -1819,14 +2159,18 @@ export function createProjectsRouter(appDb: AppDatabase): Router {
     }
     const ext = row.ext.toUpperCase();
     const mime =
-      ext === 'SVG'
-        ? 'image/svg+xml'
-        : ext === 'WEBP'
-          ? 'image/webp'
-          : ext === 'GIF'
-            ? 'image/gif'
-            : row.mime_type || 'application/octet-stream';
+      ext === 'PDF'
+        ? 'application/pdf'
+        : ext === 'SVG'
+          ? 'image/svg+xml'
+          : ext === 'WEBP'
+            ? 'image/webp'
+            : ext === 'GIF'
+              ? 'image/gif'
+              : row.mime_type || 'application/octet-stream';
     res.setHeader('Content-Type', mime);
+    const disp = req.query.download === '1' ? 'attachment' : 'inline';
+    res.setHeader('Content-Disposition', `${disp}; filename*=UTF-8''${encodeURIComponent(row.name)}`);
     res.sendFile(absPath);
   });
 
@@ -2046,7 +2390,33 @@ export function createProjectsRouter(appDb: AppDatabase): Router {
         extracted_text: extractedText,
         created_at: now
       };
-      res.status(201).json({ attachment: mapChatAttachmentRow(row) });
+
+      const bodyObj = (req.body || {}) as Record<string, unknown>;
+      const queryObj = (req.query || {}) as Record<string, unknown>;
+      const reqProjectId = String(bodyObj.projectId || queryObj.projectId || '').trim();
+      const reqChannelId = String(bodyObj.channelId || queryObj.channelId || '').trim();
+      const reqSessionId = String(bodyObj.sessionId || queryObj.sessionId || '').trim();
+      const reqBotId = String(bodyObj.botId || queryObj.botId || '').trim();
+
+      const targetProj = resolveUploadTargetProject(appDb, user, {
+        projectId: reqProjectId || undefined,
+        channelId: reqChannelId || undefined,
+        sessionId: reqSessionId || undefined,
+        botId: reqBotId || undefined
+      });
+      const dto = mapChatAttachmentRow(row);
+      if (targetProj) {
+        const synced = syncChatAttachmentToProject(appDb, user, id, targetProj.projectId, {
+          sourceTitle: targetProj.sourceTitle
+        });
+        if (synced) {
+          dto.syncedProjectId = targetProj.projectId;
+          dto.syncedProjectName = targetProj.projectName;
+          dto.syncedFileId = synced.file.id;
+          dto.syncedFileName = synced.file.name;
+        }
+      }
+      res.status(201).json({ attachment: dto });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : '上传对话附件失败' });
     }
@@ -2094,7 +2464,15 @@ export function createProjectsRouter(appDb: AppDatabase): Router {
     let content = '';
     let isText = false;
     let table: { headers: string[]; rows: string[][] } | undefined;
+    let spreadsheet: ChatAttachmentPreviewResponse['spreadsheet'];
+    let docxPreview: ChatAttachmentPreviewResponse['docxPreview'];
     let pptxDeck: PptxDeckPreviewResponse | undefined;
+
+    const reqSheet = typeof req.query.sheet === 'string' && req.query.sheet.trim() ? req.query.sheet.trim() : undefined;
+    const reqOffset = Number.isFinite(Number(req.query.offset)) ? Math.max(0, Number(req.query.offset)) : 0;
+    const reqLimit = Number.isFinite(Number(req.query.limit)) && Number(req.query.limit) > 0
+      ? Math.min(300, Math.max(10, Number(req.query.limit)))
+      : 100;
 
     if (IMAGE_EXTENSIONS.has(ext) || row.mime_type.startsWith('image/')) {
       kind = 'image';
@@ -2105,13 +2483,35 @@ export function createProjectsRouter(appDb: AppDatabase): Router {
         isText = true;
         table = parseCsvTable(content);
       } else {
-        table = extractXlsxTable(buf);
+        spreadsheet =
+          extractSpreadsheetFullPreview(buf, {
+            sheet: reqSheet,
+            offset: reqOffset,
+            limit: reqLimit,
+            editable: false
+          }) || undefined;
+        if (spreadsheet && spreadsheet.sheet.rows.length > 0) {
+          const firstRow = spreadsheet.sheet.rows[0]!;
+          table = {
+            headers: firstRow.cells.map((c) => c.value),
+            rows: spreadsheet.sheet.rows.slice(1).map((r) => r.cells.map((c) => c.value))
+          };
+        } else {
+          table = extractXlsxTable(buf);
+        }
       }
     } else if (ext === 'DOCX' || ext === 'DOC') {
       kind = 'docx';
       content = row.extracted_text || (await extractTextForIndexingAsync(row.name, buf));
       isText = content.length > 0;
-    } else if (ext === 'PDF' || ext === 'PPT') {
+      if (ext === 'DOCX') {
+        docxPreview = extractDocxStructuredPreview(buf) || undefined;
+      }
+    } else if (ext === 'PDF') {
+      kind = 'pdf';
+      content = row.extracted_text || (await extractTextForIndexingAsync(row.name, buf));
+      isText = content.length > 0;
+    } else if (ext === 'PPT') {
       content = row.extracted_text || (await extractTextForIndexingAsync(row.name, buf));
       kind = content.length > 0 ? 'text' : 'binary';
       isText = content.length > 0;
@@ -2164,6 +2564,8 @@ export function createProjectsRouter(appDb: AppDatabase): Router {
       isText,
       rawUrl,
       table,
+      ...(spreadsheet ? { spreadsheet } : {}),
+      ...(docxPreview ? { docxPreview } : {}),
       pptxDeck
     };
     res.json(payload);

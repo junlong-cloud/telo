@@ -42,6 +42,7 @@ import {
 import { ExpertAvatar } from './ExpertAvatar';
 import { BotAvatar } from './BotAvatar';
 import { AttachmentTray } from './AttachmentTray';
+import { AttachmentIntentPills, ChatDragDropOverlay } from './AttachmentIntentPills';
 import type { ChatAttachmentItem } from '../utils/attachments';
 
 export type SlashCommandKey = '/btw' | '/new' | '/plan' | '/clear' | '/compact' | '/export';
@@ -155,6 +156,8 @@ export const Composer: React.FC<ComposerProps> = ({
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [slashIndex, setSlashIndex] = useState(0);
   const [mentionIdx, setMentionIdx] = useState(0);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const dragDepthRef = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const shellRef = useRef<HTMLDivElement | null>(null);
   const attachInputRef = useRef<HTMLInputElement | null>(null);
@@ -585,15 +588,61 @@ export const Composer: React.FC<ComposerProps> = ({
           </div>
         )}
 
-        <div className="composer-shell">
+        <div
+          className={`composer-shell ${isDraggingFiles ? 'is-drag-over' : ''}`}
+          onDragEnter={(e) => {
+            if (!onAttachFiles) return;
+            if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+              e.preventDefault();
+              dragDepthRef.current += 1;
+              setIsDraggingFiles(true);
+            }
+          }}
+          onDragOver={(e) => {
+            if (!onAttachFiles) return;
+            if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!onAttachFiles) return;
+            if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+              dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+              if (dragDepthRef.current === 0) setIsDraggingFiles(false);
+            }
+          }}
+          onDrop={(e) => {
+            if (!onAttachFiles) return;
+            dragDepthRef.current = 0;
+            setIsDraggingFiles(false);
+            const dropped = Array.from(e.dataTransfer?.files || []);
+            if (dropped.length > 0) {
+              e.preventDefault();
+              onAttachFiles(dropped);
+            }
+          }}
+        >
+          <ChatDragDropOverlay visible={isDraggingFiles} />
           {pendingAttachments.length > 0 && (
-            <AttachmentTray
-              attachments={pendingAttachments}
-              removable
-              onRemove={onRemoveAttachment}
-              onClickFile={onClickAttachmentFile}
-              onClickImage={onClickAttachmentImage}
-            />
+            <>
+              <AttachmentTray
+                attachments={pendingAttachments}
+                removable
+                onRemove={onRemoveAttachment}
+                onClickFile={onClickAttachmentFile}
+                onClickImage={onClickAttachmentImage}
+              />
+              {!value.trim() && (
+                <AttachmentIntentPills
+                  attachments={pendingAttachments}
+                  disabled={isStreaming}
+                  onSelectIntent={(prompt) => {
+                    onSend(prompt);
+                  }}
+                />
+              )}
+            </>
           )}
 
           {(activeExpert || selectedKbs.length > 0) && (

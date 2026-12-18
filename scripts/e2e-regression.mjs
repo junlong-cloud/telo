@@ -504,6 +504,98 @@ async function main() {
     }
     pass('Dark Mode & responsive checks (1440 / 1920 / 1024 / 390)');
 
+    // 8b. Deliverable files card (预览 / 下载 / 打开文件夹), inline clickable file links & MD icon badge
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const delivMeta = await page.evaluate(async () => {
+      const provRes = await fetch('/api/providers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'E2E Mock Provider',
+          baseUrl: 'mock://teachcub-local',
+          apiKey: 'mock-key',
+          models: ['mock-teachcub'],
+          isDefault: true
+        })
+      }).then((r) => r.json());
+      const projRes = await fetch('/api/projects', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'E2E交付卡片验证项目', description: '验证正文链接与本轮产出卡片' })
+      }).then((r) => r.json());
+      const sessRes = await fetch('/api/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId: projRes.project.id,
+          title: 'E2E产出卡片测试',
+          mode: 'agent',
+          permission: 'accept-edits',
+          model: 'mock-teachcub'
+        })
+      }).then((r) => r.json());
+      const msgRes = await fetch(`/api/sessions/${sessRes.session.id}/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: '请帮我写入文件 交付卡片验收稿.md' })
+      });
+      await msgRes.text();
+      return {
+        providerId: provRes.provider?.id,
+        projectId: projRes.project.id,
+        sessionId: sessRes.session.id
+      };
+    });
+
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.click('button[aria-label="会话"]');
+    await page.waitForSelector('text=E2E产出卡片测试', { timeout: 10000 });
+    await page.getByText('E2E产出卡片测试').first().click();
+    await page.waitForSelector('.telo-deliverables-card', { timeout: 10000 });
+
+    const cardText = await page.locator('.telo-deliverables-card').first().innerText();
+    assert.ok(cardText.includes('本轮产出文件'), 'Deliverables card heading must render');
+    assert.ok(cardText.includes('交付卡片验收稿.md'), 'Deliverables card must list produced file');
+    const mdBadgeText = await page.locator('.telo-deliverables-card .telo-file-ico-md text').first().textContent();
+    assert.equal(mdBadgeText, 'MD', 'Markdown icon badge must display MD');
+
+    const dlHref = await page
+      .locator('.telo-deliverable-row', { hasText: '交付卡片验收稿.md' })
+      .locator('a[download]')
+      .getAttribute('href');
+    assert.ok(dlHref && dlHref.includes('/download'), 'Deliverable card download link must point to download API');
+
+    // Click 预览 on deliverable card -> right sidebar opens & displays file content
+    await page
+      .locator('.telo-deliverable-row', { hasText: '交付卡片验收稿.md' })
+      .getByRole('button', { name: '预览' })
+      .click();
+    await page.waitForSelector('aside.work-panel', { timeout: 8000 });
+    await page.waitForTimeout(500);
+    const panelText = await page.locator('aside.work-panel').innerText();
+    assert.ok(panelText.includes('交付卡片验收稿'), 'Clicking deliverable preview must open file in right panel');
+
+    // Click 打开文件夹 -> switches right panel back to project files list cleanly
+    await page
+      .locator('.telo-deliverable-row', { hasText: '交付卡片验收稿.md' })
+      .getByRole('button', { name: '打开文件夹' })
+      .click();
+    await page.waitForTimeout(300);
+
+    // Also verify inline clickable file chip if present in markdown body
+    const inlineFileChipCount = await page.locator('.telo-rich-md .telo-tok-file').count();
+    if (inlineFileChipCount > 0) {
+      await page.locator('.telo-rich-md .telo-tok-file').first().click();
+      await page.waitForTimeout(400);
+    }
+
+    if (delivMeta.providerId) {
+      await page.evaluate(async (id) => {
+        await fetch(`/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      }, delivMeta.providerId);
+    }
+    pass('Deliverable files card (preview/download/open-folder), inline file link & MD icon');
+
     // 9. Logout clears draft & returns to Auth screen cleanly
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.click('button[aria-label="消息"]');

@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import type {
+  ChannelAttachmentDTO,
   CreateSessionRequest,
   EnhancePromptRequest,
   MessageDTO,
@@ -19,7 +20,9 @@ import type { AppDatabase } from './db.js';
 import type { AuthedRequest } from './auth.js';
 import { newId } from './crypto.js';
 import { getUserSettings } from './settings.js';
+import { syncMessageAttachmentsToProject } from './files.js';
 import type { PiRuntimeManager } from './pi-runtime.js';
+import { BackgroundRunManager } from './run-manager.js';
 import { getTenantGovernance, getUserTodayMessageCount } from './admin.js';
 import { getBotByIdOrSlug, listBotsForUser } from './bots.js';
 import { autoExtractWikiAfterTurn, resolveMentionedWikiPages } from './library.js';
@@ -53,6 +56,7 @@ interface MessageRow {
   token_stats_json: string;
   tool_events_json: string;
   wiki_notices_json?: string;
+  attachments_json?: string;
   created_at: string;
 }
 
@@ -113,6 +117,13 @@ function mapMessage(row: MessageRow): MessageDTO {
   } catch {
     // ignore
   }
+  let attachments: ChannelAttachmentDTO[] | undefined;
+  try {
+    const parsed = JSON.parse(row.attachments_json || '[]') as ChannelAttachmentDTO[];
+    if (Array.isArray(parsed) && parsed.length > 0) attachments = parsed;
+  } catch {
+    // ignore
+  }
   return {
     id: row.id,
     sessionId: row.session_id,
@@ -123,6 +134,7 @@ function mapMessage(row: MessageRow): MessageDTO {
     tokenStats,
     toolEvents,
     wikiNotices,
+    attachments,
     createdAt: row.created_at
   };
 }
@@ -139,8 +151,13 @@ function mapApproval(row: ApprovalRow): ToolApprovalDTO {
   };
 }
 
-export function createSessionsRouter(appDb: AppDatabase, runtime: PiRuntimeManager): Router {
+export function createSessionsRouter(
+  appDb: AppDatabase,
+  runtime: PiRuntimeManager,
+  providedRunManager?: BackgroundRunManager
+): Router {
   const router = Router();
+  const runManager = providedRunManager ?? new BackgroundRunManager();
 
   function loadSessionRow(tenantId: string, userId: string, sessionId: string): SessionRow | undefined {
     return appDb.db
@@ -152,6 +169,24 @@ export function createSessionsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
       )
       .get(sessionId, tenantId, userId) as SessionRow | undefined;
   }
+
+  router.get('/sessions/active-runs', (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    res.json({ runs: runManager.listActiveRunsForUser(user.tenantId, user.id, 'session') });
+  });
+
+  router.get('/sessions/:id/stream', (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const row = loadSessionRow(user.tenantId, user.id, req.params.id);
+    if (!row) {
+      res.status(404).json({ error: '未找到该会话' });
+      return;
+    }
+    const headerSeq = Number(req.headers['last-event-id'] || 0);
+    const querySeq = Number(req.query.afterSeq || 0);
+    const afterSeq = Number.isFinite(querySeq) && querySeq > 0 ? querySeq : Number.isFinite(headerSeq) ? headerSeq : 0;
+    runManager.attachToScopeStream(user.tenantId, user.id, 'session', row.id, res, afterSeq);
+  });
 
   router.get('/sessions', (req: AuthedRequest, res) => {
     const user = req.authUser!;
@@ -312,6 +347,7 @@ export function createSessionsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
       res.status(404).json({ error: '未找到该会话' });
       return;
     }
+    runManager.abortScope(user.tenantId, user.id, 'session', row.id);
     runtime.abortSession(row.id);
     res.json({ ok: true });
   });
@@ -517,154 +553,175 @@ export function createSessionsRouter(appDb: AppDatabase, runtime: PiRuntimeManag
       };
     }
 
-    // Start SSE response
-    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders?.();
-
-    const emit = (event: string, data: unknown) => {
-      if (res.writableEnded) return;
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    };
-
-    if (isRegenerate) {
-      emit('messages_replaced', { removedIds });
-    } else {
-      emit('user_message', userMsg);
-    }
-
-    const onClientClose = () => {
-      if (!res.writableEnded) {
+    runManager.startRun({
+      tenantId: user.tenantId,
+      userId: user.id,
+      scopeType: 'session',
+      scopeId: row.id,
+      initialResponse: res,
+      onBeforeQueue: (emit) => {
+        if (isRegenerate) {
+          emit('messages_replaced', { removedIds });
+        } else {
+          emit('user_message', userMsg);
+        }
+      },
+      onAbort: () => {
         runtime.abortSession(row.id);
-      }
-    };
-    res.on('close', onClientClose);
-
-    try {
-      let selectedKbIds: string[] = [];
-      try {
-        selectedKbIds = JSON.parse(row.selected_kb_ids_json) as string[];
-      } catch {
-        selectedKbIds = [];
-      }
-
-      // Support @Bot mention inside classic project Sessions!
-      const installedBots = listBotsForUser(appDb, user).filter((b) => b.installed && b.enabled);
-      const mentionedBot =
-        installedBots
-          .sort((a, b) => b.name.length - a.name.length)
-          .find((b) => content.includes(`@${b.name}`) || content.toLowerCase().includes(`@${b.slug.toLowerCase()}`)) ||
-        (row.selected_expert_id ? getBotByIdOrSlug(appDb, user.tenantId, row.selected_expert_id) : null);
-
-      const mentionedWikis = resolveMentionedWikiPages(appDb, user, content);
-      const wikiContextBlock =
-        mentionedWikis.length > 0
-          ? '## 用户本次 @ 引用的个人 Wiki 页面（已确认口径，请优先遵循）\n' +
-            mentionedWikis.map((w) => `### Wiki：${w.title}\n${w.content.slice(0, 2200)}`).join('\n\n')
-          : '';
-
-      const outcome = await runtime.runSessionTurn({
-        user,
-        sessionId: row.id,
-        projectId: row.project_id,
-        selectedExpertId: row.selected_expert_id,
-        selectedKbIds,
-        mode: row.mode as RunMode,
-        permission: row.permission as PermissionPolicy,
-        modelId: row.model,
-        thinkingLevel: row.thinking_level as ThinkingLevel,
-        history,
-        userContent: content,
-        emit,
-        bot: mentionedBot,
-        sourceType: 'session',
-        sourceTitle: `会话 · ${nextTitle}`,
-        extraContextBlock: wikiContextBlock
-      });
-
-      if (outcome.errorCode === 'missing_api_key') {
-        return;
-      }
-
-      let wikiNotices: WikiNoticeDTO[] = [];
-      const savedMemoryByTool = outcome.toolEvents.some(
-        (t) => t.toolName === 'save_personal_memory' && t.status === 'done'
-      );
-      if (!savedMemoryByTool) {
+      },
+      execute: async ({ emit }) => {
+        let selectedKbIds: string[] = [];
         try {
-          const notice = await autoExtractWikiAfterTurn({
-            appDb,
-            user,
-            sourceType: 'chat',
-            sourceId: row.id,
-            sourceTitle: `会话 · ${nextTitle}`,
-            userText: content,
-            assistantReply: outcome.content,
-            runtime
-          });
-          if (notice) {
-            wikiNotices = [notice];
-            emit('wiki_notice', { notices: wikiNotices });
-          }
+          selectedKbIds = JSON.parse(row.selected_kb_ids_json) as string[];
         } catch {
-          // non-fatal
+          selectedKbIds = [];
+        }
+
+        // Support @Bot mention inside classic project Sessions!
+        const installedBots = listBotsForUser(appDb, user).filter((b) => b.installed && b.enabled);
+        const mentionedBot =
+          installedBots
+            .sort((a, b) => b.name.length - a.name.length)
+            .find((b) => content.includes(`@${b.name}`) || content.toLowerCase().includes(`@${b.slug.toLowerCase()}`)) ||
+          (row.selected_expert_id ? getBotByIdOrSlug(appDb, user.tenantId, row.selected_expert_id) : null);
+
+        const mentionedWikis = resolveMentionedWikiPages(appDb, user, content);
+        const wikiContextBlock =
+          mentionedWikis.length > 0
+            ? '## 用户本次 @ 引用的个人 Wiki 页面（已确认口径，请优先遵循）\n' +
+              mentionedWikis.map((w) => `### Wiki：${w.title}\n${w.content.slice(0, 2200)}`).join('\n\n')
+            : '';
+
+        if (row.project_id) {
+          const syncedSessionAtts = syncMessageAttachmentsToProject(appDb, user, content, row.project_id, {
+            sourceTitle: `会话 · ${nextTitle}`
+          });
+          if (syncedSessionAtts.some((s) => s.changed)) {
+            emit('project_files_changed', { projectId: row.project_id });
+          }
+        }
+
+        const outcome = await runtime.runSessionTurn({
+          user,
+          sessionId: row.id,
+          projectId: row.project_id,
+          selectedExpertId: row.selected_expert_id,
+          selectedKbIds,
+          mode: row.mode as RunMode,
+          permission: row.permission as PermissionPolicy,
+          modelId: row.model,
+          thinkingLevel: row.thinking_level as ThinkingLevel,
+          history,
+          userContent: content,
+          emit,
+          bot: mentionedBot,
+          sourceType: 'session',
+          sourceTitle: `会话 · ${nextTitle}`,
+          extraContextBlock: wikiContextBlock
+        });
+
+        if (outcome.errorCode === 'missing_api_key') {
+          return;
+        }
+
+        let wikiNotices: WikiNoticeDTO[] = [];
+        const savedMemoryByTool = outcome.toolEvents.some(
+          (t) => t.toolName === 'save_personal_memory' && t.status === 'done'
+        );
+        const runWikiSync = runtime.isMockModelForUser(user, row.model);
+        const wikiParams = {
+          appDb,
+          user,
+          sourceType: 'chat' as const,
+          sourceId: row.id,
+          sourceTitle: `会话 · ${nextTitle}`,
+          userText: content,
+          assistantReply: outcome.content,
+          runtime
+        };
+        if (!savedMemoryByTool && runWikiSync) {
+          try {
+            const notice = await autoExtractWikiAfterTurn(wikiParams);
+            if (notice) {
+              wikiNotices = [notice];
+              emit('wiki_notice', { notices: wikiNotices });
+            }
+          } catch {
+            // non-fatal
+          }
+        }
+
+        const asstId = newId('msg');
+        const doneAt = new Date().toISOString();
+        appDb.db
+          .prepare(
+            `INSERT INTO chat_messages
+             (id, tenant_id, user_id, session_id, role, content, thinking, model, token_stats_json, tool_events_json, wiki_notices_json, attachments_json, created_at)
+             VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            asstId,
+            user.tenantId,
+            user.id,
+            row.id,
+            outcome.content,
+            outcome.thinking,
+            outcome.model,
+            JSON.stringify(outcome.tokenStats),
+            JSON.stringify(outcome.toolEvents),
+            JSON.stringify(wikiNotices),
+            JSON.stringify(outcome.attachments || []),
+            doneAt
+          );
+        appDb.db.prepare('UPDATE chat_sessions SET updated_at = ? WHERE id = ?').run(doneAt, row.id);
+
+        const asstMsg: MessageDTO = {
+          id: asstId,
+          sessionId: row.id,
+          role: 'assistant',
+          content: outcome.content,
+          thinking: outcome.thinking || undefined,
+          model: outcome.model,
+          tokenStats: Object.keys(outcome.tokenStats).length ? outcome.tokenStats : undefined,
+          toolEvents: outcome.toolEvents.length ? outcome.toolEvents : undefined,
+          wikiNotices: wikiNotices.length ? wikiNotices : undefined,
+          attachments: outcome.attachments.length ? outcome.attachments : undefined,
+          createdAt: doneAt
+        };
+        const updatedSession = mapSession(loadSessionRow(user.tenantId, user.id, row.id)!);
+        emit('done', { message: asstMsg, session: updatedSession });
+
+        if (!savedMemoryByTool && !runWikiSync) {
+          void autoExtractWikiAfterTurn(wikiParams)
+            .then((notice) => {
+              if (!notice) return;
+              try {
+                appDb.db
+                  .prepare('UPDATE chat_messages SET wiki_notices_json = ? WHERE id = ?')
+                  .run(JSON.stringify([notice]), asstId);
+              } catch {
+                // DB may be closed during shutdown
+              }
+            })
+            .catch(() => {
+              // non-fatal
+            });
         }
       }
-
-      const asstId = newId('msg');
-      const doneAt = new Date().toISOString();
-      appDb.db
-        .prepare(
-          `INSERT INTO chat_messages
-           (id, tenant_id, user_id, session_id, role, content, thinking, model, token_stats_json, tool_events_json, wiki_notices_json, created_at)
-           VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          asstId,
-          user.tenantId,
-          user.id,
-          row.id,
-          outcome.content,
-          outcome.thinking,
-          outcome.model,
-          JSON.stringify(outcome.tokenStats),
-          JSON.stringify(outcome.toolEvents),
-          JSON.stringify(wikiNotices),
-          doneAt
-        );
-      appDb.db.prepare('UPDATE chat_sessions SET updated_at = ? WHERE id = ?').run(doneAt, row.id);
-
-      const asstMsg: MessageDTO = {
-        id: asstId,
-        sessionId: row.id,
-        role: 'assistant',
-        content: outcome.content,
-        thinking: outcome.thinking || undefined,
-        model: outcome.model,
-        tokenStats: Object.keys(outcome.tokenStats).length ? outcome.tokenStats : undefined,
-        toolEvents: outcome.toolEvents.length ? outcome.toolEvents : undefined,
-        wikiNotices: wikiNotices.length ? wikiNotices : undefined,
-        createdAt: doneAt
-      };
-      const updatedSession = mapSession(loadSessionRow(user.tenantId, user.id, row.id)!);
-      emit('done', { message: asstMsg, session: updatedSession });
-    } catch (err) {
-      emit('error', { message: err instanceof Error ? err.message : '对话执行失败，请稍后重试' });
-    } finally {
-      res.off('close', onClientClose);
-      res.end();
-    }
+    });
   });
 
   router.post('/approvals/:approvalId/resolve', (req: AuthedRequest, res) => {
     const user = req.authUser!;
-    const decision = (req.body as { decision?: string })?.decision;
+    const body = (req.body || {}) as { decision?: string; rememberForSession?: boolean };
+    const decision = body.decision;
     if (decision !== 'approved' && decision !== 'rejected') {
       res.status(400).json({ error: 'decision 必须为 approved 或 rejected' });
       return;
     }
-    const approval = runtime.resolveApproval(user.tenantId, user.id, req.params.approvalId, decision);
+    const approval = runtime.resolveApproval(user.tenantId, user.id, req.params.approvalId, decision, {
+      rememberForSession: Boolean(body.rememberForSession)
+    });
     if (!approval) {
       res.status(404).json({ error: '未找到该待确认请求' });
       return;

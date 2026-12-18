@@ -224,6 +224,30 @@ export const AuthPage: React.FC<AuthPageProps> = ({ authModes, onAuthenticated }
             )}
           </button>
 
+          {tab === 'login' && authModes.desktopLocalAutoLogin && (
+            <button
+              type="button"
+              className="btn auth-submit auth-local-reentry"
+              style={{ marginTop: 2 }}
+              disabled={submitting}
+              onClick={async () => {
+                setError('');
+                setSubmitting(true);
+                try {
+                  const res = await api.desktopLocalLogin();
+                  onAuthenticated(res.user);
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : '本机直进失败，请使用账号密码登录');
+                } finally {
+                  setSubmitting(false);
+                }
+              }}
+            >
+              <ShieldCheck size={15} />
+              一键进入本机工作台
+            </button>
+          )}
+
           {tab === 'login' && authModes.campusSsoEnabled && (
             <button
               type="button"

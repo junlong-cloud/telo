@@ -2,11 +2,14 @@ import zlib from 'node:zlib';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import {
   BOT_CAPABILITY_GROUPS,
+  type AdminSkillHealthResponse,
   type AgentRunDTO,
   type BotAvatarStyle,
   type BotCapabilityKey,
   type BotCapabilityPolicy,
   type RuntimeCapabilitiesDTO,
+  type SkillHealthItemDTO,
+  type SkillTelemetryTriggerMode,
   type ToolCatalogItemDTO
 } from '@teachcub/shared';
 
@@ -122,6 +125,22 @@ export const ALL_TOOL_CATALOG: ToolCatalogItemDTO[] = [
     label: '局部修改 PPT 指定页',
     group: 'campus-safe',
     description: '对项目内已有 .pptx 做精细局部修改（改指定页、插页、删页、重排或切换主题色），原样保留未改动页面，写前自动存版本快照。',
+    isWrite: true
+  },
+  {
+    id: 'patch_docx_section',
+    name: 'patch_docx',
+    label: '局部修改 Word 段落/章节',
+    group: 'campus-safe',
+    description: '对项目内已有 .docx 按块号、章节标题或关键词做无损局部改写，保留红头、页眉页脚、样式与其余表格，改前自动留存快照。',
+    isWrite: true
+  },
+  {
+    id: 'patch_xlsx_cells',
+    name: 'patch_xlsx',
+    label: '局部修改 Excel 单元格',
+    group: 'campus-safe',
+    description: '对项目内已有 .xlsx 按工作表与 A1 坐标无损修改单元格数值或公式，保留其余工作表、样式与公式，改前自动留存快照。',
     isWrite: true
   },
   {
@@ -347,6 +366,10 @@ export interface HarnessBudgetConfig {
   maxConsecutiveToolErrors: number;
   maxToolOutputChars: number;
   contextCompactTriggerChars: number;
+  delegationWallBudgetMs: number;
+  contextPhaseCompactRatio: number;
+  contextHardCompactRatio: number;
+  contextHighWatermarkRatio: number;
 }
 
 export const DEFAULT_HARNESS_BUDGET: HarnessBudgetConfig = {
@@ -355,19 +378,54 @@ export const DEFAULT_HARNESS_BUDGET: HarnessBudgetConfig = {
   tokenBudget: 96_000,
   maxConsecutiveToolErrors: 3,
   maxToolOutputChars: 6000,
-  contextCompactTriggerChars: 36_000
+  contextCompactTriggerChars: 36_000,
+  delegationWallBudgetMs: 360_000,
+  contextPhaseCompactRatio: 0.5,
+  contextHardCompactRatio: 0.72,
+  contextHighWatermarkRatio: 0.85
+};
+
+const PHASE_BOUNDARY_TOOLS = new Set([
+  'delegate_to_bot',
+  'export_office_document',
+  'create_pptx_deck',
+  'edit_pptx_deck',
+  'patch_docx_section',
+  'patch_xlsx_cells',
+  'write_project_file',
+  'run_role_validator',
+  'run_project_script'
+]);
+
+const PHASE_BOUNDARY_LABELS: Record<string, string> = {
+  delegate_to_bot: '专职委派收回',
+  export_office_document: 'Word/Excel 导出完成',
+  create_pptx_deck: 'PPTX 生成完成',
+  edit_pptx_deck: 'PPTX 改页完成',
+  patch_docx_section: 'Word 局部改稿完成',
+  patch_xlsx_cells: 'Excel 局部改表完成',
+  write_project_file: '阶段文件落盘',
+  run_role_validator: '规范校验完成',
+  run_project_script: '脚本核算完成'
 };
 
 export class HarnessGuard {
   public readonly config: HarnessBudgetConfig;
   public turnsUsed = 0;
   public estimatedTokensUsed = 0;
+  public lastTurnInputTokens = 0;
+  public phaseBoundaryPending = false;
+  public lastCompletedPhaseTool = '';
+  public highWatermarkNotified = false;
   public readonly startedAtMs = Date.now();
   public readonly harnessEvents: string[] = [];
   private consecutiveErrorsByTool = new Map<string, number>();
   private pausedMs = 0;
   private pauseDepth = 0;
   private pauseStartedAtMs: number | null = null;
+  private delegationWallMs = 0;
+  private delegationDepth = 0;
+  private delegationStartedAtMs: number | null = null;
 
   constructor(overrides?: Partial<HarnessBudgetConfig>) {
     this.config = {
@@ -406,6 +464,32 @@ export class HarnessGuard {
     try {
       return await fn();
     } finally {
+      this.resumeClock();
+    }
+  }
+
+  public getDelegationWallMs(nowMs = Date.now()): number {
+    const inFlight =
+      this.delegationDepth > 0 && this.delegationStartedAtMs !== null
+        ? Math.max(0, nowMs - this.delegationStartedAtMs)
+        : 0;
+    return Math.max(0, this.delegationWallMs + inFlight);
+  }
+
+  public async runDelegationPaused<T>(fn: () => Promise<T>): Promise<T> {
+    this.pauseClock();
+    if (this.delegationDepth === 0) {
+      this.delegationStartedAtMs = Date.now();
+    }
+    this.delegationDepth += 1;
+    try {
+      return await fn();
+    } finally {
+      this.delegationDepth = Math.max(0, this.delegationDepth - 1);
+      if (this.delegationDepth === 0 && this.delegationStartedAtMs !== null) {
+        this.delegationWallMs += Math.max(0, Date.now() - this.delegationStartedAtMs);
+        this.delegationStartedAtMs = null;
+      }
       this.resumeClock();
     }
   }
@@ -455,12 +539,46 @@ export class HarnessGuard {
       this.consecutiveErrorsByTool.set(toolName, (this.consecutiveErrorsByTool.get(toolName) || 0) + 1);
     } else {
       this.consecutiveErrorsByTool.delete(toolName);
+      if (PHASE_BOUNDARY_TOOLS.has(toolName)) {
+        this.phaseBoundaryPending = true;
+        this.lastCompletedPhaseTool = toolName;
+      }
     }
   }
 
-  public recordTurnUsage(promptTokens: number, completionTokens: number): void {
+  public consumePhaseBoundary(): string | null {
+    if (!this.phaseBoundaryPending) return null;
+    this.phaseBoundaryPending = false;
+    return this.lastCompletedPhaseTool || 'milestone';
+  }
+
+  public recordTurnUsage(
+    promptTokens: number,
+    completionTokens: number,
+    opts?: { cacheReadTokens?: number; cacheWriteTokens?: number }
+  ): void {
     this.turnsUsed += 1;
-    this.estimatedTokensUsed += Math.max(0, promptTokens) + Math.max(0, completionTokens);
+    const pTok = Math.max(0, Number(promptTokens) || 0);
+    const cTok = Math.max(0, Number(completionTokens) || 0);
+    const cacheRead = Math.max(0, Number(opts?.cacheReadTokens) || 0);
+    const cacheWrite = Math.max(0, Number(opts?.cacheWriteTokens) || 0);
+    this.estimatedTokensUsed += pTok + cTok;
+    const turnOccupancy = pTok + cacheRead + cacheWrite;
+    if (turnOccupancy > 0) {
+      this.lastTurnInputTokens = turnOccupancy;
+    }
+  }
+
+  public getContextOccupancyRatio(modelContextWindow?: number): number {
+    if (
+      this.lastTurnInputTokens <= 0 ||
+      typeof modelContextWindow !== 'number' ||
+      !Number.isFinite(modelContextWindow) ||
+      modelContextWindow <= 0
+    ) {
+      return 0;
+    }
+    return this.lastTurnInputTokens / modelContextWindow;
   }
 
   public truncateToolText(raw: string): string {
@@ -493,7 +611,41 @@ export async function applyHarnessContextTransform(
   guard: HarnessGuard,
   modelContextWindow?: number
 ): Promise<AgentMessage[]> {
-  if (messages.length <= 10) return messages;
+  const occupancyRatio = guard.getContextOccupancyRatio(modelContextWindow);
+  const highWatermarkTriggered =
+    !guard.highWatermarkNotified &&
+    (occupancyRatio >= guard.config.contextHighWatermarkRatio ||
+      guard.getElapsedActiveMs() >= Math.round(guard.config.timeoutMs * 0.78) ||
+      (guard.config.maxTurns >= 6 && guard.turnsUsed >= guard.config.maxTurns - 2));
+
+  const buildHighWatermarkNote = (): string => {
+    const reasons: string[] = [];
+    if (occupancyRatio >= guard.config.contextHighWatermarkRatio) {
+      reasons.push(`真实上下文占用已达 ${Math.round(occupancyRatio * 100)}%`);
+    }
+    if (guard.getElapsedActiveMs() >= Math.round(guard.config.timeoutMs * 0.78)) {
+      reasons.push(`已耗时 ${Math.round(guard.getElapsedActiveMs() / 1000)}s 接近单次时限`);
+    }
+    if (guard.config.maxTurns >= 6 && guard.turnsUsed >= guard.config.maxTurns - 2) {
+      reasons.push(`已用 ${guard.turnsUsed}/${guard.config.maxTurns} 步`);
+    }
+    return `【Harness 高水位收敛指令（${reasons.join('、') || '资源高水位'}）】请立刻在现有已完成进度与落盘文件基础上收口整合交付：写清已完成结论、已生成文件清单与尚未完成的清晰断点，不要再开启新一轮探索、不要重复委派或反复试错。`;
+  };
+
+  if (messages.length <= 10) {
+    if (!highWatermarkTriggered) return messages;
+    guard.highWatermarkNotified = true;
+    guard.recordEvent('context_high_watermark_converge');
+    const leadSys =
+      messages.length > 0 && (messages[0] as { role?: string }).role === 'system' ? [messages[0]!] : [];
+    const rest = leadSys.length ? messages.slice(1) : messages;
+    return [
+      ...leadSys,
+      { role: 'user', content: buildHighWatermarkNote(), timestamp: Date.now() },
+      ...rest
+    ];
+  }
+
   const approxChars = messages.reduce((sum, m) => {
     const content = (m as { content?: unknown }).content;
     if (typeof content === 'string') return sum + content.length;
@@ -516,15 +668,40 @@ export async function applyHarnessContextTransform(
       ? resolveContextCompactTriggerChars(modelContextWindow, guard.config.contextCompactTriggerChars)
       : guard.config.contextCompactTriggerChars;
 
-  if (approxChars < effectiveTriggerChars) {
-    return messages;
+  const phaseBoundaryHit =
+    guard.phaseBoundaryPending &&
+    (occupancyRatio >= guard.config.contextPhaseCompactRatio ||
+      (occupancyRatio === 0 && approxChars >= Math.round(effectiveTriggerChars * 0.72)));
+  const hardThresholdHit =
+    occupancyRatio >= guard.config.contextHardCompactRatio || approxChars >= effectiveTriggerChars;
+
+  if (!phaseBoundaryHit && !hardThresholdHit) {
+    if (!highWatermarkTriggered) return messages;
+    guard.highWatermarkNotified = true;
+    guard.recordEvent('context_high_watermark_converge');
+    const leadSys =
+      messages.length > 0 && (messages[0] as { role?: string }).role === 'system' ? [messages[0]!] : [];
+    const rest = leadSys.length ? messages.slice(1) : messages;
+    return [
+      ...leadSys,
+      { role: 'user', content: buildHighWatermarkNote(), timestamp: Date.now() },
+      ...rest
+    ];
   }
 
   const leadSystem =
     messages.length > 0 && (messages[0] as { role?: string }).role === 'system' ? [messages[0]!] : [];
   const body = leadSystem.length ? messages.slice(1) : messages;
   // Preserve up to the latest 16 verbatim messages on long conversations; shrink gracefully on shorter high-density turns
-  const keepTail = body.length > 18 ? 16 : Math.max(4, Math.min(6, Math.floor(body.length / 2)));
+  let keepTail = body.length > 18 ? 16 : Math.max(4, Math.min(6, Math.floor(body.length / 2)));
+  if (body.length <= keepTail + 1) return messages;
+  // Never leave an orphaned toolResult at the head of recent slice
+  while (
+    keepTail < body.length - 1 &&
+    (body[body.length - keepTail] as { role?: string })?.role === 'toolResult'
+  ) {
+    keepTail += 1;
+  }
   if (body.length <= keepTail + 1) return messages;
   const older = body.slice(0, body.length - keepTail);
   const recent = body.slice(body.length - keepTail);
@@ -563,8 +740,14 @@ export async function applyHarnessContextTransform(
     }
   }
 
+  const phaseTool = phaseBoundaryHit ? guard.consumePhaseBoundary() : null;
+  const phaseLabel = phaseTool ? PHASE_BOUNDARY_LABELS[phaseTool] || phaseTool : '';
+  const usageTag =
+    occupancyRatio > 0 ? ` · 真实窗口占用 ${Math.round(occupancyRatio * 100)}%` : '';
   const summarySections: string[] = [
-    `【Harness 自动上下文压缩 · 已归并较早 ${older.length} 条记录，保留最近 ${recent.length} 条原话】`
+    phaseTool
+      ? `【Harness 阶段边界自动压缩（${phaseLabel}${usageTag}）· 已归并较早 ${older.length} 条记录，保留最近 ${recent.length} 条原话】`
+      : `【Harness 自动上下文压缩${usageTag} · 已归并较早 ${older.length} 条记录，保留最近 ${recent.length} 条原话】`
   ];
   if (decisionBullets.length > 0) {
     summarySections.push(`### 已确认目标与关键决策\n${decisionBullets.slice(-10).join('\n')}`);
@@ -575,9 +758,18 @@ export async function applyHarnessContextTransform(
   if (contextBullets.length > 0) {
     summarySections.push(`### 较早对话脉络要点\n${contextBullets.slice(-8).join('\n')}`);
   }
-  summarySections.push('（请保持以上已确认结论、产出的资源与约束口径，继续处理下方最新对话）');
+  if (highWatermarkTriggered) {
+    guard.highWatermarkNotified = true;
+    guard.recordEvent('context_high_watermark_converge');
+    summarySections.push(buildHighWatermarkNote());
+  } else {
+    summarySections.push('（请保持以上已确认结论、产出的资源与约束口径，继续处理下方最新对话）');
+  }
 
-  guard.recordEvent('context_auto_compacted');
+  guard.recordEvent(phaseTool ? 'context_phase_compacted' : 'context_auto_compacted');
+  if (guard.lastTurnInputTokens > 0) {
+    guard.lastTurnInputTokens = Math.round(guard.lastTurnInputTokens * 0.5);
+  }
   const summaryMsg: AgentMessage = {
     role: 'user',
     content: summarySections.join('\n\n'),
@@ -819,6 +1011,230 @@ export function listRecentAgentRuns(
     )
     .all(tenantId, userId, limit) as unknown as RunRow[];
   return rows.map(mapRunRow);
+}
+
+// ============================================================================
+// Lightweight Privacy-Safe Skill Health Telemetry (No Prompt Text / Zero PII)
+// ============================================================================
+
+const SAFE_TELEMETRY_ID_RE = /^[A-Za-z0-9._:@/-]{1,96}$/;
+const VALID_TRIGGER_MODES = new Set<SkillTelemetryTriggerMode>([
+  'auto',
+  'manual_cmd',
+  'tool_load',
+  'ref_read'
+]);
+
+export function sanitizeTelemetryIdentifier(raw: string): string | null {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || trimmed.length > 96 || !SAFE_TELEMETRY_ID_RE.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+export interface SkillRunTelemetryInput {
+  tenantId: string;
+  runId: string;
+  skillSlug: string;
+  botSlug?: string;
+  triggerMode: SkillTelemetryTriggerMode;
+  outcome: 'done' | 'error' | 'aborted';
+  reworkTriggered?: boolean;
+  durationMs: number;
+}
+
+export function recordSkillRunTelemetry(
+  appDb: AppDatabase,
+  entries: SkillRunTelemetryInput[]
+): number {
+  if (!entries || entries.length === 0) return 0;
+  let inserted = 0;
+  const now = new Date().toISOString();
+  try {
+    const stmt = appDb.db.prepare(
+      `INSERT INTO skill_run_telemetry (
+        id, tenant_id, run_id, skill_slug, bot_slug, trigger_mode,
+        outcome, rework_triggered, duration_ms, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const item of entries) {
+      const safeSlug = sanitizeTelemetryIdentifier(item.skillSlug);
+      if (!safeSlug) continue;
+      const safeBot = item.botSlug ? sanitizeTelemetryIdentifier(item.botSlug) || '' : '';
+      const mode: SkillTelemetryTriggerMode = VALID_TRIGGER_MODES.has(item.triggerMode)
+        ? item.triggerMode
+        : 'auto';
+      const outcome =
+        item.outcome === 'error' || item.outcome === 'aborted' ? item.outcome : 'done';
+      const dur = Math.max(0, Math.round(Number(item.durationMs) || 0));
+      stmt.run(
+        newId('skt'),
+        item.tenantId,
+        item.runId,
+        safeSlug,
+        safeBot,
+        mode,
+        outcome,
+        item.reworkTriggered ? 1 : 0,
+        dur,
+        now
+      );
+      inserted += 1;
+    }
+  } catch {
+    // Best-effort telemetry: never block or fail a real agent run
+  }
+  return inserted;
+}
+
+export function getSkillHealthSummary(
+  appDb: AppDatabase,
+  tenantId: string,
+  opts?: {
+    days?: number;
+    catalogSkills?: Array<{ slug: string; label: string; domainLabel?: string }>;
+  }
+): AdminSkillHealthResponse {
+  const windowDays = Math.max(1, Math.min(365, Math.round(opts?.days ?? 30)));
+  const cutoffIso = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000).toISOString();
+
+  interface TelemetryRow {
+    skill_slug: string;
+    trigger_mode: string;
+    outcome: string;
+    rework_triggered: number;
+    duration_ms: number;
+    created_at: string;
+  }
+
+  const rows = appDb.db
+    .prepare(
+      `SELECT skill_slug, trigger_mode, outcome, rework_triggered, duration_ms, created_at
+       FROM skill_run_telemetry
+       WHERE tenant_id = ? AND created_at >= ?
+       ORDER BY created_at DESC`
+    )
+    .all(tenantId, cutoffIso) as unknown as TelemetryRow[];
+
+  const catalogMap = new Map<string, { label: string; domainLabel: string }>();
+  for (const sk of opts?.catalogSkills || []) {
+    catalogMap.set(sk.slug, { label: sk.label, domainLabel: sk.domainLabel || '' });
+  }
+
+  const aggMap = new Map<
+    string,
+    {
+      totalRuns: number;
+      successRuns: number;
+      errorRuns: number;
+      abortedRuns: number;
+      reworkRuns: number;
+      totalDurationMs: number;
+      triggerBreakdown: Record<SkillTelemetryTriggerMode, number>;
+      lastUsedAt: string | null;
+    }
+  >();
+
+  for (const r of rows) {
+    let acc = aggMap.get(r.skill_slug);
+    if (!acc) {
+      acc = {
+        totalRuns: 0,
+        successRuns: 0,
+        errorRuns: 0,
+        abortedRuns: 0,
+        reworkRuns: 0,
+        totalDurationMs: 0,
+        triggerBreakdown: { auto: 0, manual_cmd: 0, tool_load: 0, ref_read: 0 },
+        lastUsedAt: null
+      };
+      aggMap.set(r.skill_slug, acc);
+    }
+    acc.totalRuns += 1;
+    if (r.outcome === 'done') acc.successRuns += 1;
+    else if (r.outcome === 'error') acc.errorRuns += 1;
+    else acc.abortedRuns += 1;
+    if (r.rework_triggered) acc.reworkRuns += 1;
+    acc.totalDurationMs += Math.max(0, Number(r.duration_ms) || 0);
+    const mode: SkillTelemetryTriggerMode = VALID_TRIGGER_MODES.has(r.trigger_mode as SkillTelemetryTriggerMode)
+      ? (r.trigger_mode as SkillTelemetryTriggerMode)
+      : 'auto';
+    acc.triggerBreakdown[mode] += 1;
+    if (!acc.lastUsedAt || r.created_at > acc.lastUsedAt) {
+      acc.lastUsedAt = r.created_at;
+    }
+  }
+
+  const allSlugs = new Set<string>([...catalogMap.keys(), ...aggMap.keys()]);
+  const items: SkillHealthItemDTO[] = [];
+  let activeSkillCount = 0;
+  let unusedSkillCount = 0;
+  let watchSkillCount = 0;
+
+  for (const slug of allSlugs) {
+    const meta = catalogMap.get(slug);
+    const acc = aggMap.get(slug);
+    if (!acc || acc.totalRuns === 0) {
+      unusedSkillCount += 1;
+      items.push({
+        skillSlug: slug,
+        label: meta?.label || slug,
+        domainLabel: meta?.domainLabel || '',
+        totalRuns: 0,
+        successRuns: 0,
+        errorRuns: 0,
+        abortedRuns: 0,
+        reworkRuns: 0,
+        successRate: 0,
+        reworkRate: 0,
+        avgDurationMs: 0,
+        triggerBreakdown: { auto: 0, manual_cmd: 0, tool_load: 0, ref_read: 0 },
+        lastUsedAt: null,
+        status: 'unused'
+      });
+      continue;
+    }
+
+    activeSkillCount += 1;
+    const successRate = Number((acc.successRuns / acc.totalRuns).toFixed(4));
+    const reworkRate = Number((acc.reworkRuns / acc.totalRuns).toFixed(4));
+    const status: SkillHealthItemDTO['status'] =
+      acc.totalRuns >= 2 && (successRate < 0.75 || reworkRate >= 0.4) ? 'watch' : 'healthy';
+    if (status === 'watch') watchSkillCount += 1;
+
+    items.push({
+      skillSlug: slug,
+      label: meta?.label || slug,
+      domainLabel: meta?.domainLabel || '',
+      totalRuns: acc.totalRuns,
+      successRuns: acc.successRuns,
+      errorRuns: acc.errorRuns,
+      abortedRuns: acc.abortedRuns,
+      reworkRuns: acc.reworkRuns,
+      successRate,
+      reworkRate,
+      avgDurationMs: Math.round(acc.totalDurationMs / acc.totalRuns),
+      triggerBreakdown: acc.triggerBreakdown,
+      lastUsedAt: acc.lastUsedAt,
+      status
+    });
+  }
+
+  items.sort((a, b) => {
+    if (b.totalRuns !== a.totalRuns) return b.totalRuns - a.totalRuns;
+    return a.skillSlug.localeCompare(b.skillSlug);
+  });
+
+  return {
+    windowDays,
+    totalCatalogSkills: catalogMap.size || allSlugs.size,
+    activeSkillCount,
+    unusedSkillCount,
+    watchSkillCount,
+    totalSkillRuns: rows.length,
+    skills: items
+  };
 }
 
 // ============================================================================

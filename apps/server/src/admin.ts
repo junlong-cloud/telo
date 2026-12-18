@@ -13,6 +13,8 @@ import type {
 import type { AppDatabase } from './db.js';
 import type { AuthedRequest } from './auth.js';
 import { hashPassword, maskApiKey, newId } from './crypto.js';
+import { listSkillsForUser } from './catalog.js';
+import { getSkillHealthSummary } from './harness.js';
 
 interface GovernanceRow {
   tenant_id: string;
@@ -494,6 +496,17 @@ export function createAdminRouter(appDb: AppDatabase): Router {
 
     const updated = listSharedKbsForAdmin(appDb, admin.tenantId).find(k => k.id === req.params.id)!;
     res.json({ sharedKb: updated });
+  });
+
+  router.get('/admin/skills/health', (req: AuthedRequest, res) => {
+    const admin = req.authUser!;
+    const rawDays = Number(req.query.days ?? 30);
+    const days = Number.isFinite(rawDays) ? Math.max(1, Math.min(365, Math.round(rawDays))) : 30;
+    const catalogSkills = listSkillsForUser(appDb, admin.tenantId, admin.id)
+      .filter((s) => s.kind === 'skill')
+      .map((s) => ({ slug: s.slug, label: s.label, domainLabel: s.domainLabel || '' }));
+    const report = getSkillHealthSummary(appDb, admin.tenantId, { days, catalogSkills });
+    res.json(report);
   });
 
   return router;

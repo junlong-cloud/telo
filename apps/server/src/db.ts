@@ -20,7 +20,7 @@ export const DEFAULT_USER_SETTINGS: UserSettingsDTO = {
   transcriptDensity: 'comfortable',
   contextDisplay: 'remaining',
   defaultMode: 'agent',
-  defaultPermission: 'ask',
+  defaultPermission: 'accept-edits',
   defaultModel: 'deepseek-flash',
   thinkingLevel: 'default',
   globalInstructions: '',
@@ -29,7 +29,8 @@ export const DEFAULT_USER_SETTINGS: UserSettingsDTO = {
   preventScreenSleep: false,
   autoTitleModel: '',
   predictNextInput: false,
-  enhancePromptModel: ''
+  enhancePromptModel: '',
+  desktopCloseToTray: true
 };
 
 export interface AppDatabase {
@@ -541,6 +542,19 @@ export function initDatabase(options?: { dataDir?: string; repoRoot?: string }):
       finished_at TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS skill_run_telemetry (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      skill_slug TEXT NOT NULL,
+      bot_slug TEXT NOT NULL DEFAULT '',
+      trigger_mode TEXT NOT NULL DEFAULT 'auto',
+      outcome TEXT NOT NULL DEFAULT 'done',
+      rework_triggered INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS wiki_pages (
       id TEXT PRIMARY KEY,
       tenant_id TEXT NOT NULL,
@@ -700,6 +714,7 @@ export function initDatabase(options?: { dataDir?: string; repoRoot?: string }):
   addColumnSafe("ALTER TABLE project_files ADD COLUMN updater_name TEXT NOT NULL DEFAULT ''");
   addColumnSafe("ALTER TABLE channel_messages ADD COLUMN wiki_notices_json TEXT NOT NULL DEFAULT '[]'");
   addColumnSafe("ALTER TABLE chat_messages ADD COLUMN wiki_notices_json TEXT NOT NULL DEFAULT '[]'");
+  addColumnSafe("ALTER TABLE chat_messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'");
   addColumnSafe("ALTER TABLE bots ADD COLUMN avatar_config_json TEXT NOT NULL DEFAULT ''");
   const addedChannelPinned = addColumnSafe('ALTER TABLE chat_channels ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
   addColumnSafe('ALTER TABLE chat_channels ADD COLUMN pinned_at TEXT');
@@ -763,6 +778,8 @@ export function initDatabase(options?: { dataDir?: string; repoRoot?: string }):
       ON project_files (tenant_id, project_id, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_agent_runs_bot_lookup
       ON agent_runs (tenant_id, user_id, bot_id, started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_skill_telemetry_tenant_slug
+      ON skill_run_telemetry (tenant_id, skill_slug, created_at DESC);
   `);
 
   try {
@@ -855,6 +872,46 @@ export function initDatabase(options?: { dataDir?: string; repoRoot?: string }):
         }
       }
       db.prepare("INSERT OR IGNORE INTO schema_flags (flag, applied_at) VALUES ('v075_defaults', ?)").run(nowIso);
+    } catch {
+      // ignore migration failure
+    }
+  }
+  const migratedV017AcceptEdits = db
+    .prepare("SELECT flag FROM schema_flags WHERE flag = 'v017_default_accept_edits'")
+    .get();
+  if (!migratedV017AcceptEdits) {
+    try {
+      const rows = db.prepare('SELECT user_id, settings_json FROM user_settings').all() as Array<{
+        user_id: string;
+        settings_json: string;
+      }>;
+      const nowIso = new Date().toISOString();
+      for (const r of rows) {
+        try {
+          const parsed = JSON.parse(r.settings_json) as Record<string, unknown>;
+          let changed = false;
+          if (!parsed.defaultPermission || parsed.defaultPermission === 'ask') {
+            parsed.defaultPermission = 'accept-edits';
+            changed = true;
+          }
+          if (parsed.desktopCloseToTray === undefined) {
+            parsed.desktopCloseToTray = true;
+            changed = true;
+          }
+          if (changed) {
+            db.prepare('UPDATE user_settings SET settings_json = ?, updated_at = ? WHERE user_id = ?').run(
+              JSON.stringify(parsed),
+              nowIso,
+              r.user_id
+            );
+          }
+        } catch {
+          // ignore malformed row
+        }
+      }
+      db.prepare("INSERT OR IGNORE INTO schema_flags (flag, applied_at) VALUES ('v017_default_accept_edits', ?)").run(
+        nowIso
+      );
     } catch {
       // ignore migration failure
     }

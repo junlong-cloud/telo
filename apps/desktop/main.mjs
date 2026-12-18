@@ -18,7 +18,7 @@ import { createDesktopUpdater } from './updater.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const APP_VERSION = '0.16.0';
+const APP_VERSION = '0.17.0';
 const SMOKE_TEST = process.argv.includes('--smoke-test');
 const smokeReportArg = process.argv.find((a) => a.startsWith('--smoke-report='));
 const SMOKE_REPORT_PATH = smokeReportArg ? smokeReportArg.slice('--smoke-report='.length) : '';
@@ -114,7 +114,7 @@ function validateRemoteUrl(raw) {
 async function boot() {
   const bootStartMs = Date.now();
   const electron = await import('electron');
-  const { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, nativeTheme, shell } = electron;
+  const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeImage, nativeTheme, shell } = electron;
 
   app.setName('Telo');
   if (process.platform === 'win32') {
@@ -123,6 +123,8 @@ async function boot() {
 
   let mainWindow = null;
   let tray = null;
+  let isQuitting = false;
+  let trayHintShown = false;
   let serverProc = null;
   let serverLogStream = null;
   let serverBootErrors = [];
@@ -243,10 +245,18 @@ async function boot() {
       return;
     }
 
-    const logDir = path.join(userDataDir, 'logs');
-    fs.mkdirSync(logDir, { recursive: true });
-    serverLogStream = fs.createWriteStream(path.join(logDir, 'server.log'), { flags: 'a' });
-    serverLogStream.write(`\n--- Telo Desktop v${APP_VERSION} boot ${new Date().toISOString()} ---\n`);
+    try {
+      const logDir = path.join(userDataDir, 'logs');
+      fs.mkdirSync(logDir, { recursive: true });
+      const stream = fs.createWriteStream(path.join(logDir, 'server.log'), { flags: 'a' });
+      stream.on('error', () => {
+        if (serverLogStream === stream) serverLogStream = null;
+      });
+      serverLogStream = stream;
+      serverLogStream.write(`\n--- Telo Desktop v${APP_VERSION} boot ${new Date().toISOString()} ---\n`);
+    } catch {
+      serverLogStream = null;
+    }
 
     const childEnv = { ...process.env };
     delete childEnv.NODE_PATH;
@@ -390,6 +400,59 @@ async function boot() {
       return { ok: true };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : '同步主题失败' };
+    }
+  });
+
+  ipcMain.handle('telo:get-close-to-tray', async () => {
+    const cfg = readDesktopConfig(configPath);
+    return { closeToTray: cfg.closeToTray !== false };
+  });
+
+  ipcMain.handle('telo:set-close-to-tray', async (_ev, enabled) => {
+    try {
+      const nextVal = enabled !== false;
+      const nextCfg = {
+        ...readDesktopConfig(configPath),
+        closeToTray: nextVal
+      };
+      writeDesktopConfig(configPath, nextCfg);
+      return { ok: true, closeToTray: nextVal };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : '保存托盘设置失败' };
+    }
+  });
+
+  ipcMain.handle('telo:notify', async (_ev, payload) => {
+    try {
+      if (SMOKE_TEST || !Notification?.isSupported?.()) return { ok: false };
+      const title = String(payload?.title || 'Telo 工作台').slice(0, 80);
+      const body = String(payload?.body || '').slice(0, 180);
+      const force = Boolean(payload?.force);
+      const windowVisibleFocused = Boolean(
+        mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && mainWindow.isFocused()
+      );
+      if (windowVisibleFocused && !force) return { ok: false, skipped: 'focused' };
+
+      const notif = new Notification({
+        title,
+        body,
+        icon: pngIconPath || iconPath || undefined
+      });
+      notif.on('click', () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          if (mainWindow.isMinimized()) mainWindow.restore();
+          mainWindow.show();
+          mainWindow.focus();
+          mainWindow.webContents.send('telo:notification-click', {
+            channelId: payload?.channelId || null,
+            sessionId: payload?.sessionId || null
+          });
+        }
+      });
+      notif.show();
+      return { ok: true };
+    } catch {
+      return { ok: false };
     }
   });
 
@@ -639,15 +702,35 @@ async function boot() {
     return { action: 'deny' };
   });
 
-  mainWindow.on('close', () => {
+  mainWindow.on('close', (ev) => {
     if (SMOKE_TEST || !mainWindow) return;
     try {
       const bounds = mainWindow.getBounds();
+      const currentCfg = readDesktopConfig(configPath);
       const nextCfg = {
-        ...readDesktopConfig(configPath),
+        ...currentCfg,
         windowBounds: { width: bounds.width, height: bounds.height }
       };
       writeDesktopConfig(configPath, nextCfg);
+
+      const closeToTray = currentCfg.closeToTray !== false;
+      if (!isQuitting && closeToTray && tray) {
+        ev.preventDefault();
+        mainWindow.hide();
+        if (!trayHintShown && Notification?.isSupported?.()) {
+          trayHintShown = true;
+          try {
+            const hint = new Notification({
+              title: 'Telo 已收进系统托盘',
+              body: '后台任务会继续执行，双击右下角托盘图标可随时回到工作台。',
+              icon: pngIconPath || iconPath || undefined
+            });
+            hint.show();
+          } catch {
+            // ignore hint notification errors
+          }
+        }
+      }
     } catch {
       // ignore window state write errors
     }
@@ -692,7 +775,10 @@ async function boot() {
           { type: 'separator' },
           {
             label: '退出 Telo',
-            click: () => app.quit()
+            click: () => {
+              isQuitting = true;
+              app.quit();
+            }
           }
         ])
       );
@@ -807,10 +893,14 @@ async function boot() {
   }
 
   app.on('window-all-closed', () => {
-    app.quit();
+    const closeToTray = readDesktopConfig(configPath).closeToTray !== false;
+    if (SMOKE_TEST || isQuitting || !closeToTray || !tray) {
+      app.quit();
+    }
   });
 
   app.on('before-quit', () => {
+    isQuitting = true;
     stopEmbeddedServer();
     if (tray) {
       tray.destroy();

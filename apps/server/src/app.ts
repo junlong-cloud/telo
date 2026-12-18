@@ -24,6 +24,7 @@ import { createChannelsRouter } from './channels.js';
 import { createLibraryRouter } from './library.js';
 import { cleanupInterruptedRuns, getRuntimeCapabilities } from './harness.js';
 import { PiRuntimeManager } from './pi-runtime.js';
+import { BackgroundRunManager } from './run-manager.js';
 import { createSessionsRouter } from './sessions.js';
 import { BrowserEngineManager, createBrowserRouter } from './browser-engine.js';
 
@@ -36,6 +37,7 @@ export interface ServerBundle {
   app: express.Express;
   appDb: AppDatabase;
   runtime: PiRuntimeManager;
+  runManager: BackgroundRunManager;
   browserEngine: BrowserEngineManager;
   close(): void;
 }
@@ -51,6 +53,7 @@ export function createServer(options?: CreateServerOptions): ServerBundle {
     profilesDir: path.join(appDb.dataDir, 'browser-profiles')
   });
   const runtime = new PiRuntimeManager(appDb, browserEngine);
+  const runManager = new BackgroundRunManager();
   const scheduler = startSchedulerLoop(appDb, runtime);
   const wechatManager = new WeChatILinkManager(appDb, runtime);
   wechatManager.resumeAllConnectedBots();
@@ -71,7 +74,7 @@ export function createServer(options?: CreateServerOptions): ServerBundle {
     const body: HealthResponse = {
       ok: true,
       brand: 'Telo',
-      version: '0.16.0',
+      version: '0.17.0',
       piEngine: '@earendil-works/pi-agent-core@1.8.0',
       runtimeTarget: capabilities.target,
       capabilities,
@@ -99,8 +102,8 @@ export function createServer(options?: CreateServerOptions): ServerBundle {
   apiRouter.use(createPluginsRouter(appDb));
   apiRouter.use(createConnectorsRouter(appDb));
   apiRouter.use(createBotsRouter(appDb));
-  apiRouter.use(createChannelsRouter(appDb, runtime));
-  apiRouter.use(createSessionsRouter(appDb, runtime));
+  apiRouter.use(createChannelsRouter(appDb, runtime, runManager));
+  apiRouter.use(createSessionsRouter(appDb, runtime, runManager));
   apiRouter.use(createBrowserRouter(browserEngine, appDb));
   app.use('/api', apiRouter);
 
@@ -207,8 +210,10 @@ export function createServer(options?: CreateServerOptions): ServerBundle {
     app,
     appDb,
     runtime,
+    runManager,
     browserEngine,
     close() {
+      runManager.closeAll();
       void browserEngine.closeAll();
       wechatManager.stopAll();
       scheduler.stop();

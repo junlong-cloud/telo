@@ -50,12 +50,14 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import { isDesktopApp, openNativePath, showNativeItemInFolder } from '../utils/desktop';
+import { findMatchingProjectFile } from '../utils/deliverables';
 import { formatBytes, formatRelativeTime, isImageFile, isMarkdownFile } from '../utils/format';
 import { renderMarkdown } from '../utils/markdown';
 import { FileTypeIcon } from './FileTypeIcon';
 import { InlineDocumentWorkspace } from './InlineDocumentWorkspace';
 import { KbCitationPane } from './KbCitationPane';
 import { PptxPreviewPane } from './PptxPreviewPane';
+import { UnifiedFilePreview } from './UnifiedFilePreview';
 import { SidebarBrowserPane } from './SidebarBrowserPane';
 
 interface FileManagerPanelProps {
@@ -250,51 +252,21 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
 
   useEffect(() => {
     if (!tabRequestTick || !requestedTab) return;
+    if (
+      requestedTab === 'files' &&
+      requestedFile &&
+      requestedFile.tick > lastHandledRequestedFileTickRef.current &&
+      project &&
+      project.id === requestedFile.projectId
+    ) {
+      return;
+    }
     setActiveTab(requestedTab);
     if (requestedTab === 'browser' || requestedTab === 'citation') {
       setWidth((w) => (w < 460 ? 480 : w));
     }
-  }, [tabRequestTick, requestedTab]);
+  }, [tabRequestTick, requestedTab, requestedFile, project]);
 
-  useEffect(() => {
-    if (!requestedFile || requestedFile.tick <= lastHandledRequestedFileTickRef.current) return;
-    if (!project || project.id !== requestedFile.projectId) return;
-    const matched = files.find(
-      (f) =>
-        (requestedFile.fileId && f.id === requestedFile.fileId) ||
-        (requestedFile.fileName && f.name === requestedFile.fileName)
-    );
-    if (!matched) return;
-    lastHandledRequestedFileTickRef.current = requestedFile.tick;
-    const ext = (matched.ext || '').toLowerCase().replace(/^\./, '');
-    if (ext === 'html' || ext === 'htm' || /\.html?$/i.test(matched.name)) {
-      setActiveTab('browser');
-      setWidth((w) => (w < 500 ? 520 : w));
-      setRequestedHtmlFile({ projectId: project.id, fileId: matched.id, tick: Date.now() });
-    } else {
-      setOpenFileIds((prev) => (prev.includes(matched.id) ? prev : [...prev, matched.id]));
-      setActiveTab(matched.id);
-      setMdMode('preview');
-      setPendingDraft(null);
-      setImgTool('none');
-      if (matched.ext.toUpperCase() === 'PPTX') {
-        setWidth((w) => (w < 460 ? 480 : w));
-      }
-      setLoadingPreviewId(matched.id);
-      setPreviewError(null);
-      void api
-        .getProjectFilePreview(project.id, matched.id)
-        .then((res) => {
-          setPreviewCache((prev) => ({ ...prev, [matched.id]: res }));
-        })
-        .catch((err) => {
-          setPreviewError(err instanceof ApiError ? err.message : '加载文件预览失败');
-        })
-        .finally(() => {
-          setLoadingPreviewId((cur) => (cur === matched.id ? null : cur));
-        });
-    }
-  }, [requestedFile, project, files]);
   const [openFileIds, setOpenFileIds] = useState<string[]>([]);
   const [previewCache, setPreviewCache] = useState<Record<string, ProjectFilePreviewResponse>>({});
   const [loadingPreviewId, setLoadingPreviewId] = useState<string | null>(null);
@@ -402,6 +374,43 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
       setActiveTab('files');
     }
   }, [files, activeTab]);
+
+  // Open requested file AFTER project-switch reset & prune effects so switching project + opening file never races
+  useEffect(() => {
+    if (!requestedFile || requestedFile.tick <= lastHandledRequestedFileTickRef.current) return;
+    if (!project || project.id !== requestedFile.projectId) return;
+    const matched =
+      (requestedFile.fileId ? files.find((f) => f.id === requestedFile.fileId) : undefined) ||
+      (requestedFile.fileName ? findMatchingProjectFile(files, requestedFile.fileName) : undefined);
+    if (!matched) return;
+    lastHandledRequestedFileTickRef.current = requestedFile.tick;
+    const ext = (matched.ext || '').toLowerCase().replace(/^\./, '');
+    if (ext === 'html' || ext === 'htm' || /\.html?$/i.test(matched.name)) {
+      setActiveTab('browser');
+      setWidth((w) => (w < 500 ? 520 : w));
+      setRequestedHtmlFile({ projectId: project.id, fileId: matched.id, tick: Date.now() });
+    } else {
+      setOpenFileIds((prev) => (prev.includes(matched.id) ? prev : [...prev, matched.id]));
+      setActiveTab(matched.id);
+      setMdMode('preview');
+      setPendingDraft(null);
+      setImgTool('none');
+      setWidth((w) => (w < 460 ? 480 : w));
+      setLoadingPreviewId(matched.id);
+      setPreviewError(null);
+      void api
+        .getProjectFilePreview(project.id, matched.id)
+        .then((res) => {
+          setPreviewCache((prev) => ({ ...prev, [matched.id]: res }));
+        })
+        .catch((err) => {
+          setPreviewError(err instanceof ApiError ? err.message : '加载文件预览失败');
+        })
+        .finally(() => {
+          setLoadingPreviewId((cur) => (cur === matched.id ? null : cur));
+        });
+    }
+  }, [requestedFile, project, files]);
 
   // Close deposit popover on outside click
   useEffect(() => {
@@ -1484,6 +1493,11 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
                 downloadUrl={api.getProjectFileDownloadUrl(project.id, currentFile.id)}
                 refreshTick={refreshTick}
                 compact
+                editable
+                onDeckEdited={() => {
+                  void onRefreshFiles();
+                  void loadAnnotationsAndSnapshots(project.id);
+                }}
                 onRequestEditSlide={({ fileName, slideIndex, slideTitle }) => {
                   const editHint = `请局部修改项目演示文稿「${fileName}」第 ${slideIndex} 页（标题：${slideTitle}），保持其他页面不变，修改意见：`;
                   if (onSuggestPrompt) {
@@ -1593,6 +1607,51 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
                   </svg>
                 </div>
               </div>
+            ) : currentPreview?.kind === 'pdf' ||
+              (currentPreview?.kind === 'table' && Boolean(currentPreview.spreadsheet)) ||
+              (currentPreview?.kind === 'docx' && Boolean(currentPreview.docxPreview)) ? (
+              <UnifiedFilePreview
+                preview={currentPreview}
+                projectId={project.id}
+                fileId={currentFile.id}
+                fileName={currentFile.name}
+                compact
+                refreshTick={refreshTick}
+                onOpenNative={desktopMode ? () => void handleOpenFileNatively(currentFile) : undefined}
+                onPreviewMutated={(nextSheet) => {
+                  if (nextSheet) {
+                    setPreviewCache((prev) => ({
+                      ...prev,
+                      [currentFile.id]: { ...currentPreview, spreadsheet: nextSheet }
+                    }));
+                  }
+                  void onRefreshFiles();
+                  void loadAnnotationsAndSnapshots(project.id);
+                }}
+                onReloadSheet={async (sheetIdx, offset) => {
+                  const next = await api.getProjectFilePreview(project.id, currentFile.id, {
+                    sheet: sheetIdx,
+                    offset,
+                    limit: 100
+                  });
+                  setPreviewCache((prev) => ({ ...prev, [currentFile.id]: next }));
+                }}
+                onRequestPatchDocx={({ fileName, blockIndex, sectionTitle, excerpt, instruction }) => {
+                  const secHint = sectionTitle ? `（章节「${sectionTitle}」）` : '';
+                  const prompt = `请调用 patch_docx_section 局部修改项目文档「${fileName}」的第 ${blockIndex} 块${secHint}（原句参考：「${excerpt}」），保持其他章节与表格原样，修改要求：${instruction}`;
+                  if (onSuggestPrompt) {
+                    onSuggestPrompt(prompt);
+                  } else {
+                    setPendingDraft({
+                      mode: 'text',
+                      anchor: { quote: excerpt || sectionTitle || fileName },
+                      label: `Word 第 ${blockIndex + 1} 块：${sectionTitle || fileName}`
+                    });
+                    setDraftComment(instruction);
+                  }
+                }}
+                onToast={(msg, isErr) => onNotify(msg, isErr ? 'error' : 'info')}
+              />
             ) : currentPreview?.kind === 'table' && currentPreview.table ? (
               /* TABLE PREVIEW (CSV / XLSX) + CELL COMMENTING */
               <div className="fm-multimodal-stage">

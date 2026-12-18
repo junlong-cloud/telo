@@ -2,6 +2,7 @@ import path from 'node:path';
 import * as XLSXNamespace from 'xlsx';
 import WordExtractorModule from 'word-extractor';
 import { extractText as extractPdfPagesWithUnpdf, getDocumentProxy } from 'unpdf';
+import type { DocxBlockDTO, DocxPreviewDTO, DocxRunDTO, SpreadsheetPreviewDTO, SpreadsheetRowDTO } from '@teachcub/shared';
 import { formatPptxOutlineText, parsePptxBuffer, readZipArchive } from './pptx-studio.js';
 
 // Handle CJS/ESM interop cleanly in both tsx/Node and single-file esbuild bundles
@@ -133,12 +134,19 @@ function extractWordParagraphText(pXml: string): string {
   return pieces.join('').replace(/[ \t]+\n/g, '\n').trim();
 }
 
+export interface DocxBodyBlockSlice {
+  kind: 'p' | 'tbl';
+  xml: string;
+  start: number;
+  end: number;
+}
+
 /**
  * Finds top-level <w:p> and <w:tbl> elements inside a container XML fragment in exact document order
- * (properly handles nested tables inside cells without splitting prematurely).
+ * with character offsets (properly handles nested tables inside cells without splitting prematurely).
  */
-function splitDocxBodyBlocks(bodyXml: string): Array<{ kind: 'p' | 'tbl'; xml: string }> {
-  const blocks: Array<{ kind: 'p' | 'tbl'; xml: string }> = [];
+export function splitDocxBodyBlocksWithRanges(bodyXml: string): DocxBodyBlockSlice[] {
+  const blocks: DocxBodyBlockSlice[] = [];
   const tagRe = /<(\/?)w:(p|tbl)(?=[\s/>])[^>]*>/g;
   let tblDepth = 0;
   let tblStart = -1;
@@ -158,7 +166,8 @@ function splitDocxBodyBlocks(bodyXml: string): Array<{ kind: 'p' | 'tbl'; xml: s
       } else if (tblDepth > 0) {
         tblDepth -= 1;
         if (tblDepth === 0 && tblStart >= 0) {
-          blocks.push({ kind: 'tbl', xml: bodyXml.slice(tblStart, m.index + m[0].length) });
+          const end = m.index + m[0].length;
+          blocks.push({ kind: 'tbl', xml: bodyXml.slice(tblStart, end), start: tblStart, end });
           tblStart = -1;
         }
       }
@@ -166,12 +175,17 @@ function splitDocxBodyBlocks(bodyXml: string): Array<{ kind: 'p' | 'tbl'; xml: s
       if (!isClose) {
         if (pStart < 0) pStart = m.index;
       } else if (pStart >= 0) {
-        blocks.push({ kind: 'p', xml: bodyXml.slice(pStart, m.index + m[0].length) });
+        const end = m.index + m[0].length;
+        blocks.push({ kind: 'p', xml: bodyXml.slice(pStart, end), start: pStart, end });
         pStart = -1;
       }
     }
   }
   return blocks;
+}
+
+function splitDocxBodyBlocks(bodyXml: string): Array<{ kind: 'p' | 'tbl'; xml: string }> {
+  return splitDocxBodyBlocksWithRanges(bodyXml).map(({ kind, xml }) => ({ kind, xml }));
 }
 
 function extractDirectXmlChildren(parentXml: string, tagName: string): string[] {
@@ -285,6 +299,181 @@ export function extractDocxText(buffer: Buffer): string {
   }
 }
 
+function detectWordHeadingLevel(pXml: string, plainText: string): number | null {
+  const pPrMatch = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/.exec(pXml);
+  const pPr = pPrMatch ? pPrMatch[1]! : '';
+  const styleMatch = /<w:pStyle\b[^>]*w:val="([^"]+)"/.exec(pPr);
+  const styleVal = (styleMatch?.[1] || '').trim();
+  if (styleVal) {
+    if (/^(?:Title|DocumentTitle|Subtitle)$/i.test(styleVal)) return 1;
+    const hMatch = /(?:Heading|标题|Head|TOC)[^\d]*([1-4])/i.exec(styleVal);
+    if (hMatch) return Math.min(4, Math.max(1, Number(hMatch[1])));
+    const numOnly = /^([1-4])$/.exec(styleVal);
+    if (numOnly) return Number(numOnly[1]);
+  }
+  const outlineMatch = /<w:outlineLvl\b[^>]*w:val="(\d+)"/.exec(pPr);
+  if (outlineMatch) {
+    const lvl = Number(outlineMatch[1]) + 1;
+    if (lvl >= 1 && lvl <= 4) return lvl;
+  }
+  if (plainText.length >= 2 && plainText.length <= 42 && !/[。；！？]$/.test(plainText)) {
+    const szMatch = /<w:sz\b[^>]*w:val="(\d+)"/.exec(pXml);
+    const halfPts = szMatch ? Number(szMatch[1]) : 0;
+    const hasBold = /<w:b(?:\s|\/|>)/.test(pXml) && !/<w:b\b[^>]*w:val="(?:0|false)"/.test(pXml);
+    if (halfPts >= 32) return 1;
+    if (halfPts >= 28 && hasBold) return 2;
+    if (/^(?:第[一二三四五六七八九十百\d]+[章节部分条]|[一二三四五六七八九十]+、|\d+\.\d*\s+\S)/.test(plainText) && hasBold) {
+      return /^第|\s*[一二三四五六七八九十]+、/.test(plainText) ? 2 : 3;
+    }
+  }
+  return null;
+}
+
+function extractWordRuns(pXml: string): DocxRunDTO[] {
+  const runs: DocxRunDTO[] = [];
+  const runMatches = pXml.matchAll(/<w:r(?:\s[^>]*)?>([\s\S]*?)<\/w:r>/g);
+  for (const rm of runMatches) {
+    const rXml = rm[1] || '';
+    const rPrMatch = /<w:rPr\b[^>]*>([\s\S]*?)<\/w:rPr>/.exec(rXml);
+    const rPr = rPrMatch ? rPrMatch[1]! : '';
+    const bold = /<w:b(?:\s|\/|>)/.test(rPr) && !/<w:b\b[^>]*w:val="(?:0|false)"/.test(rPr);
+    const italic = /<w:i(?:\s|\/|>)/.test(rPr) && !/<w:i\b[^>]*w:val="(?:0|false)"/.test(rPr);
+
+    const normalized = rXml
+      .replace(/<w:tab\b[^>]*\/>/g, '\t')
+      .replace(/<w:(?:br|cr)\b[^>]*\/>/g, '\n');
+    const parts: string[] = [];
+    for (const tm of normalized.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>|\n|\t/g)) {
+      if (tm[0] === '\n' || tm[0] === '\t') {
+        parts.push(tm[0]);
+      } else if (tm[1]) {
+        parts.push(decodeXmlEntities(tm[1]));
+      }
+    }
+    const text = parts.join('');
+    if (!text) continue;
+    const prev = runs[runs.length - 1];
+    if (prev && Boolean(prev.bold) === bold && Boolean(prev.italic) === italic) {
+      prev.text += text;
+    } else {
+      runs.push({ text, ...(bold ? { bold: true } : {}), ...(italic ? { italic: true } : {}) });
+    }
+  }
+  return runs;
+}
+
+function extractWordTableStructured(tblXml: string): { headers: string[]; rows: string[][] } | null {
+  const trList = extractDirectXmlChildren(tblXml, 'tr');
+  const matrix: string[][] = [];
+  for (const trXml of trList) {
+    const tcList = extractDirectXmlChildren(trXml, 'tc');
+    const rowCells: string[] = [];
+    for (const tcXml of tcList) {
+      const paras: string[] = [];
+      for (const pm of tcXml.matchAll(/<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>/g)) {
+        const pt = extractWordParagraphText(pm[0]);
+        if (pt) paras.push(pt);
+      }
+      rowCells.push(paras.join(' / '));
+    }
+    if (rowCells.some(Boolean)) {
+      matrix.push(rowCells);
+    }
+  }
+  if (matrix.length === 0) return null;
+  const colCount = Math.min(30, Math.max(...matrix.map((r) => r.length)));
+  const norm = (r: string[]) => Array.from({ length: colCount }, (_, i) => r[i] || '');
+  return {
+    headers: norm(matrix[0]!),
+    rows: matrix.slice(1, 200).map(norm)
+  };
+}
+
+export function extractDocxStructuredPreview(buffer: Buffer, maxBlocks = 260): DocxPreviewDTO | null {
+  try {
+    const entries = readZipArchive(buffer);
+    const docEntry = entries.get('word/document.xml');
+    if (!docEntry) return null;
+    const xml = docEntry.toString('utf8');
+    const bodyMatch = xml.match(/<w:body[^>]*>([\s\S]*)<\/w:body>/);
+    const bodyXml = bodyMatch ? bodyMatch[1]! : xml;
+    const slices = splitDocxBodyBlocksWithRanges(bodyXml);
+
+    const blocks: DocxBlockDTO[] = [];
+    const headings: Array<{ blockIndex: number; level: number; text: string }> = [];
+    let currentSection = '';
+    let docTitle = '';
+    let nonEmptyTotal = 0;
+
+    for (let idx = 0; idx < slices.length; idx++) {
+      const slice = slices[idx]!;
+      if (slice.kind === 'p') {
+        const text = extractWordParagraphText(slice.xml);
+        if (!text) continue;
+        nonEmptyTotal += 1;
+        const level = detectWordHeadingLevel(slice.xml, text);
+        const isList = /<w:numPr\b/.test(slice.xml) || /^[•·▪◦\-*]\s+/.test(text);
+        if (level) {
+          if (!docTitle && level === 1) docTitle = text;
+          currentSection = text;
+          headings.push({ blockIndex: idx, level, text });
+          if (blocks.length < maxBlocks) {
+            blocks.push({
+              id: `blk-${idx}`,
+              blockIndex: idx,
+              kind: 'heading',
+              level,
+              text,
+              sectionTitle: text
+            });
+          }
+        } else if (blocks.length < maxBlocks) {
+          const runs = extractWordRuns(slice.xml);
+          const cleanText = isList ? text.replace(/^[•·▪◦\-*]\s+/, '') : text;
+          const cleanRuns =
+            isList && runs.length > 0
+              ? runs
+                  .map((r, rIdx) => (rIdx === 0 ? { ...r, text: r.text.replace(/^[•·▪◦\-*]\s+/, '') } : r))
+                  .filter((r) => r.text.length > 0)
+              : runs;
+          blocks.push({
+            id: `blk-${idx}`,
+            blockIndex: idx,
+            kind: isList ? 'list_item' : 'paragraph',
+            text: cleanText,
+            runs: cleanRuns.length > 0 ? cleanRuns : [{ text: cleanText }],
+            sectionTitle: currentSection || undefined
+          });
+        }
+      } else {
+        const tbl = extractWordTableStructured(slice.xml);
+        if (!tbl) continue;
+        nonEmptyTotal += 1;
+        if (blocks.length < maxBlocks) {
+          blocks.push({
+            id: `blk-${idx}`,
+            blockIndex: idx,
+            kind: 'table',
+            table: tbl,
+            sectionTitle: currentSection || undefined
+          });
+        }
+      }
+    }
+
+    if (blocks.length === 0) return null;
+    return {
+      title: docTitle || headings[0]?.text || '',
+      headings,
+      blocks,
+      totalBlocks: nonEmptyTotal,
+      truncated: nonEmptyTotal > blocks.length
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function extractDocLegacyTextAsync(buffer: Buffer): Promise<string> {
   if (!buffer || buffer.byteLength === 0) return '';
   try {
@@ -356,35 +545,129 @@ export function extractSpreadsheetPreview(
   buffer: Buffer,
   maxRows = 200
 ): { headers: string[]; rows: string[][] } {
-  if (!buffer || buffer.byteLength === 0) return { headers: [], rows: [] };
+  const full = extractSpreadsheetFullPreview(buffer, { offset: 0, limit: maxRows, editable: false });
+  if (!full || full.sheet.rows.length === 0) return { headers: [], rows: [] };
+  const firstRow = full.sheet.rows[0]!;
+  return {
+    headers: firstRow.cells.map((c) => c.value),
+    rows: full.sheet.rows.slice(1).map((r) => r.cells.map((c) => c.value))
+  };
+}
+
+function colIndexToLetter(col1Based: number): string {
+  let n = col1Based;
+  let out = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out || 'A';
+}
+
+export function extractSpreadsheetFullPreview(
+  buffer: Buffer,
+  opts?: { sheet?: string | number; offset?: number; limit?: number; editable?: boolean }
+): SpreadsheetPreviewDTO | null {
+  if (!buffer || buffer.byteLength === 0) return null;
   try {
     const wb = XLSX.read(buffer, {
       type: 'buffer',
       cellHTML: false,
       cellStyles: false,
-      cellFormula: false
+      cellFormula: true,
+      cellNF: true
     });
-    const firstSheetName = wb.SheetNames[0];
-    if (!firstSheetName) return { headers: [], rows: [] };
-    const sheet = wb.Sheets[firstSheetName];
-    if (!sheet) return { headers: [], rows: [] };
-    const rawRows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
-      header: 1,
-      defval: '',
-      blankrows: false
-    });
-    const matrix: string[][] = [];
-    for (const r of rawRows) {
-      if (matrix.length >= maxRows) break;
-      if (!Array.isArray(r)) continue;
-      const cells = r.slice(0, 40).map((cell) => (cell === null || cell === undefined ? '' : String(cell).trim()));
-      while (cells.length > 0 && !cells[cells.length - 1]) cells.pop();
-      if (cells.some(Boolean)) matrix.push(cells);
+    const sheetNames = wb.SheetNames || [];
+    if (sheetNames.length === 0) return null;
+
+    let activeIdx = 0;
+    if (typeof opts?.sheet === 'number' && Number.isFinite(opts.sheet)) {
+      activeIdx = Math.max(0, Math.min(sheetNames.length - 1, Math.trunc(opts.sheet)));
+    } else if (typeof opts?.sheet === 'string' && opts.sheet.trim()) {
+      const trimmed = opts.sheet.trim();
+      const byName = sheetNames.indexOf(trimmed);
+      if (byName >= 0) {
+        activeIdx = byName;
+      } else if (/^\d+$/.test(trimmed)) {
+        activeIdx = Math.max(0, Math.min(sheetNames.length - 1, Number(trimmed)));
+      }
     }
-    if (matrix.length === 0) return { headers: [], rows: [] };
-    return { headers: matrix[0]!, rows: matrix.slice(1) };
+
+    const activeSheetName = sheetNames[activeIdx]!;
+    const ws = wb.Sheets[activeSheetName];
+    if (!ws) return null;
+
+    const refStr = ws['!ref'];
+    const range = refStr ? XLSX.utils.decode_range(refStr) : { s: { r: 0, c: 0 }, e: { r: 0, c: 0 } };
+    const totalRows = Math.max(0, range.e.r - range.s.r + 1);
+    const totalCols = Math.min(50, Math.max(1, range.e.c - range.s.c + 1));
+
+    const offsetRow = Math.max(0, Math.trunc(opts?.offset ?? 0));
+    const limitRows = Math.max(1, Math.min(300, Math.trunc(opts?.limit ?? 100)));
+    const startR = range.s.r + offsetRow;
+    const endR = Math.min(range.e.r, startR + limitRows - 1);
+    const editable = Boolean(opts?.editable);
+
+    const headers: string[] = [];
+    for (let c = range.s.c; c < range.s.c + totalCols; c++) {
+      headers.push(colIndexToLetter(c + 1));
+    }
+
+    const rows: SpreadsheetRowDTO[] = [];
+    if (totalRows > 0 && startR <= range.e.r) {
+      for (let r = startR; r <= endR; r++) {
+        const cells: SpreadsheetRowDTO['cells'] = [];
+        for (let c = range.s.c; c < range.s.c + totalCols; c++) {
+          const ref = XLSX.utils.encode_cell({ r, c });
+          const cellObj = ws[ref] as XLSXNamespace.CellObject | undefined;
+          let value = '';
+          let formula: string | undefined;
+          if (cellObj) {
+            if (typeof cellObj.f === 'string' && cellObj.f.trim()) {
+              formula = `=${cellObj.f.trim()}`;
+            }
+            if (cellObj.w !== undefined && cellObj.w !== null && String(cellObj.w) !== '') {
+              value = String(cellObj.w);
+            } else if (cellObj.v !== undefined && cellObj.v !== null) {
+              value = String(cellObj.v);
+            } else if (formula) {
+              value = formula;
+            }
+          }
+          cells.push({
+            col: c + 1,
+            ref,
+            value,
+            ...(formula ? { formula } : {}),
+            editable
+          });
+        }
+        rows.push({
+          rowNumber: r + 1,
+          cells
+        });
+      }
+    }
+
+    return {
+      sheetNames,
+      activeSheetIndex: activeIdx,
+      activeSheetName,
+      editable,
+      sheet: {
+        name: activeSheetName,
+        index: activeIdx,
+        totalRows,
+        totalCols,
+        offsetRow,
+        limitRows,
+        headers,
+        rows
+      }
+    };
   } catch {
-    return { headers: [], rows: [] };
+    return null;
   }
 }
 

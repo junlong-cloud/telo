@@ -4,6 +4,7 @@ import type {
   KnowledgeBaseDTO,
   LibraryArtifactDTO,
   ProjectDTO,
+  ProjectFilePreviewResponse,
   UserDTO
 } from '@teachcub/shared';
 import {
@@ -30,6 +31,7 @@ import { formatBytes, formatRelativeTime } from '../utils/format';
 import { FileTypeIcon, isImageExt } from './FileTypeIcon';
 import { InlineDocumentWorkspace } from './InlineDocumentWorkspace';
 import { PptxPreviewPane } from './PptxPreviewPane';
+import { UnifiedFilePreview } from './UnifiedFilePreview';
 
 type FilesViewMode = 'recent' | 'all' | 'messages' | 'chat' | 'upload' | 'project';
 
@@ -77,6 +79,7 @@ export const FilesPage: React.FC<FilesPageProps> = ({
 
   // Inline file detail view (replaces modal!)
   const [previewArtifact, setPreviewArtifact] = useState<LibraryArtifactDTO | null>(null);
+  const [previewData, setPreviewData] = useState<ProjectFilePreviewResponse | null>(null);
   const [previewText, setPreviewText] = useState<string | null>(null);
   const [previewEditable, setPreviewEditable] = useState(false);
   const [loadingPreview, setLoadingPreview] = useState(false);
@@ -164,6 +167,7 @@ export const FilesPage: React.FC<FilesPageProps> = ({
 
   const handlePreview = async (art: LibraryArtifactDTO) => {
     setPreviewArtifact(art);
+    setPreviewData(null);
     setPreviewText(null);
     const cleanExt = art.ext.replace(/^\./, '').toLowerCase();
     const canEdit = ['md', 'markdown', 'txt', 'json', 'html', 'htm', 'csv', 'yaml', 'yml', 'ts', 'js', 'py', 'css'].includes(cleanExt);
@@ -172,16 +176,20 @@ export const FilesPage: React.FC<FilesPageProps> = ({
     setLoadingPreview(true);
     try {
       const res = await api.getProjectFilePreview(art.projectId, art.id);
+      setPreviewData(res);
       if (res.kind === 'markdown' || res.kind === 'text' || res.kind === 'docx') {
         setPreviewText(res.content || '');
         if (res.kind === 'docx') setPreviewEditable(false);
+      } else if (res.kind === 'pdf') {
+        setPreviewEditable(false);
+        setPreviewText(res.content || '');
       } else if (res.kind === 'table' && res.table?.headers) {
         if (cleanExt === 'csv') {
           setPreviewText(res.content || '');
         } else {
           setPreviewEditable(false);
           const hdr = `| ${res.table.headers.join(' | ')} |\n| ${res.table.headers.map(() => '---').join(' | ')} |`;
-          const rows = (res.table.rows || []).slice(0, 30).map((r: string[]) => `| ${r.join(' | ')} |`).join('\n');
+          const rows = (res.table.rows || []).map((r: string[]) => `| ${r.join(' | ')} |`).join('\n');
           setPreviewText(`${hdr}\n${rows}`);
         }
       } else {
@@ -417,8 +425,13 @@ export const FilesPage: React.FC<FilesPageProps> = ({
               fileId={previewArtifact.id}
               fileName={previewArtifact.name}
               downloadUrl={previewArtifact.downloadUrl}
+              editable
               backLabel="返回文件列表"
-              onBack={() => setPreviewArtifact(null)}
+              onBack={() => {
+                setPreviewArtifact(null);
+                setPreviewData(null);
+              }}
+              onDeckEdited={() => void loadArtifacts()}
               onRequestEditSlide={({ fileName, slideIndex, slideTitle }) => {
                 const prompt = `请局部修改项目演示文稿「${fileName}」（所属项目：${previewArtifact.projectName}）第 ${slideIndex} 页（标题：${slideTitle}），保持其他页面不变，修改意见：`;
                 onAddArtifactToChat(previewArtifact, prompt);
@@ -444,6 +457,96 @@ export const FilesPage: React.FC<FilesPageProps> = ({
                 </>
               }
             />
+          ) : previewData &&
+            (previewData.kind === 'pdf' ||
+              Boolean(previewData.spreadsheet) ||
+              Boolean(previewData.docxPreview)) ? (
+            <div className="ufp-page-shell">
+              <div className="ufp-page-head">
+                <div className="ufp-page-head-left">
+                  <button
+                    type="button"
+                    className="btn xs ghost"
+                    onClick={() => {
+                      setPreviewArtifact(null);
+                      setPreviewData(null);
+                    }}
+                  >
+                    ← 返回文件列表
+                  </button>
+                  <div className="ufp-page-title-block">
+                    <span className="ufp-page-title">{previewArtifact.name}</span>
+                    <span className="ufp-page-sub">
+                      {previewArtifact.categoryLabel} · {previewArtifact.projectName} · {formatBytes(previewArtifact.sizeBytes)}
+                    </span>
+                  </div>
+                </div>
+                <div className="ufp-page-head-actions">
+                  <button
+                    type="button"
+                    className="btn xs"
+                    onClick={() => onAddArtifactToChat(previewArtifact)}
+                  >
+                    <Send size={12} />
+                    带入对话
+                  </button>
+                  <button
+                    type="button"
+                    className="btn xs"
+                    onClick={() => void handleReveal(previewArtifact)}
+                  >
+                    <FolderOpen size={12} />
+                    定位位置
+                  </button>
+                  {desktopMode && (
+                    <button
+                      type="button"
+                      className="btn xs primary"
+                      onClick={() => void handleOpenNativeArtifact(previewArtifact)}
+                    >
+                      <ExternalLink size={12} />
+                      本机打开
+                    </button>
+                  )}
+                  <a
+                    className={desktopMode ? 'btn xs' : 'btn xs primary'}
+                    href={previewArtifact.downloadUrl}
+                    download={previewArtifact.name}
+                  >
+                    <Download size={12} />
+                    {desktopMode ? '另存下载' : '打开 / 下载'}
+                  </a>
+                </div>
+              </div>
+              <UnifiedFilePreview
+                preview={previewData}
+                projectId={previewArtifact.projectId}
+                fileId={previewArtifact.id}
+                fileName={previewArtifact.name}
+                hideDownload
+                onOpenNative={desktopMode ? () => void handleOpenNativeArtifact(previewArtifact) : undefined}
+                onPreviewMutated={(nextSheet) => {
+                  if (nextSheet) {
+                    setPreviewData((prev) => (prev ? { ...prev, spreadsheet: nextSheet } : prev));
+                  }
+                  void loadArtifacts();
+                }}
+                onReloadSheet={async (sheetIdx, offset) => {
+                  const next = await api.getProjectFilePreview(previewArtifact.projectId, previewArtifact.id, {
+                    sheet: sheetIdx,
+                    offset,
+                    limit: 100
+                  });
+                  setPreviewData(next);
+                }}
+                onRequestPatchDocx={({ fileName, blockIndex, sectionTitle, excerpt, instruction }) => {
+                  const secHint = sectionTitle ? `（章节「${sectionTitle}」）` : '';
+                  const prompt = `请调用 patch_docx_section 局部修改项目文档「${fileName}」的第 ${blockIndex} 块${secHint}（原句参考：「${excerpt}」），保持其他章节与表格原样，修改要求：${instruction}`;
+                  onAddArtifactToChat(previewArtifact, prompt);
+                }}
+                onToast={(msg, isErr) => onNotify(msg, isErr ? 'error' : 'info')}
+              />
+            </div>
           ) : (
           <InlineDocumentWorkspace
             title={previewArtifact.name}
