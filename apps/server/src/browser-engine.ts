@@ -15,6 +15,7 @@ import type {
 import type { AuthedRequest } from './auth.js';
 import type { AppDatabase } from './db.js';
 import { readProjectFileBufferForUser } from './files.js';
+import { normalizeExtTargetUrl, type BrowserExtensionBridge } from './browser-ext-bridge.js';
 
 const VIEWPORT_WIDTH = 1024;
 const VIEWPORT_HEIGHT = 720;
@@ -29,6 +30,7 @@ const BROWSER_USER_AGENT =
 
 export interface BrowserEngineOptions {
   profilesDir?: string;
+  extBridge?: BrowserExtensionBridge;
 }
 
 export class BrowserValidationError extends Error {
@@ -764,11 +766,13 @@ export class BrowserEngineManager {
   private readonly sessions = new Map<string, UserBrowserSession>();
   private readonly userLocks = new Map<string, Promise<unknown>>();
   private readonly profilesDir: string | null;
+  private readonly extBridge: BrowserExtensionBridge | null;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
 
   constructor(options?: BrowserEngineOptions) {
     this.profilesDir = options?.profilesDir ? path.resolve(options.profilesDir) : null;
+    this.extBridge = options?.extBridge ?? null;
     if (this.profilesDir) {
       fs.mkdirSync(this.profilesDir, { recursive: true });
     }
@@ -1276,6 +1280,11 @@ export class BrowserEngineManager {
   }
 
   async open(userId: string, rawUrl: string): Promise<BrowserStateDTO> {
+    if (this.extBridge?.hasAuthorizedTab()) {
+      const targetUrl = normalizeExtTargetUrl(rawUrl);
+      const data = await this.extBridge.dispatchCommand('navigate', { url: targetUrl }, 20_000);
+      return this.extBridge.buildStateFromExtPayload(data, `已跳转至 ${targetUrl}`);
+    }
     const safeUrl = await assertSafeBrowserUrl(rawUrl);
     return this.withUserLock(userId, async () => {
       const { session } = await this.ensureSession(userId);
@@ -1350,6 +1359,14 @@ export class BrowserEngineManager {
     const id = String(tabId || '').trim();
     if (!id) {
       throw new BrowserValidationError('请提供要切换的目标标签页 tabId');
+    }
+    if (this.extBridge?.hasAuthorizedTab() && id.startsWith('ext-')) {
+      const numericId = Number(id.slice(4));
+      if (!Number.isInteger(numericId) || !this.extBridge.selectActiveTab(numericId)) {
+        throw new BrowserValidationError(`未找到编号为 ${id} 的已授权浏览器标签页`);
+      }
+      const data = await this.extBridge.dispatchCommand('read', { withScreenshot: true });
+      return this.extBridge.buildStateFromExtPayload(data, '已切换授权标签页');
     }
     return this.withUserLock(userId, async () => {
       const session = this.sessions.get(userId);
@@ -1451,6 +1468,10 @@ export class BrowserEngineManager {
   }
 
   async back(userId: string): Promise<BrowserStateDTO> {
+    if (this.extBridge?.hasAuthorizedTab()) {
+      const data = await this.extBridge.dispatchCommand('back', {});
+      return this.extBridge.buildStateFromExtPayload(data, '已返回上一页');
+    }
     return this.withUserLock(userId, async () => {
       const session = this.sessions.get(userId);
       const tab = session ? this.getActiveTab(session) : null;
@@ -1468,6 +1489,10 @@ export class BrowserEngineManager {
   }
 
   async forward(userId: string): Promise<BrowserStateDTO> {
+    if (this.extBridge?.hasAuthorizedTab()) {
+      const data = await this.extBridge.dispatchCommand('forward', {});
+      return this.extBridge.buildStateFromExtPayload(data, '已前进至下一页');
+    }
     return this.withUserLock(userId, async () => {
       const session = this.sessions.get(userId);
       const tab = session ? this.getActiveTab(session) : null;
@@ -1485,6 +1510,10 @@ export class BrowserEngineManager {
   }
 
   async reload(userId: string): Promise<BrowserStateDTO> {
+    if (this.extBridge?.hasAuthorizedTab()) {
+      const data = await this.extBridge.dispatchCommand('reload', {});
+      return this.extBridge.buildStateFromExtPayload(data, '已刷新当前页面');
+    }
     return this.withUserLock(userId, async () => {
       const session = this.sessions.get(userId);
       const tab = session ? this.getActiveTab(session) : null;
@@ -1504,6 +1533,17 @@ export class BrowserEngineManager {
     userId: string,
     opts: { ref?: string; x?: number; y?: number; normalized?: boolean; selector?: string; text?: string }
   ): Promise<BrowserStateDTO> {
+    if (this.extBridge?.hasAuthorizedTab()) {
+      const data = await this.extBridge.dispatchCommand('click', {
+        ref: opts.ref,
+        selector: opts.selector,
+        text: opts.text
+      });
+      return this.extBridge.buildStateFromExtPayload(
+        data,
+        opts.ref ? `已点击 [${opts.ref}]` : opts.text ? `已点击「${opts.text}」` : '已完成点击'
+      );
+    }
     return this.withUserLock(userId, async () => {
       const session = this.sessions.get(userId);
       const tab = session ? this.getActiveTab(session) : null;
@@ -1565,6 +1605,18 @@ export class BrowserEngineManager {
   ): Promise<BrowserStateDTO> {
     if (typeof opts.text !== 'string') {
       throw new BrowserValidationError('type 操作需要提供文本内容');
+    }
+    if (this.extBridge?.hasAuthorizedTab()) {
+      const data = await this.extBridge.dispatchCommand('type', {
+        ref: opts.ref,
+        text: opts.text,
+        selector: opts.selector,
+        pressEnter: Boolean(opts.pressEnter)
+      });
+      return this.extBridge.buildStateFromExtPayload(
+        data,
+        `已输入内容${opts.pressEnter ? '并回车提交' : ''}`
+      );
     }
     return this.withUserLock(userId, async () => {
       const session = this.sessions.get(userId);
@@ -1635,6 +1687,13 @@ export class BrowserEngineManager {
 
   async scroll(userId: string, opts: { deltaY: number }): Promise<BrowserStateDTO> {
     const deltaY = Number.isFinite(opts.deltaY) ? Math.max(-2400, Math.min(2400, opts.deltaY)) : 420;
+    if (this.extBridge?.hasAuthorizedTab()) {
+      const data = await this.extBridge.dispatchCommand('scroll', { deltaY });
+      return this.extBridge.buildStateFromExtPayload(
+        data,
+        deltaY > 0 ? '已向下滚动页面' : '已向上滚动页面'
+      );
+    }
     return this.withUserLock(userId, async () => {
       const session = this.sessions.get(userId);
       const tab = session ? this.getActiveTab(session) : null;
@@ -1648,6 +1707,10 @@ export class BrowserEngineManager {
   }
 
   async readPage(userId: string): Promise<BrowserReadPageResponse> {
+    if (this.extBridge?.hasAuthorizedTab()) {
+      const data = await this.extBridge.dispatchCommand('read', { withScreenshot: true });
+      return this.extBridge.buildReadResponseFromExtPayload(data);
+    }
     return this.withUserLock(userId, async () => {
       const session = this.sessions.get(userId);
       const tab = session ? this.getActiveTab(session) : null;
@@ -1678,6 +1741,9 @@ export class BrowserEngineManager {
   }
 
   async getState(userId: string): Promise<BrowserStateDTO> {
+    if (this.extBridge?.hasAuthorizedTab()) {
+      return this.extBridge.getCachedState();
+    }
     return this.withUserLock(userId, async () => {
       const session = this.sessions.get(userId);
       const tab = session ? this.getActiveTab(session) : null;

@@ -17,8 +17,14 @@ import type {
   UserSettingsDTO
 } from '@teachcub/shared';
 import type { AppDatabase } from './db.js';
-import { DEFAULT_USER_SETTINGS, readConfiguredDataDir } from './db.js';
+import {
+  DEFAULT_USER_SETTINGS,
+  readConfiguredDataDir,
+  resolveStorageConfigPath,
+  validateStorageTargetDir
+} from './db.js';
 import type { AuthedRequest } from './auth.js';
+import { requireAdmin } from './admin.js';
 import { maskApiKey, newId } from './crypto.js';
 
 interface ProviderRow {
@@ -680,42 +686,72 @@ export function createSettingsRouter(appDb: AppDatabase): Router {
     }
   });
 
-  // Storage management endpoints (Data Path & Cache Cleanup)
-  router.get('/system/storage', (_req: AuthedRequest, res) => {
+  // Storage management endpoints (Admin-only; path change restricted to desktop mode + allow-listed directories)
+  router.get('/system/storage', requireAdmin, (_req: AuthedRequest, res) => {
     res.json({ storage: getStorageInfo(appDb) });
   });
 
-  router.patch('/system/storage/path', (req: AuthedRequest, res) => {
-    const body = (req.body || {}) as Partial<UpdateStoragePathRequest>;
-    const rawDir = (body.dataDir || '').trim();
-    if (!rawDir) {
-      res.status(400).json({ error: '请输入有效的数据保存路径' });
+  router.patch('/system/storage/path', requireAdmin, (req: AuthedRequest, res) => {
+    if (process.env.TELO_RUNTIME_TARGET !== 'desktop') {
+      res.status(403).json({
+        error: '仅桌面端本机模式支持修改数据保存路径，服务端部署请通过环境变量 TEACHCUB_DATA_DIR 配置'
+      });
       return;
     }
-    const resolved = path.resolve(rawDir);
+    const body = (req.body || {}) as Partial<UpdateStoragePathRequest>;
+    const checked = validateStorageTargetDir(body.dataDir || '', {
+      repoRoot: appDb.repoRoot,
+      dataDir: appDb.dataDir
+    });
+    if (!checked.ok) {
+      res.status(400).json({ error: checked.error });
+      return;
+    }
+    const resolved = checked.resolved;
     try {
       fs.mkdirSync(resolved, { recursive: true });
       const probeFile = path.join(resolved, `.teachcub_write_check_${Date.now()}`);
       fs.writeFileSync(probeFile, 'ok');
       fs.unlinkSync(probeFile);
     } catch (err) {
+      console.error(
+        '[Telo Storage] Failed to verify target data directory:',
+        err instanceof Error ? (err as NodeJS.ErrnoException).code || err.name : 'unknown'
+      );
       res.status(400).json({
-        error: `路径不可写或无法创建：${err instanceof Error ? err.message : '权限不足'}`
+        error: '目标路径不可写或无法创建，请检查目录权限后重试'
       });
       return;
     }
 
-    const defaultCfgDir = path.join(appDb.repoRoot, 'data');
-    fs.mkdirSync(defaultCfgDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(defaultCfgDir, 'storage-path.json'),
-      JSON.stringify({ dataDir: resolved, updatedAt: new Date().toISOString() }, null, 2),
-      'utf8'
-    );
+    try {
+      const cfgPath = resolveStorageConfigPath(appDb.repoRoot);
+      fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify(
+          {
+            dataDir: resolved,
+            initializedFromExisting: true,
+            updatedAt: new Date().toISOString()
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+    } catch (err) {
+      console.error(
+        '[Telo Storage] Failed to persist storage-path config:',
+        err instanceof Error ? (err as NodeJS.ErrnoException).code || err.name : 'unknown'
+      );
+      res.status(500).json({ error: '保存存储路径配置失败，请检查应用配置目录权限' });
+      return;
+    }
     res.json({ storage: getStorageInfo(appDb) });
   });
 
-  router.post('/system/storage/clear-cache', (_req: AuthedRequest, res) => {
+  router.post('/system/storage/clear-cache', requireAdmin, (_req: AuthedRequest, res) => {
     const before = measureDirectory(appDb.cacheDir).bytes;
     if (fs.existsSync(appDb.cacheDir)) {
       for (const entry of fs.readdirSync(appDb.cacheDir)) {

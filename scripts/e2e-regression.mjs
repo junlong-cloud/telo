@@ -792,6 +792,22 @@ async function main() {
     );
     pass('v0.17.1 project child rename, move-submenu hover close & live project session auto-naming');
 
+    // Long-conversation left-edge Question Outline Navigation check (>= 2 user turns)
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForTimeout(300);
+    await chatInput.fill('请再补充实践教学学时与企业导师配置方案');
+    await chatInput.press('Enter');
+    await page.locator('.msg-row.user').nth(1).waitFor({ state: 'visible', timeout: 10000 });
+    await page.locator('.chat-outline-nav').waitFor({ state: 'visible', timeout: 8000 });
+    await page.locator('.chat-outline-rail').hover();
+    await page.locator('.chat-outline-popover').waitFor({ state: 'visible', timeout: 6000 });
+    const outlineItemCount = await page.locator('.chat-outline-item').count();
+    assert.ok(outlineItemCount >= 2, `Expected >= 2 outline items, got ${outlineItemCount}`);
+    await snap('11-chat-outline-nav.png');
+    await page.locator('.chat-outline-item').first().click();
+    await page.waitForTimeout(200);
+    pass('Long-conversation left-edge Question Outline Navigation (hover list & click jump)');
+
     if (delivMeta.providerId) {
       await page.evaluate(async (id) => {
         await fetch(`/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' });

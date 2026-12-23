@@ -847,6 +847,80 @@ export function extractEmbeddedJpegsFromPdf(buffer: Buffer, maxPages = 8): Buffe
   return chosen.slice(0, maxPages);
 }
 
+export interface ExtractedOfficeImage {
+  name: string;
+  entryPath: string;
+  mime: string;
+  buffer: Buffer;
+}
+
+const OFFICE_MEDIA_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp'
+};
+
+/**
+ * Extracts distinct embedded raster images (PNG/JPEG/WebP) from Office OOXML archives
+ * (`.docx` -> `word/media/*`, `.pptx` -> `ppt/media/*`, `.xlsx` -> `xl/media/*`) for VLM OCR indexing.
+ */
+export function extractEmbeddedImagesFromOfficeZip(
+  buffer: Buffer,
+  ext: string,
+  maxImages = 10
+): ExtractedOfficeImage[] {
+  const lowerExt = ext.toLowerCase();
+  const prefix =
+    lowerExt === '.docx'
+      ? 'word/media/'
+      : lowerExt === '.pptx'
+        ? 'ppt/media/'
+        : lowerExt === '.xlsx'
+          ? 'xl/media/'
+          : '';
+  if (!prefix || !buffer || buffer.byteLength === 0) return [];
+
+  let entries: Map<string, Buffer>;
+  try {
+    entries = readZipArchive(buffer);
+  } catch {
+    return [];
+  }
+
+  const maxSingleBytes = 8 * 1024 * 1024;
+  const candidates: ExtractedOfficeImage[] = [];
+  const seenFingerprints = new Set<string>();
+  const sortedNames = Array.from(entries.keys())
+    .filter((entryPath) => entryPath.toLowerCase().startsWith(prefix))
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+
+  for (const entryPath of sortedNames) {
+    const imgBuf = entries.get(entryPath);
+    if (!imgBuf || imgBuf.byteLength < 64 || imgBuf.byteLength > maxSingleBytes) continue;
+    const imgExt = path.extname(entryPath).toLowerCase();
+    const mime = OFFICE_MEDIA_MIME_BY_EXT[imgExt];
+    if (!mime) continue;
+    const fp = `${imgBuf.byteLength}:${imgBuf.subarray(0, 16).toString('hex')}:${imgBuf
+      .subarray(Math.max(0, imgBuf.byteLength - 16))
+      .toString('hex')}`;
+    if (seenFingerprints.has(fp)) continue;
+    seenFingerprints.add(fp);
+    candidates.push({
+      name: path.basename(entryPath),
+      entryPath,
+      mime,
+      buffer: imgBuf
+    });
+  }
+
+  if (candidates.length === 0) return [];
+  // Prefer meaningful figures/diagrams (>= 2 KB) over tiny bullet icons when both exist
+  const substantial = candidates.filter((c) => c.buffer.byteLength >= 2048);
+  const chosen = substantial.length > 0 ? substantial : candidates;
+  return chosen.slice(0, Math.max(1, maxImages));
+}
+
 // ============================================================================
 // Unified Sync & Async Extractors (KB + Chat Attachments + Project Read/Preview)
 // ============================================================================

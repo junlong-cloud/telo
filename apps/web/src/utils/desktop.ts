@@ -53,6 +53,7 @@ export interface TeloDesktopBridge {
   getDesktopInfo: () => Promise<DesktopRuntimeInfo>;
   setRemoteServerUrl: (url: string) => Promise<{ ok: boolean; error?: string }>;
   openDataDir: () => Promise<{ ok: boolean; error?: string }>;
+  openBrowserExtDir?: () => Promise<{ ok: boolean; path?: string; error?: string }>;
   setTheme?: (
     resolvedTheme: 'light' | 'dark',
     themeMode?: 'light' | 'dark' | 'system'
@@ -142,6 +143,13 @@ export async function openDesktopDataDir(): Promise<boolean> {
   if (!window.teloDesktop) return false;
   const res = await window.teloDesktop.openDataDir();
   return Boolean(res?.ok);
+}
+
+export async function openDesktopBrowserExtDir(): Promise<{ ok: boolean; error?: string }> {
+  if (!window.teloDesktop?.openBrowserExtDir) {
+    return { ok: false, error: '仅 Telo 桌面端支持直接打开扩展目录' };
+  }
+  return window.teloDesktop.openBrowserExtDir();
 }
 
 export async function setDesktopTheme(

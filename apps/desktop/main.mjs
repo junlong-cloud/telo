@@ -18,7 +18,7 @@ import { createDesktopUpdater } from './updater.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const APP_VERSION = '0.18.1';
+const APP_VERSION = '0.18.2';
 const SMOKE_TEST = process.argv.includes('--smoke-test');
 const smokeReportArg = process.argv.find((a) => a.startsWith('--smoke-report='));
 const SMOKE_REPORT_PATH = smokeReportArg ? smokeReportArg.slice('--smoke-report='.length) : '';
@@ -168,10 +168,33 @@ async function boot() {
   const userDataDir = app.getPath('userData');
   const configPath = path.join(userDataDir, 'desktop-config.json');
   const desktopCfg = readDesktopConfig(configPath);
+  const defaultDesktopDataDir = path.join(userDataDir, 'data');
+  let configuredDesktopDataDir = '';
+  if (!process.env.TEACHCUB_DATA_DIR) {
+    try {
+      const storageCfgPath = path.join(userDataDir, 'storage-path.json');
+      if (fs.existsSync(storageCfgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(storageCfgPath, 'utf8'));
+        const candidate = typeof parsed?.dataDir === 'string' ? parsed.dataDir.trim() : '';
+        if (candidate && path.isAbsolute(candidate)) {
+          configuredDesktopDataDir = path.resolve(candidate);
+        }
+      }
+    } catch {
+      configuredDesktopDataDir = '';
+    }
+  }
   const dataDir = process.env.TEACHCUB_DATA_DIR
     ? path.resolve(process.env.TEACHCUB_DATA_DIR)
-    : path.join(userDataDir, 'data');
-  fs.mkdirSync(dataDir, { recursive: true });
+    : configuredDesktopDataDir || defaultDesktopDataDir;
+  const existingInstallRedirected = Boolean(
+    configuredDesktopDataDir &&
+      path.resolve(configuredDesktopDataDir).toLowerCase() !== path.resolve(defaultDesktopDataDir).toLowerCase() &&
+      fs.existsSync(path.join(defaultDesktopDataDir, 'teachcub.db'))
+  );
+  if (!existingInstallRedirected) {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
 
   const envRemote = (process.env.TELO_REMOTE_SERVER_URL || '').trim();
   const configuredRemote = SMOKE_TEST
@@ -268,6 +291,10 @@ async function boot() {
     childEnv.TELO_ALLOW_LOCAL_MCP = '1';
     childEnv.TEACHCUB_REPO_ROOT = runtimeRoot;
     childEnv.TEACHCUB_DATA_DIR = dataDir;
+    childEnv.TELO_DESKTOP_USER_DATA_DIR = userDataDir;
+    if (existingInstallRedirected) {
+      childEnv.TELO_EXISTING_INSTALL_REDIRECT = '1';
+    }
 
     serverProc = spawn(process.execPath, [serverEntry], {
       cwd: runtimeRoot,
@@ -378,6 +405,19 @@ async function boot() {
       return errMsg ? { ok: false, error: errMsg } : { ok: true };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : '打开数据目录失败' };
+    }
+  });
+
+  ipcMain.handle('telo:open-browser-ext-dir', async () => {
+    try {
+      const extDir = path.join(runtimeRoot, 'assets', 'browser-extension');
+      if (!fs.existsSync(extDir)) {
+        return { ok: false, error: '未找到内置浏览器扩展目录' };
+      }
+      const errMsg = await shell.openPath(extDir);
+      return errMsg ? { ok: false, error: errMsg } : { ok: true, path: extDir };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : '打开浏览器扩展目录失败' };
     }
   });
 

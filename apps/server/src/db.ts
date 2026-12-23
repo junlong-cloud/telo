@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { UserSettingsDTO } from '@teachcub/shared';
 import { hashPassword, newId, SecretBox, verifyPassword } from './crypto.js';
@@ -59,28 +60,271 @@ function loadDefaultAgentMd(repoRoot: string): string {
   return '';
 }
 
-export function readConfiguredDataDir(repoRoot: string): string | null {
+export const INSTALL_MARKER_FILE = '.telo-initialized';
+
+export function resolveStorageConfigPath(repoRoot: string): string {
+  const desktopUserData = (process.env.TELO_DESKTOP_USER_DATA_DIR || '').trim();
+  const baseDir = desktopUserData ? path.resolve(desktopUserData) : path.join(repoRoot, 'data');
+  return path.join(baseDir, 'storage-path.json');
+}
+
+export interface StoragePathConfig {
+  dataDir: string;
+  initializedFromExisting?: boolean;
+  updatedAt?: string;
+}
+
+export function readStoragePathConfig(repoRoot: string): StoragePathConfig | null {
   try {
-    const cfgPath = path.join(repoRoot, 'data', 'storage-path.json');
+    const cfgPath = resolveStorageConfigPath(repoRoot);
     if (!fs.existsSync(cfgPath)) return null;
-    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { dataDir?: string };
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+      dataDir?: string;
+      initializedFromExisting?: boolean;
+      updatedAt?: string;
+    };
     const candidate = (raw.dataDir || '').trim();
-    return candidate ? path.resolve(candidate) : null;
+    if (!candidate) return null;
+    return {
+      dataDir: path.resolve(candidate),
+      initializedFromExisting: Boolean(raw.initializedFromExisting),
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : undefined
+    };
   } catch {
     return null;
   }
 }
 
+export function readConfiguredDataDir(repoRoot: string): string | null {
+  return readStoragePathConfig(repoRoot)?.dataDir ?? null;
+}
+
+function normalizePathForCompare(p: string): string {
+  const resolved = path.resolve(p).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isSameOrChildPath(target: string, parent: string): boolean {
+  const normTarget = normalizePathForCompare(target);
+  const normParent = normalizePathForCompare(parent);
+  if (!normParent) return false;
+  if (normTarget === normParent) return true;
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  return normTarget.startsWith(normParent + sep);
+}
+
+function isStrictChildPath(target: string, parent: string): boolean {
+  const normTarget = normalizePathForCompare(target);
+  const normParent = normalizePathForCompare(parent);
+  if (!normParent || normTarget === normParent) return false;
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  return normTarget.startsWith(normParent + sep);
+}
+
+function isBlockedSystemDirectory(resolved: string): boolean {
+  const parsed = path.parse(resolved);
+  if (normalizePathForCompare(resolved) === normalizePathForCompare(parsed.root)) {
+    return true;
+  }
+  if (process.platform === 'win32') {
+    const sysDrive = (process.env.SystemDrive || 'C:').replace(/[\\/]+$/, '');
+    const blockedWinRoots = [
+      `${sysDrive}\\Windows`,
+      `${sysDrive}\\Program Files`,
+      `${sysDrive}\\Program Files (x86)`,
+      `${sysDrive}\\ProgramData`,
+      `${sysDrive}\\System Volume Information`,
+      `${sysDrive}\\$Recycle.Bin`,
+      `${sysDrive}\\Recovery`,
+      `${sysDrive}\\PerfLogs`
+    ];
+    if (blockedWinRoots.some((b) => isSameOrChildPath(resolved, b))) {
+      return true;
+    }
+    // Also reject any drive's Program Files / Windows / System Volume Information
+    const parts = resolved.split(/[\\/]+/).filter(Boolean);
+    const topSeg = (parts[1] || '').toLowerCase();
+    if (
+      topSeg === 'windows' ||
+      topSeg === 'program files' ||
+      topSeg === 'program files (x86)' ||
+      topSeg === 'programdata' ||
+      topSeg === 'system volume information' ||
+      topSeg === '$recycle.bin'
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  const blockedPosixRoots = [
+    '/etc',
+    '/usr',
+    '/bin',
+    '/sbin',
+    '/lib',
+    '/lib64',
+    '/var',
+    '/proc',
+    '/sys',
+    '/dev',
+    '/boot',
+    '/root',
+    '/run',
+    '/System',
+    '/Library',
+    '/Applications'
+  ];
+  return blockedPosixRoots.some((b) => isSameOrChildPath(resolved, b));
+}
+
+function resolveCanonicalWithExistingAncestor(resolved: string): string {
+  const missingParts: string[] = [];
+  let probe = resolved;
+  while (true) {
+    if (fs.existsSync(probe)) {
+      const realBase = fs.realpathSync(probe);
+      return missingParts.length > 0 ? path.join(realBase, ...missingParts.reverse()) : realBase;
+    }
+    const parent = path.dirname(probe);
+    if (parent === probe) {
+      return resolved;
+    }
+    missingParts.push(path.basename(probe));
+    probe = parent;
+  }
+}
+
+function isAllowedStorageLocation(
+  candidate: string,
+  context: { repoRoot: string; dataDir?: string }
+): boolean {
+  if (isBlockedSystemDirectory(candidate)) return false;
+
+  const extraRoots = (process.env.TELO_STORAGE_ALLOWED_ROOTS || '')
+    .split(path.delimiter)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => path.resolve(s));
+  for (const root of extraRoots) {
+    if (isSameOrChildPath(candidate, root)) return true;
+  }
+
+  const homeDir = os.homedir();
+  if (homeDir && isStrictChildPath(candidate, homeDir)) {
+    return true;
+  }
+
+  const desktopUserData = (process.env.TELO_DESKTOP_USER_DATA_DIR || '').trim();
+  if (desktopUserData && isSameOrChildPath(candidate, path.resolve(desktopUserData))) {
+    return true;
+  }
+
+  if (context.dataDir) {
+    const resolvedCurrent = path.resolve(context.dataDir);
+    if (isSameOrChildPath(candidate, resolvedCurrent)) return true;
+    const parent = path.dirname(resolvedCurrent);
+    if (
+      parent &&
+      normalizePathForCompare(parent) !== normalizePathForCompare(path.parse(parent).root) &&
+      !isBlockedSystemDirectory(parent) &&
+      isStrictChildPath(candidate, parent)
+    ) {
+      return true;
+    }
+  }
+
+  if (context.repoRoot) {
+    const repoData = path.join(path.resolve(context.repoRoot), 'data');
+    if (isSameOrChildPath(candidate, repoData)) return true;
+  }
+
+  // On Windows, allow dedicated data folders on non-system drives (e.g. D:\TeloData), never drive root itself
+  if (process.platform === 'win32') {
+    const sysDrive = (process.env.SystemDrive || 'C:').toLowerCase().replace(/[\\/]+$/, '');
+    const parsed = path.parse(candidate);
+    const drive = parsed.root.toLowerCase().replace(/[\\/]+$/, '');
+    if (drive && /^[a-z]:$/.test(drive) && drive !== sysDrive) {
+      const rest = candidate.slice(parsed.root.length).split(/[\\/]+/).filter(Boolean);
+      if (rest.length >= 1) return true;
+    }
+  }
+
+  return false;
+}
+
+export function validateStorageTargetDir(
+  rawDir: string,
+  context: { repoRoot: string; dataDir?: string }
+): { ok: true; resolved: string } | { ok: false; error: string } {
+  const trimmed = (rawDir || '').trim();
+  if (!trimmed || trimmed.includes('\0') || trimmed.length > 320) {
+    return { ok: false, error: '请输入有效的数据保存路径' };
+  }
+  if (!path.isAbsolute(trimmed)) {
+    return { ok: false, error: '数据保存路径必须为绝对路径' };
+  }
+  const resolved = path.resolve(trimmed);
+  if (!isAllowedStorageLocation(resolved, context)) {
+    return {
+      ok: false,
+      error: '该路径不在允许的数据存储目录范围内，请选择用户目录或非系统盘的独立子目录'
+    };
+  }
+  let canonical: string;
+  try {
+    canonical = resolveCanonicalWithExistingAncestor(resolved);
+  } catch {
+    return { ok: false, error: '无法校验目标路径，请确认父目录存在且可访问' };
+  }
+  if (!isAllowedStorageLocation(canonical, context)) {
+    return {
+      ok: false,
+      error: '目标路径或其符号链接指向系统受限目录，已拒绝保存'
+    };
+  }
+  return { ok: true, resolved: canonical };
+}
+
 export function initDatabase(options?: { dataDir?: string; repoRoot?: string }): AppDatabase {
   const repoRoot = options?.repoRoot ?? path.resolve(process.cwd(), '..', '..');
-  const configuredDir = !options?.dataDir && !process.env.TEACHCUB_DATA_DIR ? readConfiguredDataDir(repoRoot) : null;
-  const dataDir = options?.dataDir ?? configuredDir ?? path.join(repoRoot, 'data');
+  const explicitDataDir = options?.dataDir || process.env.TEACHCUB_DATA_DIR || '';
+  const storageCfg = !explicitDataDir ? readStoragePathConfig(repoRoot) : null;
+  let configuredDir: string | null = null;
+  if (storageCfg?.dataDir) {
+    const checked = validateStorageTargetDir(storageCfg.dataDir, { repoRoot });
+    if (!checked.ok) {
+      throw new Error(`已配置的存储路径未通过安全校验，服务已拒绝启动。请检查 storage-path.json 或改用环境变量 TEACHCUB_DATA_DIR。`);
+    }
+    configuredDir = checked.resolved;
+  }
+  const defaultDataDir = path.join(repoRoot, 'data');
+  const dataDir = explicitDataDir ? path.resolve(explicitDataDir) : configuredDir ?? defaultDataDir;
+
+  const redirectedFromExistingInstall = Boolean(
+    process.env.TELO_EXISTING_INSTALL_REDIRECT === '1' ||
+      (configuredDir &&
+        normalizePathForCompare(configuredDir) !== normalizePathForCompare(defaultDataDir) &&
+        (storageCfg?.initializedFromExisting ||
+          fs.existsSync(path.join(defaultDataDir, 'teachcub.db')) ||
+          fs.existsSync(path.join(defaultDataDir, INSTALL_MARKER_FILE))))
+  );
+  const existingTargetMarker = fs.existsSync(path.join(dataDir, INSTALL_MARKER_FILE));
+  const targetDbPath = path.join(dataDir, 'teachcub.db');
+  const allowEmptyInit = process.env.TELO_ALLOW_EMPTY_INIT === '1';
+
+  if (redirectedFromExistingInstall && !fs.existsSync(targetDbPath) && !allowEmptyInit) {
+    throw new Error(
+      '检测到已有安装切换到空的数据目录，为防止默认管理员账号被重置，服务已拒绝启动。请先将原有数据目录中的 teachcub.db 与密钥文件迁移至新目录，或显式设置 TELO_ALLOW_EMPTY_INIT=1 确认全新初始化。'
+    );
+  }
+
   const uploadsDir = path.join(dataDir, 'uploads');
   const cacheDir = path.join(dataDir, 'cache');
   fs.mkdirSync(uploadsDir, { recursive: true });
   fs.mkdirSync(cacheDir, { recursive: true });
 
-  const dbPath = path.join(dataDir, 'teachcub.db');
+  const dbPath = targetDbPath;
   const db = new DatabaseSync(dbPath);
   const secretBox = new SecretBox(dataDir);
   const defaultAgentPrompt = loadDefaultAgentMd(repoRoot);
@@ -1030,9 +1274,16 @@ export function initDatabase(options?: { dataDir?: string; repoRoot?: string }):
     }
   }
 
-  // Seed default admin on fresh install (admin / admin123), and smoothly migrate untouched legacy default password
+  // Seed default admin ONLY on genuine fresh install (never silently re-seed on existing install redirected to empty dir)
   const anyUser = db.prepare('SELECT id FROM users LIMIT 1').get();
+  const markerPath = path.join(dataDir, INSTALL_MARKER_FILE);
   if (!anyUser) {
+    if ((redirectedFromExistingInstall || existingTargetMarker) && !allowEmptyInit) {
+      db.close();
+      throw new Error(
+        '检测到已有安装指向空用户库，已禁止自动重建默认管理员账号（admin/admin123）。请恢复原数据库或显式设置 TELO_ALLOW_EMPTY_INIT=1 后重试。'
+      );
+    }
     const adminId = newId('usr');
     db.prepare(
       `INSERT INTO users (id, tenant_id, username, display_name, password_hash, role, auth_source, created_at)
@@ -1049,6 +1300,13 @@ export function initDatabase(options?: { dataDir?: string; repoRoot?: string }):
         existingAdmin.id
       );
     }
+  }
+  try {
+    if (!fs.existsSync(markerPath)) {
+      fs.writeFileSync(markerPath, JSON.stringify({ initializedAt: now }, null, 2), { encoding: 'utf8', mode: 0o600 });
+    }
+  } catch {
+    // Non-fatal if filesystem does not support mode or marker write
   }
 
   return {

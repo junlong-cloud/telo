@@ -1549,5 +1549,44 @@ export const api = {
     );
   },
   getChatAttachmentRawUrl: (attachmentId: string, download = false) =>
-    `/api/attachments/${encodeURIComponent(attachmentId)}/raw${download ? '?download=1' : ''}`
+    `/api/attachments/${encodeURIComponent(attachmentId)}/raw${download ? '?download=1' : ''}`,
+
+  // Chrome / Edge local browser extension bridge (desktop local mode)
+  getBrowserExtensionStatus: () =>
+    requestJson<{
+      extension: {
+        enabled: boolean;
+        paired: boolean;
+        connected: boolean;
+        clientName: string | null;
+        pairedAt: string | null;
+        activeTabId: number | null;
+        tabs: Array<{ tabId: number; url: string; title: string; authorizedAt: string }>;
+        extensionDir: string;
+        pendingCodeExpiresAt: string | null;
+      };
+    }>('/api/browser/extension/status'),
+  createBrowserExtensionPairCode: () =>
+    requestJson<{
+      code: string;
+      expiresAt: string;
+      extension: {
+        enabled: boolean;
+        paired: boolean;
+        connected: boolean;
+        clientName: string | null;
+        pairedAt: string | null;
+        activeTabId: number | null;
+        tabs: Array<{ tabId: number; url: string; title: string; authorizedAt: string }>;
+        extensionDir: string;
+        pendingCodeExpiresAt: string | null;
+      };
+    }>('/api/browser/extension/pair-code', { method: 'POST' }),
+  selectBrowserExtensionTab: (tabId: number) =>
+    requestJson<{ ok: true }>('/api/browser/extension/select-tab', {
+      method: 'POST',
+      body: JSON.stringify({ tabId })
+    }),
+  revokeBrowserExtensionPairing: () =>
+    requestJson<{ ok: true }>('/api/browser/extension/revoke', { method: 'POST' })
 };

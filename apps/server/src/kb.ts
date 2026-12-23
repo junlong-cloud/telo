@@ -26,6 +26,7 @@ import {
   decodeTextBufferSmart,
   extractDocumentTextAsync,
   extractDocumentTextSync,
+  extractEmbeddedImagesFromOfficeZip,
   extractEmbeddedJpegsFromPdf
 } from './doc-extract.js';
 
@@ -814,15 +815,52 @@ async function extractTextWithVlm(
   ext: string,
   buffer: Buffer
 ): Promise<string> {
-  if (buffer.byteLength === 0 || buffer.byteLength > VLM_MAX_BYTES) return '';
+  if (buffer.byteLength === 0) return '';
   if (cfg.baseUrl.startsWith('mock://')) return '';
 
   const directMime = VLM_IMAGE_MIME_BY_EXT[ext] || '';
   if (directMime) {
+    if (buffer.byteLength > VLM_MAX_BYTES) return '';
     return requestVlmSinglePage(cfg, fileName, directMime, buffer);
   }
 
+  if (ext === '.docx' || ext === '.pptx' || ext === '.xlsx') {
+    if (buffer.byteLength > 50 * 1024 * 1024) return '';
+    const images = extractEmbeddedImagesFromOfficeZip(buffer, ext, 10);
+    if (images.length === 0) return '';
+    const results: Array<{ idx: number; name: string; md: string }> = [];
+    const concurrency = 2;
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < images.length) {
+        const idx = cursor++;
+        const img = images[idx]!;
+        if (img.buffer.byteLength > VLM_MAX_BYTES) continue;
+        const md = await requestVlmSinglePage(
+          cfg,
+          fileName,
+          img.mime,
+          img.buffer,
+          `文档内嵌插图 ${idx + 1} / ${images.length}：${img.name}`
+        );
+        if (md) {
+          results.push({ idx, name: img.name, md });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, images.length) }, () => worker()));
+    if (results.length === 0) return '';
+    results.sort((a, b) => a.idx - b.idx);
+    return [
+      '## 文档内嵌插图识图内容',
+      ...results.map((r) => `### 插图 ${r.idx + 1}（${r.name}）\n${r.md}`)
+    ]
+      .join('\n\n')
+      .trim();
+  }
+
   if (ext === '.pdf') {
+    if (buffer.byteLength > VLM_MAX_BYTES) return '';
     // Multi-page scanned PDF: extract up to 8 distinct page JPEGs to avoid burning VLM quota
     const pageJpegs = extractEmbeddedJpegsFromPdf(buffer, 8);
     if (pageJpegs.length === 1) {
@@ -1265,16 +1303,18 @@ async function storeAndIndexKbFile(
   const relPath = path.relative(appDb.uploadsDir, fullPath);
 
   let extracted = await extractTextForIndexingAsync(safeName, buffer);
+  const isOfficeArchive = ext === '.docx' || ext === '.pptx' || ext === '.xlsx';
   const needsVlm =
     Boolean(VLM_IMAGE_MIME_BY_EXT[ext]) ||
-    (ext === '.pdf' && countMeaningfulChars(extracted) < 40);
+    (ext === '.pdf' && countMeaningfulChars(extracted) < 40) ||
+    isOfficeArchive;
   if (needsVlm) {
     const vlmCfg = getUserKbModelSlot(appDb, tenantId, userId, 'vlm');
     if (vlmCfg) {
       const vlmMarkdown = await extractTextWithVlm(vlmCfg, safeName, ext, buffer);
       if (vlmMarkdown) {
         extracted =
-          ext === '.pdf' && extracted.trim().length > 0
+          (ext === '.pdf' || isOfficeArchive) && extracted.trim().length > 0
             ? `${extracted.trim()}\n\n${vlmMarkdown}`
             : vlmMarkdown;
       }
@@ -2307,12 +2347,19 @@ async function reparseZeroChunkFilesForKb(
       if (!fs.existsSync(absPath)) continue;
       const buffer = fs.readFileSync(absPath);
       let extracted = await extractTextForIndexingAsync(row.name, buffer);
-      if (opts.allowVlm && (isImg || (ext === '.pdf' && countMeaningfulChars(extracted) < 40))) {
+      const isOfficeArchive = ext === '.docx' || ext === '.pptx' || ext === '.xlsx';
+      if (
+        opts.allowVlm &&
+        (isImg || (ext === '.pdf' && countMeaningfulChars(extracted) < 40) || isOfficeArchive)
+      ) {
         const vlmCfg = getUserKbModelSlot(appDb, tenantId, userId, 'vlm');
         if (vlmCfg) {
           const vlmMd = await extractTextWithVlm(vlmCfg, row.name, ext, buffer);
           if (vlmMd) {
-            extracted = ext === '.pdf' && extracted.trim().length > 0 ? `${extracted.trim()}\n\n${vlmMd}` : vlmMd;
+            extracted =
+              (ext === '.pdf' || isOfficeArchive) && extracted.trim().length > 0
+                ? `${extracted.trim()}\n\n${vlmMd}`
+                : vlmMd;
           }
         }
       }
@@ -2592,8 +2639,13 @@ export function createKnowledgeBaseRouter(appDb: AppDatabase): Router {
       return;
     }
     const isOfficial = kb.id.startsWith(OFFICIAL_DOCS_KB_PREFIX);
+    const force = Boolean((req.body as { force?: boolean } | undefined)?.force);
     if (!isOfficial && kb.scope === 'shared' && kb.user_id !== user.id && user.role !== 'admin') {
       res.status(403).json({ error: '无权为他人共享知识库重建向量索引' });
+      return;
+    }
+    if (isOfficial && force && user.role !== 'admin') {
+      res.status(403).json({ error: '仅系统管理员可强制覆写官方知识库向量索引' });
       return;
     }
 
@@ -2604,7 +2656,6 @@ export function createKnowledgeBaseRouter(appDb: AppDatabase): Router {
     }
 
     const startedAt = Date.now();
-    const force = Boolean((req.body as { force?: boolean } | undefined)?.force);
 
     // Re-parse any previously uploaded 0-chunk files (e.g. legacy Chinese PDFs or scans) before embedding
     await reparseZeroChunkFilesForKb(appDb, user.tenantId, user.id, kb.id, {
@@ -2647,12 +2698,21 @@ export function createKnowledgeBaseRouter(appDb: AppDatabase): Router {
 
     const existingSameModel = new Set<string>();
     if (!force) {
-      const existingRows = appDb.db
-        .prepare(
-          `SELECT chunk_id FROM kb_chunk_embeddings
-           WHERE tenant_id = ? AND kb_id = ? AND model = ?`
-        )
-        .all(user.tenantId, kb.id, embCfg.model) as Array<{ chunk_id: string }>;
+      // Non-admin users on Official KB can only backfill chunks with NO vector yet (never overwrite existing vectors)
+      const existingRows =
+        isOfficial && user.role !== 'admin'
+          ? (appDb.db
+              .prepare(
+                `SELECT chunk_id FROM kb_chunk_embeddings
+                 WHERE tenant_id = ? AND kb_id = ?`
+              )
+              .all(user.tenantId, kb.id) as Array<{ chunk_id: string }>)
+          : (appDb.db
+              .prepare(
+                `SELECT chunk_id FROM kb_chunk_embeddings
+                 WHERE tenant_id = ? AND kb_id = ? AND model = ?`
+              )
+              .all(user.tenantId, kb.id, embCfg.model) as Array<{ chunk_id: string }>);
       for (const r of existingRows) existingSameModel.add(r.chunk_id);
     }
 

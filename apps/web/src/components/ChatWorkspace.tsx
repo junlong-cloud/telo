@@ -50,6 +50,7 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import { BtwSideCard, type BtwSideState } from './BtwSideCard';
+import { ChatOutlineNav } from './ChatOutlineNav';
 import { Composer, type SlashCommandKey } from './Composer';
 import { TeloLogo } from './BotAvatar';
 import { ClarityCard } from './ClarityCard';
@@ -923,7 +924,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 if (msg.role === 'user') {
                   const parsedUser = parseMessageAttachments(msg.content);
                   return (
-                    <div key={msg.id} className="msg-row user">
+                    <div key={msg.id} className="msg-row user" data-outline-msg-id={msg.id}>
                       {parsedUser.attachments.length > 0 && (
                         <div className="msg-user-att-wrap">
                           <AttachmentTray
@@ -1265,6 +1266,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         )}
 
         {/* Bottom Floating Composer (with ephemeral /btw Side-Question Card cleanly stacked inside) */}
+        {hasConversation && (
+          <ChatOutlineNav
+            items={messages.filter((m) => m.role === 'user')}
+            scrollContainerRef={scrollRef}
+          />
+        )}
+
         <Composer
           value={composerText}
           onChange={onComposerTextChange}

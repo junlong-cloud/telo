@@ -41,6 +41,7 @@ import { api, ApiError } from './api/client';
 import { ChatWorkspace, type StreamingDraft } from './components/ChatWorkspace';
 import type { SlashCommandKey } from './components/Composer';
 import type { QueuedPromptItem } from './components/PromptQueueBar';
+import { loadPersistedPromptQueue, savePersistedPromptQueue } from './utils/promptQueueStorage';
 import {
   ConfirmDialog,
   CreateGroupDialog,
@@ -204,6 +205,20 @@ export const App: React.FC = () => {
   const queuedPromptsRef = useRef<Record<string, QueuedPromptItem[]>>({});
   const [steeringQueueId, setSteeringQueueId] = useState<string | null>(null);
 
+  const userIdRef = useRef<string | null>(null);
+  userIdRef.current = user?.id ?? null;
+
+  useEffect(() => {
+    if (!user?.id) {
+      setQueuedPromptsBySession({});
+      queuedPromptsRef.current = {};
+      return;
+    }
+    const restored = loadPersistedPromptQueue(user.id, 'sessions');
+    setQueuedPromptsBySession(restored);
+    queuedPromptsRef.current = restored;
+  }, [user?.id]);
+
   const updateSessionQueue = useCallback(
     (sessionKey: string, updater: (prev: QueuedPromptItem[]) => QueuedPromptItem[]) => {
       setQueuedPromptsBySession((prev) => {
@@ -216,6 +231,7 @@ export const App: React.FC = () => {
           nextMap[sessionKey] = nextList;
         }
         queuedPromptsRef.current = nextMap;
+        savePersistedPromptQueue(userIdRef.current, 'sessions', nextMap);
         return nextMap;
       });
     },
@@ -3146,6 +3162,7 @@ export const App: React.FC = () => {
           <SettingsModal
             open={settingsOpen}
             initialTab={settingsTab}
+            userRole={user.role}
             settings={settings}
             sidebarCollapsed={sidebarCollapsed}
             providers={providers}

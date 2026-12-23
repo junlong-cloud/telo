@@ -14,6 +14,7 @@ import type {
   ScanProviderModelsResponse,
   StorageInfoDTO,
   ThinkingLevel,
+  UserRole,
   UserSettingsDTO,
   WikiConflictDTO,
   WikiPageDTO
@@ -96,6 +97,7 @@ export type SettingsTab =
 interface SettingsModalProps {
   open: boolean;
   initialTab: SettingsTab;
+  userRole?: UserRole;
   settings: UserSettingsDTO;
   sidebarCollapsed: boolean;
   providers: ModelProviderDTO[];
@@ -157,6 +159,7 @@ function isConfiguredSelectableProvider(p: ModelProviderDTO): boolean {
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   initialTab,
+  userRole,
   settings,
   sidebarCollapsed,
   providers,
@@ -409,18 +412,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     };
   }, [open, tab]);
 
+  const isAdmin = userRole === 'admin';
+
   useEffect(() => {
     if (!open || tab !== 'about') return;
     let cancelled = false;
-    api
-      .getStorageInfo()
-      .then((res) => {
-        if (!cancelled) {
-          setStorageInfo(res.storage);
-          setStoragePathDraft(res.storage.configuredDataDir);
-        }
-      })
-      .catch(() => {});
+    if (isAdmin) {
+      api
+        .getStorageInfo()
+        .then((res) => {
+          if (!cancelled) {
+            setStorageInfo(res.storage);
+            setStoragePathDraft(res.storage.configuredDataDir);
+          }
+        })
+        .catch(() => {});
+    }
     api
       .health()
       .then((res) => {
@@ -432,7 +439,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, tab]);
+  }, [open, tab, isAdmin]);
 
   useEffect(() => {
     if (!open) return;
@@ -2754,7 +2761,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ? `v${desktopInfo.version.replace(/^v/i, '')}`
                     : health?.version
                       ? `v${health.version.replace(/^v/i, '')}`
-                      : 'v0.18.1'}
+                      : 'v0.18.2'}
                 </span>
               </div>
 
@@ -2765,7 +2772,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="settings-row">
                     <div className="settings-row-info">
                       <div className="settings-row-label">
-                        当前桌面端版本：v{desktopInfo?.version || '0.18.1'}
+                        当前桌面端版本：v{desktopInfo?.version || '0.18.2'}
                       </div>
                       {updateState &&
                         updateState.status !== 'idle' &&
@@ -2960,105 +2967,107 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               )}
 
-              {/* 存储 */}
-              <div className="settings-card">
-                <div className="settings-card-title">存储</div>
-                {desktopMode && (
-                  <>
-                    <div className="settings-row">
-                      <div className="settings-row-info">
-                        <div className="settings-row-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                          <span>数据保存路径</span>
-                          <span
-                            className="help-tip"
-                            title="Telo 会话数据库、项目文件与知识库索引的本地存储目录"
-                          >
-                            <HelpCircle size={13} />
-                          </span>
-                        </div>
-                        <div className="storage-path-sub">
-                          {storageInfo?.configuredDataDir || '加载中...'}
-                          {storageInfo?.pendingRestart && (
-                            <span className="badge brand" style={{ marginLeft: 6 }}>
-                              重启生效
+              {/* 存储（仅管理员可见） */}
+              {isAdmin && (
+                <div className="settings-card">
+                  <div className="settings-card-title">存储</div>
+                  {desktopMode && (
+                    <>
+                      <div className="settings-row">
+                        <div className="settings-row-info">
+                          <div className="settings-row-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                            <span>数据保存路径</span>
+                            <span
+                              className="help-tip"
+                              title="Telo 会话数据库、项目文件与知识库索引的本地存储目录"
+                            >
+                              <HelpCircle size={13} />
                             </span>
-                          )}
+                          </div>
+                          <div className="storage-path-sub">
+                            {storageInfo?.configuredDataDir || '加载中...'}
+                            {storageInfo?.pendingRestart && (
+                              <span className="badge brand" style={{ marginLeft: 6 }}>
+                                重启生效
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => void openDesktopDataDir()}
+                          >
+                            打开目录
+                          </button>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => {
+                              setStoragePathDraft(storageInfo?.configuredDataDir || '');
+                              setEditingStoragePath((v) => !v);
+                            }}
+                          >
+                            更改路径...
+                          </button>
                         </div>
                       </div>
-                      <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                        <button
-                          type="button"
-                          className="btn sm"
-                          onClick={() => void openDesktopDataDir()}
+
+                      {editingStoragePath && (
+                        <form className="storage-edit-bar" onSubmit={handleSaveStoragePath}>
+                          <input
+                            className="field-input"
+                            value={storagePathDraft}
+                            onChange={(e) => setStoragePathDraft(e.target.value)}
+                            placeholder="输入新的绝对目录路径，例如 D:\\TeloData"
+                            disabled={savingStoragePath}
+                            autoFocus
+                          />
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => setEditingStoragePath(false)}
+                            disabled={savingStoragePath}
+                          >
+                            取消
+                          </button>
+                          <button type="submit" className="btn primary sm" disabled={savingStoragePath}>
+                            {savingStoragePath && <Loader2 size={12} className="spin" />}
+                            保存
+                          </button>
+                        </form>
+                      )}
+                    </>
+                  )}
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <span>可清理缓存</span>
+                        <span
+                          className="help-tip"
+                          title="清理临时解析缓存与中间产物，不影响会话记录与项目原文件"
                         >
-                          打开目录
-                        </button>
-                        <button
-                          type="button"
-                          className="btn sm"
-                          onClick={() => {
-                            setStoragePathDraft(storageInfo?.configuredDataDir || '');
-                            setEditingStoragePath((v) => !v);
-                          }}
-                        >
-                          更改路径...
-                        </button>
+                          <HelpCircle size={13} />
+                        </span>
+                      </div>
+                      <div className="storage-path-sub">
+                        {storageInfo ? formatMiB(storageInfo.cacheBytes) : '0.0 MiB'}
                       </div>
                     </div>
-
-                    {editingStoragePath && (
-                      <form className="storage-edit-bar" onSubmit={handleSaveStoragePath}>
-                        <input
-                          className="field-input"
-                          value={storagePathDraft}
-                          onChange={(e) => setStoragePathDraft(e.target.value)}
-                          placeholder="输入新的绝对目录路径，例如 D:\\TeloData"
-                          disabled={savingStoragePath}
-                          autoFocus
-                        />
-                        <button
-                          type="button"
-                          className="btn sm"
-                          onClick={() => setEditingStoragePath(false)}
-                          disabled={savingStoragePath}
-                        >
-                          取消
-                        </button>
-                        <button type="submit" className="btn primary sm" disabled={savingStoragePath}>
-                          {savingStoragePath && <Loader2 size={12} className="spin" />}
-                          保存
-                        </button>
-                      </form>
-                    )}
-                  </>
-                )}
-
-                <div className="settings-row">
-                  <div className="settings-row-info">
-                    <div className="settings-row-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                      <span>可清理缓存</span>
-                      <span
-                        className="help-tip"
-                        title="清理临时解析缓存与中间产物，不影响会话记录与项目原文件"
-                      >
-                        <HelpCircle size={13} />
-                      </span>
-                    </div>
-                    <div className="storage-path-sub">
-                      {storageInfo ? formatMiB(storageInfo.cacheBytes) : '0.0 MiB'}
-                    </div>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={clearingCache}
+                      onClick={() => void handleClearCache()}
+                    >
+                      {clearingCache && <Loader2 size={12} className="spin" />}
+                      清理缓存...
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    className="btn sm"
-                    disabled={clearingCache}
-                    onClick={() => void handleClearCache()}
-                  >
-                    {clearingCache && <Loader2 size={12} className="spin" />}
-                    清理缓存...
-                  </button>
                 </div>
-              </div>
+              )}
 
               {/* 电源与后台托盘 */}
               <div className="settings-card">

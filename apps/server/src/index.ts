@@ -18,7 +18,7 @@ const bundle = createServer({
 
 bundle.app.listen(PORT, HOST, () => {
   const mode = process.env.TELO_RUNTIME_TARGET === 'desktop' ? 'desktop' : 'web';
-  console.log(`[Telo Server v0.18.1] listening on http://${HOST}:${PORT} (${mode})`);
+  console.log(`[Telo Server v0.18.2] listening on http://${HOST}:${PORT} (${mode})`);
   console.log('[Telo Server] 默认管理员初始账号：admin / admin123（首次运行自动初始化）');
 });
 

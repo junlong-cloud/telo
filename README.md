@@ -13,7 +13,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/Electron-40-47848F.svg" alt="Electron 40" />
-  <a href="https://github.com/junlong-cloud/telo/releases/latest"><img src="https://img.shields.io/badge/Release-v0.18.1-f5c842.svg" alt="Release v0.18.1" /></a>
+  <a href="https://github.com/junlong-cloud/telo/releases/latest"><img src="https://img.shields.io/badge/Release-v0.18.2-f5c842.svg" alt="Release v0.18.2" /></a>
 </p>
 
 ---

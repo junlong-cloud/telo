@@ -59,6 +59,7 @@ import { api, ApiError } from '../api/client';
 import { deriveChannelApeState } from '../avatar/ape-state';
 import { BotAvatar, GroupAvatarCollage } from './BotAvatar';
 import { BtwSideCard, type BtwSideState } from './BtwSideCard';
+import { ChatOutlineNav } from './ChatOutlineNav';
 import { ApprovalCard } from './ChatWorkspace';
 import { ClarityCard } from './ClarityCard';
 import { FileTypeIcon, getNormalizedExt, isImageExt } from './FileTypeIcon';
@@ -81,6 +82,7 @@ import {
   SteeredPromptCard,
   type QueuedPromptItem
 } from './PromptQueueBar';
+import { loadPersistedPromptQueue, savePersistedPromptQueue } from '../utils/promptQueueStorage';
 import {
   buildChatAttachmentRawUrl,
   buildProjectRawUrl,
@@ -271,9 +273,18 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   const [deletingChannel, setDeletingChannel] = useState(false);
   const [isEnhancing, setIsEnhancing] = useState(false);
   const [enhanceUndoText, setEnhanceUndoText] = useState<string | null>(null);
-  const [queuedPromptsByChannel, setQueuedPromptsByChannel] = useState<Record<string, QueuedPromptItem[]>>({});
-  const queuedPromptsRef = useRef<Record<string, QueuedPromptItem[]>>({});
+  const msgScrollRef = useRef<HTMLDivElement | null>(null);
+  const [queuedPromptsByChannel, setQueuedPromptsByChannel] = useState<Record<string, QueuedPromptItem[]>>(() =>
+    loadPersistedPromptQueue(user.id, 'channels')
+  );
+  const queuedPromptsRef = useRef<Record<string, QueuedPromptItem[]>>(queuedPromptsByChannel);
   const [steeringQueueId, setSteeringQueueId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const restored = loadPersistedPromptQueue(user.id, 'channels');
+    setQueuedPromptsByChannel(restored);
+    queuedPromptsRef.current = restored;
+  }, [user.id]);
 
   const updateChannelQueue = (
     channelId: string,
@@ -289,6 +300,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
         nextMap[channelId] = nextList;
       }
       queuedPromptsRef.current = nextMap;
+      savePersistedPromptQueue(user.id, 'channels', nextMap);
       return nextMap;
     });
   };
@@ -1865,7 +1877,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                     </div>
                   </div>
                 )}
-                <div className="telo-msg-scroll">
+                <div className="telo-msg-scroll" ref={msgScrollRef}>
                   {loadingMsgs ? (
                     <div className="telo-loading-row">
                       <Loader2 size={16} className="spin" /> 加载消息中…
@@ -1890,7 +1902,11 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                       const traceOpen = Boolean(expandedTraceIds[m.id]);
 
                       return (
-                        <div key={m.id} className={`telo-bubble-row ${isUser ? 'is-user' : 'is-bot'}`}>
+                        <div
+                          key={m.id}
+                          className={`telo-bubble-row ${isUser ? 'is-user' : 'is-bot'}`}
+                          data-outline-msg-id={isUser ? m.id : undefined}
+                        >
                           {!isUser && (
                             <BotAvatar
                               styleKey={m.senderAvatarStyle}
@@ -2417,6 +2433,13 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                   )}
                   <div ref={bottomRef} />
                 </div>
+
+                {!loadingMsgs && messages.length > 0 && (
+                  <ChatOutlineNav
+                    items={messages.filter((m) => m.senderType === 'user')}
+                    scrollContainerRef={msgScrollRef}
+                  />
+                )}
 
                 {/* Clean Mira/WeChat Message Composer with Pinned Clarity Dock, /btw Side Card, Quote-Reply Bar, @Bot Picker & Live Steer */}
                 <div className="telo-msg-composer-wrap">

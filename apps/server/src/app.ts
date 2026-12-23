@@ -27,6 +27,11 @@ import { PiRuntimeManager } from './pi-runtime.js';
 import { BackgroundRunManager } from './run-manager.js';
 import { createSessionsRouter } from './sessions.js';
 import { BrowserEngineManager, createBrowserRouter } from './browser-engine.js';
+import {
+  BrowserExtensionBridge,
+  createBrowserExtAdminRouter,
+  createBrowserExtPublicRouter
+} from './browser-ext-bridge.js';
 
 export interface CreateServerOptions {
   dataDir?: string;
@@ -39,6 +44,7 @@ export interface ServerBundle {
   runtime: PiRuntimeManager;
   runManager: BackgroundRunManager;
   browserEngine: BrowserEngineManager;
+  browserExtBridge: BrowserExtensionBridge;
   close(): void;
 }
 
@@ -49,8 +55,13 @@ export function createServer(options?: CreateServerOptions): ServerBundle {
   const repoRoot = options?.repoRoot ?? defaultRoot;
   const appDb = initDatabase({ dataDir: options?.dataDir, repoRoot });
   cleanupInterruptedRuns(appDb);
+  const browserExtBridge = new BrowserExtensionBridge({
+    dataDir: appDb.dataDir,
+    repoRoot
+  });
   const browserEngine = new BrowserEngineManager({
-    profilesDir: path.join(appDb.dataDir, 'browser-profiles')
+    profilesDir: path.join(appDb.dataDir, 'browser-profiles'),
+    extBridge: browserExtBridge
   });
   const runtime = new PiRuntimeManager(appDb, browserEngine);
   const runManager = new BackgroundRunManager();
@@ -74,7 +85,7 @@ export function createServer(options?: CreateServerOptions): ServerBundle {
     const body: HealthResponse = {
       ok: true,
       brand: 'Telo',
-      version: '0.18.1',
+      version: '0.18.2',
       piEngine: '@earendil-works/pi-agent-core@1.8.0',
       runtimeTarget: capabilities.target,
       capabilities,
@@ -86,6 +97,8 @@ export function createServer(options?: CreateServerOptions): ServerBundle {
   app.use('/api/auth', createAuthRouter(appDb));
   // Public token-authenticated IM webhook callbacks (DingTalk / Feishu / WeCom / WeChat)
   app.use('/api', createImWebhookRouter(appDb, runtime));
+  // Loopback-only Chrome / Edge extension bridge (pairing code + Bearer token)
+  app.use('/api/browser-ext', createBrowserExtPublicRouter(browserExtBridge));
 
   // Protected API routes
   const apiRouter = express.Router();
@@ -105,6 +118,7 @@ export function createServer(options?: CreateServerOptions): ServerBundle {
   apiRouter.use(createChannelsRouter(appDb, runtime, runManager));
   apiRouter.use(createSessionsRouter(appDb, runtime, runManager));
   apiRouter.use(createBrowserRouter(browserEngine, appDb));
+  apiRouter.use(createBrowserExtAdminRouter(browserExtBridge));
   app.use('/api', apiRouter);
 
   // Serve built web assets when available (with brotli/gzip compression + immutable cache for Vite hashed assets)
@@ -212,7 +226,9 @@ export function createServer(options?: CreateServerOptions): ServerBundle {
     runtime,
     runManager,
     browserEngine,
+    browserExtBridge,
     close() {
+      browserExtBridge.close();
       runManager.closeAll();
       void browserEngine.closeAll();
       wechatManager.stopAll();

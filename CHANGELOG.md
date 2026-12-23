@@ -4,6 +4,28 @@
 
 ---
 
+## [v0.18.2] — 2026-12-23（安全加固 + Word/PPT/Excel 插图识图入库 + 长对话提问大纲导航 + 排队持久化 + Chrome/Edge 浏览器扩展）
+
+### 安全加固（权限校验、路径白名单与防静默重种）
+- **存储管理与系统接口权限收口（`settings.ts`、`db.ts`、`apps/desktop/main.mjs`、`SettingsModal.tsx`）**：为 `/api/system/storage`、`/api/system/storage/clear-cache` 与 `PATCH /api/system/storage/path` 全面补齐管理员权限校验；`PATCH /api/system/storage/path` 仅允许桌面端本机模式调用（服务端/网页模式直接返回 `403`），写入前强制执行允许目录白名单与符号链接穿越校验，并对失败响应脱敏不回传原始文件系统错误信息；桌面端同步打通 `userDataDir/storage-path.json` 存储路径配置。
+- **已有安装切换空目录禁止静默重置管理员（`db.ts`）**：新增 `.telo-initialized` 与既有安装重定向标记；当已有安装指向空数据目录时拒绝启动并提示迁移原库，不再静默重建默认管理员账号（Docker 首次空卷启动行为保持不变）。
+- **同批越权排查收口（`library.ts`、`kb.ts`）**：限制仅管理员触发租户级外部知识库解析引擎的模型同步下发；禁止非管理员对官方知识库执行 `force` 强制覆写已有向量索引。
+
+### 知识库图文混排增强：Word / PPT / Excel 内嵌插图自动识图入库
+- **Office 内嵌图片提取与 VLM 联合索引（`doc-extract.ts`、`kb.ts`）**：新增 `extractEmbeddedImagesFromOfficeZip`，自动从 `.docx`（`word/media/*`）、`.pptx`（`ppt/media/*`）与 `.xlsx`（`xl/media/*`）中提取去重插图；配置视觉模型（VLM）后在上传或重建索引时自动有界并发识图，将架构图、流程图、截图表格的文字完整并入全文与向量索引（未配置 VLM 零影响）。
+
+### 长对话导航与排队持久化
+- **长对话左侧「提问大纲导航」（`ChatOutlineNav.tsx`、`ChatWorkspace.tsx`、`MessagesView.tsx`、`global.css`）**：双端对话达 2 轮及以上时，在左侧边缘浮现极简圆点导轨，悬停展开带序号、省略摘要、附件标记与时间戳的提问目录，点击平滑跳转定位并高亮目标消息；适配日/夜双主题，窄屏自动隐藏不遮挡正文。
+- **执行中待发送排队本地持久化（`promptQueueStorage.ts`、`App.tsx`、`MessagesView.tsx`）**：待发队列按账号隔离持久保存至本地（48 小时过期自动清理），刷新页面不丢失待发指令、切换账号互不串台。
+
+### Chrome / Edge 轻量浏览器扩展桥接
+- **接管用户已登录的真实浏览器标签页（`browser-ext-bridge.ts`、`browser-engine.ts`、`assets/browser-extension/`、`SettingsConnectorsPanel.tsx`）**：内置免编译可直接加载的 Manifest V3 扩展包与仅限本机回环的桌面桥接服务（6 位一次性配对码 → SHA-256 长期 Bearer 令牌 → SSE 指令流）；用户在「设置 → 外部连接」一键打开扩展目录并生成配对码，在 Chrome / Edge 中点击「将当前标签页交给 Telo」后，助手可直接读写、点击、输入、滚动和截屏该已登录网页（绝不碰触未授权标签页），收回控制权后无缝退回内置浏览器。
+
+### 已核验范围（Verified）
+- 全仓 `shared / server / web` `typecheck` & 生产构建 0 错、桌面端 4 脚本与扩展 3 脚本语法全过、服务端测试 **57/57 PASS**（含新增 `Suite 57.1–57.3` 安全加固/防重种、Office 插图识图与浏览器扩展桥接回归）、前端单测 **16/16 PASS**（含 `v18-2-outline-queue.test.ts`）、离线 Harness **17/17 PASS（100%）**、Playwright E2E **18/18 PASS（0 错）**、独立视觉 QA（日/夜双主题）终审 **PASS（0 P0 / 0 P1 / 0 P2）**，以及 Windows 安装包 `Telo-Setup-0.18.2.exe` 打包与实机冒烟测试全过。
+
+---
+
 ## [v0.18.1] — 2026-12-18（设置页全量减噪 + 个人记忆真实摘要与展开查看 + 强制思考模型自动命名适配）
 
 ### 设置页全量减噪（视觉清爽度升级）

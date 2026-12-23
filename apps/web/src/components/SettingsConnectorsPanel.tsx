@@ -13,9 +13,12 @@ import {
   ChevronDown,
   ChevronUp,
   Code2,
+  Copy,
   ExternalLink,
   Eye,
   EyeOff,
+  FolderOpen,
+  Globe,
   KeyRound,
   Link2,
   Loader2,
@@ -25,10 +28,12 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  Unlink,
   Wrench,
   X
 } from 'lucide-react';
 import { api, ApiError } from '../api/client';
+import { isDesktopApp, openDesktopBrowserExtDir } from '../utils/desktop';
 import { formatRelativeTime } from '../utils/format';
 
 interface SettingsConnectorsPanelProps {
@@ -137,6 +142,37 @@ export const SettingsConnectorsPanel: React.FC<SettingsConnectorsPanelProps> = (
   const [connectors, setConnectors] = useState<McpConnectorDTO[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const desktopMode = isDesktopApp();
+  const [extStatus, setExtStatus] = useState<{
+    enabled: boolean;
+    paired: boolean;
+    connected: boolean;
+    clientName: string | null;
+    pairedAt: string | null;
+    activeTabId: number | null;
+    tabs: Array<{ tabId: number; url: string; title: string; authorizedAt: string }>;
+    extensionDir: string;
+    pendingCodeExpiresAt: string | null;
+  } | null>(null);
+  const [extPairCode, setExtPairCode] = useState<string | null>(null);
+  const [extBusy, setExtBusy] = useState(false);
+
+  const loadBrowserExtStatus = useCallback(async () => {
+    if (!desktopMode) return;
+    try {
+      const res = await api.getBrowserExtensionStatus();
+      setExtStatus(res.extension);
+    } catch {
+      // Ignore if running against remote web server
+    }
+  }, [desktopMode]);
+
+  useEffect(() => {
+    if (!desktopMode) return;
+    void loadBrowserExtStatus();
+    const timer = window.setInterval(() => void loadBrowserExtStatus(), 6000);
+    return () => window.clearInterval(timer);
+  }, [desktopMode, loadBrowserExtStatus]);
   const [search, setSearch] = useState('');
   const [presetCategory, setPresetCategory] = useState<PresetCategoryFilter>('全部');
 
@@ -521,6 +557,154 @@ export const SettingsConnectorsPanel: React.FC<SettingsConnectorsPanelProps> = (
 
   return (
     <div className="telo-conn-panel">
+      {/* Chrome / Edge Local Browser Extension Bridge (Desktop Only) */}
+      {desktopMode && extStatus?.enabled && (
+        <section className="telo-conn-section">
+          <div className="telo-ext-card">
+            <div className="telo-ext-head">
+              <div className="telo-ext-title-wrap">
+                <div className="telo-ext-ico">
+                  <Globe size={16} />
+                </div>
+                <div>
+                  <div className="telo-ext-title">
+                    Chrome / Edge 浏览器扩展
+                    <span className={`telo-ext-pill ${extStatus.connected ? 'on' : extStatus.paired ? 'idle' : ''}`}>
+                      {extStatus.connected
+                        ? `已连接 · ${extStatus.tabs.length} 个授权页`
+                        : extStatus.paired
+                          ? '已配对（待浏览器唤醒）'
+                          : '未配对'}
+                    </span>
+                  </div>
+                  <div className="telo-ext-sub">
+                    将你平时已登录的校内系统 / 网页标签页交给 Telo 操作，免重复输密码
+                  </div>
+                </div>
+              </div>
+              <div className="telo-ext-actions">
+                <button
+                  type="button"
+                  className="btn xs"
+                  onClick={async () => {
+                    const res = await openDesktopBrowserExtDir();
+                    if (!res.ok) onNotify(res.error || '打开扩展目录失败', 'error');
+                    else onNotify('已打开扩展文件夹，可在浏览器「扩展程序 → 加载已解压的扩展程序」中选择它');
+                  }}
+                >
+                  <FolderOpen size={12} />
+                  打开扩展文件夹
+                </button>
+                <button
+                  type="button"
+                  className="btn xs primary"
+                  disabled={extBusy}
+                  onClick={async () => {
+                    setExtBusy(true);
+                    try {
+                      const res = await api.createBrowserExtensionPairCode();
+                      setExtPairCode(res.code);
+                      setExtStatus(res.extension);
+                      onNotify('已生成一次性配对码（5 分钟内有效）');
+                    } catch (err) {
+                      onNotify(err instanceof ApiError ? err.message : '生成配对码失败', 'error');
+                    } finally {
+                      setExtBusy(false);
+                    }
+                  }}
+                >
+                  <KeyRound size={12} />
+                  生成配对码
+                </button>
+                {extStatus.paired && (
+                  <button
+                    type="button"
+                    className="btn xs"
+                    disabled={extBusy}
+                    onClick={async () => {
+                      setExtBusy(true);
+                      try {
+                        await api.revokeBrowserExtensionPairing();
+                        setExtPairCode(null);
+                        await loadBrowserExtStatus();
+                        onNotify('已断开浏览器扩展配对');
+                      } catch (err) {
+                        onNotify(err instanceof ApiError ? err.message : '断开失败', 'error');
+                      } finally {
+                        setExtBusy(false);
+                      }
+                    }}
+                  >
+                    <Unlink size={12} />
+                    断开
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {extPairCode && (
+              <div className="telo-ext-pair-box">
+                <div className="telo-ext-pair-code">
+                  <span className="telo-ext-pair-label">一次性配对码</span>
+                  <strong>{extPairCode}</strong>
+                  <button
+                    type="button"
+                    className="btn xs"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(extPairCode);
+                      onNotify('已复制配对码');
+                    }}
+                  >
+                    <Copy size={11} /> 复制
+                  </button>
+                </div>
+                <div className="telo-ext-pair-origin">
+                  <span>本机连接地址：{window.location.origin}</span>
+                  <button
+                    type="button"
+                    className="btn xs"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(window.location.origin);
+                      onNotify('已复制本机连接地址');
+                    }}
+                  >
+                    <Copy size={11} /> 复制地址
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {extStatus.tabs.length > 0 && (
+              <div className="telo-ext-tabs">
+                {extStatus.tabs.map((t) => {
+                  const active = t.tabId === extStatus.activeTabId;
+                  return (
+                    <button
+                      key={t.tabId}
+                      type="button"
+                      className={`telo-ext-tab-chip ${active ? 'is-active' : ''}`}
+                      title={t.url}
+                      onClick={async () => {
+                        try {
+                          await api.selectBrowserExtensionTab(t.tabId);
+                          await loadBrowserExtStatus();
+                          onNotify(`已切换优先操控标签页：${t.title}`);
+                        } catch {
+                          // ignore
+                        }
+                      }}
+                    >
+                      <span className="telo-ext-tab-dot" />
+                      <span>{t.title || t.url}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
       {/* Top Action Bar */}
       <div className="telo-conn-toprow">
         <div className="wb-search-wrap" style={{ flex: '1 1 200px', maxWidth: 280 }}>

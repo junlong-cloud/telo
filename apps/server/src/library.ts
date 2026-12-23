@@ -1589,12 +1589,14 @@ export function createLibraryRouter(appDb: AppDatabase): Router {
 
     let syncNote: string | null = null;
     if (enabled && baseUrl && model) {
-      syncNote = await syncModelToExternalEngineIfConfigured(appDb, user.tenantId, slot, {
-        baseUrl,
-        model,
-        apiKey: nextKeyRaw,
-        providerName
-      });
+      if (user.role === 'admin') {
+        syncNote = await syncModelToExternalEngineIfConfigured(appDb, user.tenantId, slot, {
+          baseUrl,
+          model,
+          apiKey: nextKeyRaw,
+          providerName
+        });
+      }
       if (slot === 'embedding') {
         void autoEmbedOfficialGuideIfNeeded(appDb, user);
       }

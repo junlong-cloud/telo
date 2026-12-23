@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "Telo 浏览器助手",
+  "version": "0.1.0",
+  "description": "将当前已登录的 Chrome / Edge 标签页安全授权给本机 Telo 桌面端助手操作，无需重复登录。",
+  "permissions": ["tabs", "scripting", "storage"],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "http://*/*",
+    "https://*/*"
+  ],
+  "icons": {
+    "16": "icon.png",
+    "48": "icon.png",
+    "128": "icon.png"
+  },
+  "action": {
+    "default_title": "Telo 浏览器助手",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icon.png",
+      "48": "icon.png"
+    }
+  },
+  "options_page": "options.html",
+  "background": {
+    "service_worker": "background.js"
+  }
+}
